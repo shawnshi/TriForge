@@ -28,4 +28,6 @@ pub use speculative::{
     spawn_npu_draft_feeder, verify_speculative_greedy_or_sampled, CrossSiliconDraftRingBuffer,
     DraftRingStats, NpuDraftStreamGuard, PromptLookupDrafter, CROSS_SILICON_RING_CAPACITY,
 };
-pub use tokenizer::{Qwen4ChatFormatter, Qwen4ThinkingParser, SimpleTiktokenBpe};
+pub use tokenizer::{
+    drain_valid_utf8_prefix, Qwen4ChatFormatter, Qwen4ThinkingParser, SimpleTiktokenBpe,
+};

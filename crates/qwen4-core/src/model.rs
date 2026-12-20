@@ -4982,6 +4982,22 @@ impl Qwen4BareMetalEngine {
         sampling: SamplingParams,
         thinking_guard: Option<ThinkingBudgetGuard<'_>>,
     ) -> Result<(Vec<u32>, DecodeTelemetry), String> {
+        self.generate_hyper_bound_stream(prompt_ids, max_new_tokens, sampling, thinking_guard, |_| {
+            true
+        })
+    }
+
+    pub fn generate_hyper_bound_stream<F>(
+        &mut self,
+        prompt_ids: &[u32],
+        max_new_tokens: usize,
+        sampling: SamplingParams,
+        thinking_guard: Option<ThinkingBudgetGuard<'_>>,
+        mut on_tokens: F,
+    ) -> Result<(Vec<u32>, DecodeTelemetry), String>
+    where
+        F: FnMut(&[u32]) -> bool,
+    {
         if prompt_ids.is_empty() {
             return Err("prompt_ids 不能为空".into());
         }
@@ -5138,17 +5154,35 @@ impl Qwen4BareMetalEngine {
         let mut in_thinking = thinking_guard
             .map(|g| !g.close_tokens.is_empty())
             .unwrap_or(false);
+        let mut seen_bits = vec![0u64; (vocab + 63) / 64];
+        let mut unique_seen: Vec<u32> = Vec::with_capacity(max_new_tokens.min(4096));
+        let record_seen = |tid: u32, bits: &mut [u64], uniq: &mut Vec<u32>| {
+            let idx = tid as usize;
+            let word = idx >> 6;
+            if word < bits.len() {
+                let mask = 1u64 << (idx & 63);
+                if (bits[word] & mask) == 0 {
+                    bits[word] |= mask;
+                    uniq.push(tid);
+                }
+            }
+        };
 
+        let mut aborted_by_client = false;
         let t_sp = Instant::now();
         let first_tok = self.sample_next_token(&logits_buf[..vocab], sampling, &mut rng);
         decode_prof.sample_ms += t_sp.elapsed().as_secs_f64() * 1000.0;
         if !is_qwen4_stop_token(first_tok) && max_new_tokens > 0 {
             generated.push(first_tok);
             history.push(first_tok);
+            record_seen(first_tok, &mut seen_bits, &mut unique_seen);
             if let Some(g) = thinking_guard {
                 if first_tok == g.close_trigger_token_id {
                     in_thinking = false;
                 }
+            }
+            if !on_tokens(&[first_tok]) {
+                aborted_by_client = true;
             }
         } else if is_qwen4_stop_token(first_tok) {
             let decode_ms = t_decode.elapsed().as_secs_f64() * 1000.0;
@@ -5200,7 +5234,7 @@ impl Qwen4BareMetalEngine {
 
         let mut mtp_synced = false;
         let mut mtp_cur_draft0: Option<u32> = None;
-        if use_mtp_draft && max_new_tokens > 1 {
+        if !aborted_by_client && use_mtp_draft && max_new_tokens > 1 {
             if let Some(ref p_hc) = prev_prefill_hc {
                 if self
                     .mtp_forward_span(
@@ -5215,6 +5249,13 @@ impl Qwen4BareMetalEngine {
                     .is_ok()
                 {
                     let t_sp = Instant::now();
+                    apply_presence_penalty_inplace(
+                        &mut logits_buf[..vocab],
+                        &unique_seen,
+                        &[],
+                        &seen_bits,
+                        sampling.presence_penalty,
+                    );
                     let d0 = self.sample_next_token(&logits_buf[..vocab], sampling, &mut rng);
                     decode_prof.sample_ms += t_sp.elapsed().as_secs_f64() * 1000.0;
                     mtp_cur_draft0 = Some(d0);
@@ -5233,7 +5274,7 @@ impl Qwen4BareMetalEngine {
         let mut mtp_next_hc = vec![0.0f32; hc_width];
         let mut sync_hc_flat = Vec::with_capacity(8 * hc_width);
 
-        while generated.len() < max_new_tokens {
+        while !aborted_by_client && generated.len() < max_new_tokens {
             let cur_tok = *history.last().unwrap();
             if is_qwen4_stop_token(cur_tok) {
                 break;
@@ -5254,6 +5295,7 @@ impl Qwen4BareMetalEngine {
                             for &tid in inject {
                                 generated.push(tid);
                                 history.push(tid);
+                                record_seen(tid, &mut seen_bits, &mut unique_seen);
                             }
                             let want_hc = use_mtp_draft && mtp_synced;
                             span_hc_buf.clear();
@@ -5271,10 +5313,20 @@ impl Qwen4BareMetalEngine {
                                 },
                                 Some(&mut decode_prof),
                             )?;
+                            if !on_tokens(inject) {
+                                break;
+                            }
                             if generated.len() >= max_new_tokens {
                                 break;
                             }
                             let t_sp = Instant::now();
+                            apply_presence_penalty_inplace(
+                                &mut logits_buf[..vocab],
+                                &unique_seen,
+                                &[],
+                                &seen_bits,
+                                sampling.presence_penalty,
+                            );
                             let first_ans =
                                 self.sample_next_token(&logits_buf[..vocab], sampling, &mut rng);
                             decode_prof.sample_ms += t_sp.elapsed().as_secs_f64() * 1000.0;
@@ -5283,6 +5335,10 @@ impl Qwen4BareMetalEngine {
                             }
                             generated.push(first_ans);
                             history.push(first_ans);
+                            record_seen(first_ans, &mut seen_bits, &mut unique_seen);
+                            if !on_tokens(&[first_ans]) {
+                                break;
+                            }
                             if want_hc
                                 && span_hc_buf.len() >= force_span.len() * hc_width
                                 && generated.len() < max_new_tokens
@@ -5304,6 +5360,13 @@ impl Qwen4BareMetalEngine {
                                     .is_ok()
                                 {
                                     let t_sp = Instant::now();
+                                    apply_presence_penalty_inplace(
+                                        &mut logits_buf[..vocab],
+                                        &unique_seen,
+                                        &[],
+                                        &seen_bits,
+                                        sampling.presence_penalty,
+                                    );
                                     let d0 = self.sample_next_token(
                                         &logits_buf[..vocab],
                                         sampling,
@@ -5369,6 +5432,13 @@ impl Qwen4BareMetalEngine {
                                 }
                                 hc_step.copy_from_slice(&mtp_next_hc);
                                 let t_sp = Instant::now();
+                                apply_presence_penalty_inplace(
+                                    &mut logits_buf[..vocab],
+                                    &unique_seen,
+                                    &draft[..step],
+                                    &seen_bits,
+                                    sampling.presence_penalty,
+                                );
                                 let d_next =
                                     self.sample_next_token(&logits_buf[..vocab], sampling, &mut rng);
                                 decode_prof.sample_ms += t_sp.elapsed().as_secs_f64() * 1000.0;
@@ -5401,6 +5471,13 @@ impl Qwen4BareMetalEngine {
                     Some(&mut decode_prof),
                 )?;
                 let t_sp = Instant::now();
+                apply_presence_penalty_inplace(
+                    &mut logits_buf[..vocab],
+                    &unique_seen,
+                    &[],
+                    &seen_bits,
+                    sampling.presence_penalty,
+                );
                 let next_tok = self.sample_next_token(&logits_buf[..vocab], sampling, &mut rng);
                 decode_prof.sample_ms += t_sp.elapsed().as_secs_f64() * 1000.0;
                 if is_qwen4_stop_token(next_tok) {
@@ -5408,10 +5485,14 @@ impl Qwen4BareMetalEngine {
                 }
                 generated.push(next_tok);
                 history.push(next_tok);
+                record_seen(next_tok, &mut seen_bits, &mut unique_seen);
                 if let Some(g) = thinking_guard {
                     if next_tok == g.close_trigger_token_id {
                         in_thinking = false;
                     }
+                }
+                if !on_tokens(&[next_tok]) {
+                    break;
                 }
                 if use_mtp_draft && mtp_synced && span_hc_buf.len() >= hc_width {
                     if self
@@ -5428,6 +5509,13 @@ impl Qwen4BareMetalEngine {
                     {
                         mtp_cur_draft0 = if generated.len() < max_new_tokens {
                             let t_sp = Instant::now();
+                            apply_presence_penalty_inplace(
+                                &mut logits_buf[..vocab],
+                                &unique_seen,
+                                &[],
+                                &seen_bits,
+                                sampling.presence_penalty,
+                            );
                             let d0 =
                                 self.sample_next_token(&logits_buf[..vocab], sampling, &mut rng);
                             decode_prof.sample_ms += t_sp.elapsed().as_secs_f64() * 1000.0;
@@ -5471,6 +5559,13 @@ impl Qwen4BareMetalEngine {
                 let mut target_sampled = Vec::with_capacity(verify_len);
                 let t_sp = Instant::now();
                 for s in 0..verify_len {
+                    apply_presence_penalty_inplace(
+                        &mut logits_buf[s * vocab..(s + 1) * vocab],
+                        &unique_seen,
+                        &draft[..s],
+                        &seen_bits,
+                        sampling.presence_penalty,
+                    );
                     let tok = self.sample_next_token(
                         &logits_buf[s * vocab..(s + 1) * vocab],
                         sampling,
@@ -5539,11 +5634,15 @@ impl Qwen4BareMetalEngine {
                     generated.push(ct);
                     history.push(ct);
                     pushed_tokens.push(ct);
+                    record_seen(ct, &mut seen_bits, &mut unique_seen);
                     if let Some(g) = thinking_guard {
                         if ct == g.close_trigger_token_id {
                             in_thinking = false;
                         }
                     }
+                }
+                if !pushed_tokens.is_empty() && !on_tokens(&pushed_tokens) {
+                    break;
                 }
 
                 if use_mtp_draft && mtp_synced {
@@ -5567,6 +5666,13 @@ impl Qwen4BareMetalEngine {
                             .is_ok()
                         {
                             let t_sp = Instant::now();
+                            apply_presence_penalty_inplace(
+                                &mut logits_buf[..vocab],
+                                &unique_seen,
+                                &[],
+                                &seen_bits,
+                                sampling.presence_penalty,
+                            );
                             let d0 =
                                 self.sample_next_token(&logits_buf[..vocab], sampling, &mut rng);
                             decode_prof.sample_ms += t_sp.elapsed().as_secs_f64() * 1000.0;
@@ -5786,6 +5892,38 @@ impl Qwen4BareMetalEngine {
 
     pub fn sample_next_token(&self, logits: &[f32], params: SamplingParams, rng_state: &mut u64) -> u32 {
         sample_next_token_impl(logits, params, rng_state)
+    }
+}
+
+fn apply_presence_penalty_inplace(
+    logits: &mut [f32],
+    unique_seen: &[u32],
+    extra_draft: &[u32],
+    seen_bits: &[u64],
+    penalty: f32,
+) {
+    if penalty <= 0.0 || logits.is_empty() {
+        return;
+    }
+    let vocab = logits.len();
+    for &tid in unique_seen {
+        let idx = tid as usize;
+        if idx < vocab {
+            logits[idx] -= penalty;
+        }
+    }
+    for (j, &tid) in extra_draft.iter().enumerate() {
+        let idx = tid as usize;
+        if idx >= vocab {
+            continue;
+        }
+        let word = idx >> 6;
+        let mask = 1u64 << (idx & 63);
+        let already_in_seen = word < seen_bits.len() && (seen_bits[word] & mask) != 0;
+        if already_in_seen || extra_draft[..j].contains(&tid) {
+            continue;
+        }
+        logits[idx] -= penalty;
     }
 }
 
@@ -6180,5 +6318,26 @@ mod tests {
         assert_eq!(compute_thinking_budget_limit(256, true), Some(160));
         assert_eq!(compute_thinking_budget_limit(512, true), Some(359));
         assert_eq!(compute_thinking_budget_limit(2048, true), Some(1434));
+    }
+
+    #[test]
+    fn test_apply_presence_penalty_inplace_dedup_and_bounds() {
+        let mut logits = vec![10.0f32; 128];
+        let mut seen_bits = vec![0u64; 2];
+        let unique_seen = vec![5u32, 70u32];
+        for &tid in &unique_seen {
+            seen_bits[(tid as usize) >> 6] |= 1u64 << (tid & 63);
+        }
+        // Draft contains duplicate of seen (5), duplicate within draft (12), and out-of-bounds (999)
+        let extra_draft = vec![5u32, 12u32, 12u32, 999u32];
+        apply_presence_penalty_inplace(&mut logits, &unique_seen, &extra_draft, &seen_bits, 1.5);
+        assert_eq!(logits[5], 8.5);
+        assert_eq!(logits[70], 8.5);
+        assert_eq!(logits[12], 8.5);
+        assert_eq!(logits[0], 10.0);
+
+        // Zero penalty is a strict no-op
+        apply_presence_penalty_inplace(&mut logits, &unique_seen, &extra_draft, &seen_bits, 0.0);
+        assert_eq!(logits[5], 8.5);
     }
 }

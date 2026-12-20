@@ -431,15 +431,48 @@ impl SimpleTiktokenBpe {
         }
     }
 
-    pub fn decode(&self, ids: &[u32]) -> String {
-        let mut buf = Vec::with_capacity(ids.len() * 4);
+    pub fn decode_bytes_into(&self, ids: &[u32], out: &mut Vec<u8>) {
         for &id in ids {
             if let Some(b) = self.id_to_token.get(&id) {
-                buf.extend_from_slice(b);
+                out.extend_from_slice(b);
             }
         }
+    }
+
+    pub fn decode(&self, ids: &[u32]) -> String {
+        let mut buf = Vec::with_capacity(ids.len() * 4);
+        self.decode_bytes_into(ids, &mut buf);
         String::from_utf8_lossy(&buf).into_owned()
     }
+}
+
+/// Drains the longest valid UTF-8 prefix (plus any definitively invalid bytes as U+FFFD),
+/// preserving incomplete trailing multi-byte UTF-8 sequences in `pending` for the next token.
+pub fn drain_valid_utf8_prefix(pending: &mut Vec<u8>) -> String {
+    let mut out = String::new();
+    while !pending.is_empty() {
+        match std::str::from_utf8(pending) {
+            Ok(s) => {
+                out.push_str(s);
+                pending.clear();
+                break;
+            }
+            Err(e) => {
+                let valid = e.valid_up_to();
+                if valid > 0 {
+                    out.push_str(unsafe { std::str::from_utf8_unchecked(&pending[..valid]) });
+                    pending.drain(..valid);
+                }
+                if let Some(err_len) = e.error_len() {
+                    out.push('\u{FFFD}');
+                    pending.drain(..err_len.min(pending.len()));
+                } else {
+                    break;
+                }
+            }
+        }
+    }
+    out
 }
 
 /// 等价于 Qwen4 `pat_str` 的零依赖 Unicode 预分词器：
@@ -754,5 +787,24 @@ mod tests {
         let ids = tok.encode(sample);
         assert_eq!(ids.first().copied(), Some(248_045));
         assert_eq!(tok.decode(&ids), sample);
+    }
+
+    #[test]
+    fn test_drain_valid_utf8_prefix_splits_cjk_safely() {
+        let mut pending = Vec::new();
+        pending.push(0xE4);
+        assert_eq!(drain_valid_utf8_prefix(&mut pending), "");
+        pending.push(0xB8);
+        assert_eq!(drain_valid_utf8_prefix(&mut pending), "");
+        pending.push(0xAD);
+        assert_eq!(drain_valid_utf8_prefix(&mut pending), "中");
+        assert!(pending.is_empty());
+
+        // Valid prefix + trailing incomplete char
+        pending.extend_from_slice("A中".as_bytes());
+        let cut = pending.pop().unwrap();
+        assert_eq!(drain_valid_utf8_prefix(&mut pending), "A");
+        pending.push(cut);
+        assert_eq!(drain_valid_utf8_prefix(&mut pending), "中");
     }
 }

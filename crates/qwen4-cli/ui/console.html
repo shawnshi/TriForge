@@ -2804,8 +2804,11 @@
               }
               if (chunk.usage) {
                 msgObj.compTokens = chunk.usage.completion_tokens || tokenChunks;
-                if (chunk.usage.decoding_speed_tps) msgObj.tokPerSec = chunk.usage.decoding_speed_tps;
-                if (chunk.usage.prefill_duration_ttft) msgObj.ttftSec = chunk.usage.prefill_duration_ttft;
+                const tpsVal = chunk.usage.decoding_speed_tps || chunk.usage.estimated_tok_per_sec;
+                if (tpsVal) msgObj.tokPerSec = tpsVal;
+                if (typeof chunk.usage.prefill_duration_ttft === 'number' && chunk.usage.prefill_duration_ttft > 0) {
+                  msgObj.ttftSec = chunk.usage.prefill_duration_ttft;
+                }
               }
             } catch (_parseErr) {}
           }
@@ -2818,7 +2821,8 @@
         }
         if (!msgObj.compTokens) msgObj.compTokens = tokenChunks;
         if (!msgObj.tokPerSec && msgObj.compTokens > 0) {
-          const decSec = Math.max(0.05, totalSec - msgObj.ttftSec);
+          const rawDec = totalSec - (msgObj.ttftSec || 0);
+          const decSec = rawDec >= 0.1 ? rawDec : Math.max(0.1, totalSec);
           msgObj.tokPerSec = msgObj.compTokens / decSec;
         }
         msgObj.streaming = false;

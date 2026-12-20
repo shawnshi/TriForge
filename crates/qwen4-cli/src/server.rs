@@ -1985,7 +1985,7 @@ fn handle_chat_completion(
         .model
         .unwrap_or_else(|| "unsloth/Qwen4-35B-A3B-unsloth-bnb-4bit".to_string());
 
-    let max_gen_tokens = req.max_tokens.unwrap_or(256).clamp(1, 4096);
+    let max_gen_tokens = req.max_tokens.unwrap_or(2048).clamp(1, 8192);
     let (raw_output, prompt_tok_actual, comp_tok_actual, est_tps, tel_opt) = {
         let mut guard = engine.lock().unwrap();
         if guard.bound.is_some() {
@@ -2034,6 +2034,143 @@ fn handle_chat_completion(
                         }
                     }
                 }
+            }
+            if req.stream {
+                let created_ts = now_unix_secs();
+                let stream_id = format!("chatcmpl-bm-{created_ts}");
+                stream.write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream; charset=utf-8\r\nAccess-Control-Allow-Origin: *\r\nCache-Control: no-cache\r\nX-Silicon-Route: zen5-avx512+gfx1150-hip\r\nConnection: close\r\n\r\n",
+                )?;
+                stream.flush()?;
+
+                let mut parser = Qwen4ThinkingParser::new(effort);
+                let mut pending_utf8: Vec<u8> = Vec::with_capacity(64);
+                let mut stream_broken = false;
+                let emit_delta = |st: &mut TcpStream, r_part: &str, c_part: &str| -> bool {
+                    if r_part.is_empty() && c_part.is_empty() {
+                        return true;
+                    }
+                    let mut delta_map = qwen4_json::Map::new();
+                    if !r_part.is_empty() {
+                        delta_map.insert("reasoning_content".into(), Value::String(r_part.to_string()));
+                    }
+                    if !c_part.is_empty() {
+                        delta_map.insert("content".into(), Value::String(c_part.to_string()));
+                    }
+                    let chunk = json!({
+                        "id": stream_id,
+                        "object": "chat.completion.chunk",
+                        "created": created_ts,
+                        "model": model_name,
+                        "choices": [{"index": 0, "delta": Value::Object(delta_map), "finish_reason": null}]
+                    });
+                    if write!(st, "data: {chunk}\n\n").is_err() || st.flush().is_err() {
+                        return false;
+                    }
+                    true
+                };
+
+                let (gen_ids, tel) = guard
+                    .generate_hyper_bound_stream(
+                        &prompt_ids,
+                        max_gen_tokens,
+                        sampling,
+                        budget_guard,
+                        |new_ids| {
+                            if let Some(bpe) = &bpe_opt {
+                                bpe.decode_bytes_into(new_ids, &mut pending_utf8);
+                            } else {
+                                for &id in new_ids {
+                                    pending_utf8.push((id & 0xff) as u8);
+                                }
+                            }
+                            let piece = qwen4_core::drain_valid_utf8_prefix(&mut pending_utf8);
+                            if !piece.is_empty() {
+                                let (rp, cp) = parser.feed(&piece);
+                                if !emit_delta(stream, &rp, &cp) {
+                                    stream_broken = true;
+                                    return false;
+                                }
+                            }
+                            true
+                        },
+                    )
+                    .unwrap_or_else(|_| {
+                        (
+                            Vec::new(),
+                            qwen4_core::DecodeTelemetry {
+                                prompt_tokens: prompt_ids.len(),
+                                generated_tokens: 0,
+                                prefill_ms: 0.0,
+                                decode_ms: 1.0,
+                                prefill_tok_per_sec: 0.0,
+                                decode_tok_per_sec: 0.0,
+                                mtp_accepted_drafts: 0,
+                                prefix_cache_saved_tokens: 0,
+                                engram_cache_hits: 0,
+                                engram_nvme_reads: 0,
+                                engram_delta_cache_hits: 0,
+                                engram_delta_nvme_reads: 0,
+                                decode_main_layers_ms: 0.0,
+                                decode_main_lm_head_ms: 0.0,
+                                decode_mtp_layers_ms: 0.0,
+                                decode_mtp_lm_head_ms: 0.0,
+                                decode_sample_ms: 0.0,
+                                decode_verify_snap_ms: 0.0,
+                                decode_turns: 0,
+                                decode_draft_proposed: 0,
+                                decode_gdn_ms: 0.0,
+                                decode_gdn_proj_ms: 0.0,
+                                decode_gdn_conv_ms: 0.0,
+                                decode_gdn_core_ms: 0.0,
+                                decode_qsa_ms: 0.0,
+                                decode_mhc_ms: 0.0,
+                                decode_moe_ms: 0.0,
+                                decode_ple_ms: 0.0,
+                            },
+                        )
+                    });
+
+                if !stream_broken {
+                    if !pending_utf8.is_empty() {
+                        let tail_str = String::from_utf8_lossy(&pending_utf8);
+                        let (rp, cp) = parser.feed(&tail_str);
+                        if !emit_delta(stream, &rp, &cp) {
+                            return Ok(());
+                        }
+                    }
+                    let (r_tail, c_tail) = parser.flush();
+                    if !emit_delta(stream, &r_tail, &c_tail) {
+                        return Ok(());
+                    }
+                    let p_tok = tel.prompt_tokens;
+                    let c_tok = gen_ids.len();
+                    let finish_reason = if c_tok >= max_gen_tokens {
+                        "length"
+                    } else {
+                        "stop"
+                    };
+                    let prefill_sec = (tel.prefill_ms / 1000.0 * 1000.0).round() / 1000.0;
+                    let tps_r2 = (tel.decode_tok_per_sec * 100.0).round() / 100.0;
+                    let chunk_end = json!({
+                        "id": stream_id,
+                        "object": "chat.completion.chunk",
+                        "created": created_ts,
+                        "model": model_name,
+                        "choices": [{"index": 0, "delta": {}, "finish_reason": finish_reason}],
+                        "usage": {
+                            "prompt_tokens": p_tok,
+                            "completion_tokens": c_tok,
+                            "total_tokens": p_tok + c_tok,
+                            "prefill_duration_ttft": prefill_sec,
+                            "decoding_speed_tps": tps_r2,
+                            "estimated_tok_per_sec": tps_r2
+                        }
+                    });
+                    let _ = write!(stream, "data: {chunk_end}\n\ndata: [DONE]\n\n");
+                    let _ = stream.flush();
+                }
+                return Ok(());
             }
             let (gen_ids, tel) = guard
                 .generate_hyper_bound_with_budget(
@@ -2164,6 +2301,11 @@ fn handle_chat_completion(
         Value::Object(m)
     });
 
+    let tps_r2 = (est_tps * 100.0).round() / 100.0;
+    let prefill_sec = tel_opt
+        .as_ref()
+        .map(|t| (t.prefill_ms / 1000.0 * 1000.0).round() / 1000.0)
+        .unwrap_or(0.0);
     if !req.stream {
         let mut resp = json!({
             "id": format!("chatcmpl-bm-{now_ts}"),
@@ -2185,7 +2327,9 @@ fn handle_chat_completion(
                 "prompt_tokens": prompt_tok_actual,
                 "completion_tokens": comp_tok_actual,
                 "total_tokens": prompt_tok_actual + comp_tok_actual,
-                "estimated_tok_per_sec": (est_tps * 100.0).round() / 100.0
+                "prefill_duration_ttft": prefill_sec,
+                "decoding_speed_tps": tps_r2,
+                "estimated_tok_per_sec": tps_r2
             }
         });
         if let Some(tj) = tel_json {
@@ -2224,7 +2368,9 @@ fn handle_chat_completion(
             "prompt_tokens": prompt_tok_actual,
             "completion_tokens": comp_tok_actual,
             "total_tokens": prompt_tok_actual + comp_tok_actual,
-            "estimated_tok_per_sec": (est_tps * 100.0).round() / 100.0
+            "prefill_duration_ttft": prefill_sec,
+            "decoding_speed_tps": tps_r2,
+            "estimated_tok_per_sec": tps_r2
         }
     });
     write!(stream, "data: {chunk_c}\n\ndata: [DONE]\n\n")?;

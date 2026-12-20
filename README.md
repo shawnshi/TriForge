@@ -138,7 +138,7 @@ Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass
 .\scripts\bundle_win11_runtime.ps1
 # .\scripts\bundle_win11_runtime.ps1 -PackageDist
 
-# 首次安装环境检查与离线全量测试门禁（50/50 通过，0 警告）
+# 首次安装环境检查与离线全量测试门禁（52/52 通过，0 警告）
 .\scripts\setup_win11_flm_npu.ps1 -CheckOnly
 cargo test --workspace --offline
 cargo build --release --offline --bins
@@ -198,7 +198,7 @@ TriForge 在单一端口上统一对外提供推理与管理接口，任何支�
 
 | HTTP 方法与路径 | 目标执行器 | 接口说明 | 
 | ----- | ----- | ----- | 
-| `POST /v1/chat/completions` | `TriSiliconScheduler` 动态分流 | 支持 `stream: true/false`、`reasoning_effort`（`auto` / `xhigh` / `high` / `low` / `off`）及 `X-Silicon-Target: auto|main|npu|prepass`；触达 `max_tokens` 时精确返回 `finish_reason: "length"`，响应头返回 `X-Silicon-Route` |
+| `POST /v1/chat/completions` | `TriSiliconScheduler` 动态分流 | **真逐 Token SSE 流式输出**（断连即停、UTF-8 多字节安全拼接）、支持 `reasoning_effort`（`auto` / `xhigh` / `high` / `low` / `off`）、`max_tokens` `1..=8192` 及 `X-Silicon-Target: auto|main|npu|prepass`；`usage` 下发 `prefill_duration_ttft`、`decoding_speed_tps` 与 `estimated_tok_per_sec`；触达上限返回 `finish_reason: "length"` |
 | `GET /health` | 轻量健康探针 | 返回运行状态、`safetensors_loaded`、AVX-512/ROCm/NPU 就绪状态与后台预热进度（`moe_warm_experts` / `moe_total_experts` / `moe_prefetch_completed`） |
 | `POST /v1/embeddings` | 100% `XDNA 2 NPU` 旁路 | 将本地 RAG 向量化请求直接零拷贝卸载至 FastFlowLM NPU 引擎，零主内存带宽争抢 | 
 | `GET /v1/models` | 三硅聚合目录 | 动态返回已加载的 35B 主引擎模型与本机已安装的 `npu/<tag>` 模型列表 | 
@@ -206,7 +206,7 @@ TriForge 在单一端口上统一对外提供推理与管理接口，任何支�
 | `GET /foundry/admin/state` | 内嵌控制面 | 返回守护进程 PID、端口、供电状态、32 GB 统一内存细分占用、已加载模型与最近日志 | 
 | `POST /foundry/admin/{models,service,cache}` | 内嵌控制面 | 供 Web UI 在线执行模型加载卸载、缓存路径切换、NPU 策略调整以及跨端口无缝热重启 | 
 
-遵循 [Unsloth Qwen4 官方采样规范](https://unsloth.ai/docs/zh/mo-xing/qwen4)，引擎会根据 `reasoning_effort` 自动切换最优解码超参：开启思考模式（`high` / `xhigh` / `low`）时采用 `temperature=1.0, top_p=0.95, top_k=20, presence_penalty=0.0` 并结构化分离 `reasoning_content` 与最终正文；关闭思考模式（`off`）时自动切换至 `temperature=0.7, top_p=0.80, top_k=20, presence_penalty=1.5`。当未指定 `reasoning_effort` 或传 `"auto"` 时，35B 主引擎按纯内容复杂度自动分级为 `Off (<30)`、`Low (30..45)` 或 `High (>=45)`；Web 控制台默认 `Max = 2048`，且思考模式（`max_tokens >= 128`）内置 **Thinking Budget Guard**（为正文预留 `max(30%, 96)` Token 并在超额时自动注入 `</think>\n`），杜绝“有思考无正文”。
+遵循 [Unsloth Qwen4 官方采样规范](https://unsloth.ai/docs/zh/mo-xing/qwen4)，引擎会根据 `reasoning_effort` 自动切换最优解码超参：开启思考模式（`high` / `xhigh` / `low`）时采用 `temperature=1.0, top_p=0.95, top_k=20, presence_penalty=0.0` 并结构化分离 `reasoning_content` 与最终正文；关闭思考模式（`off`）时自动切换至 `temperature=0.7, top_p=0.80, top_k=20, presence_penalty=1.5`（采样前零堆分配位图实时施加存在惩罚以抑制长文本复读循环）。当未指定 `reasoning_effort` 或传 `"auto"` 时，35B 主引擎按纯内容复杂度自动分级为 `Off (<30)`、`Low (30..45)` 或 `High (>=45)`；Web 控制台默认 `Max = 2048`（最高 `8192`），且思考模式（`max_tokens >= 128`）内置 **Thinking Budget Guard**（为正文预留 `max(30%, 96)` Token 并在超额时自动注入 `</think>\n`），杜绝“有思考无正文”。实机 SSE 验证首包延迟 **`~0.8–1.0s`**（`prefill_duration_ttft = 0.81–0.85s`、`decoding_speed_tps = 23.9–24.9 tok/s`）。
 
 ```powershell
 # PowerShell 调用示例：显式测试三硅自动路由并读取响应中的实际硅执行器标识
