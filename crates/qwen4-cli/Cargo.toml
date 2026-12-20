@@ -1,0 +1,22 @@
+[package]
+name = "qwen4-baremetal"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "TriForge: Zero-dependency bare-metal Rust Foundry Local-compatible CLI, embedded Web Console UI, and Tri-Silicon LLM runtime for Windows 11"
+
+[lib]
+name = "qwen4_baremetal"
+path = "src/lib.rs"
+
+[[bin]]
+name = "triforge"
+path = "src/bin/triforge.rs"
+
+[dependencies]
+qwen4-json = { path = "../qwen4-json" }
+qwen4-hal-win32 = { path = "../qwen4-hal-win32" }
+qwen4-hal-rocm = { path = "../qwen4-hal-rocm" }
+qwen4-hal-npu = { path = "../qwen4-hal-npu" }
+qwen4-kernels-zen5 = { path = "../qwen4-kernels-zen5" }
+qwen4-core = { path = "../qwen4-core" }

@@ -1,0 +1,883 @@
+//! AVX-512F + FMA vectorized vector/norm/activation/reduction kernels for Zen 5.
+//! Eliminates scalar `f32::exp()` loops in mHC (`663K exp/tok`), MoE SwiGLU, RMSNorm(+1),
+//! and reads `block_inject` inputs once across all 4 hyper-connection streams.
+
+#[inline(always)]
+fn has_avx512_fma() -> bool {
+    #[cfg(target_arch = "x86_64")]
+    {
+        std::is_x86_feature_detected!("avx512f") && std::is_x86_feature_detected!("fma")
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        false
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,fma")]
+#[inline]
+pub(crate) unsafe fn fast_exp_avx512(x: std::arch::x86_64::__m512) -> std::arch::x86_64::__m512 {
+    use std::arch::x86_64::*;
+
+    let x_clamped = _mm512_min_ps(
+        _mm512_max_ps(x, _mm512_set1_ps(-87.33654_f32)),
+        _mm512_set1_ps(88.37626_f32),
+    );
+    let log2e = _mm512_set1_ps(1.44269504_f32);
+    let fx = _mm512_roundscale_ps(_mm512_mul_ps(x_clamped, log2e), 0x08); // round-to-nearest-even
+
+    let ln2_hi = _mm512_set1_ps(0.693145751953125_f32);
+    let ln2_lo = _mm512_set1_ps(1.428606765330187e-6_f32);
+    let r = _mm512_fnmadd_ps(fx, ln2_lo, _mm512_fnmadd_ps(fx, ln2_hi, x_clamped));
+
+    let one = _mm512_set1_ps(1.0_f32);
+    let mut y = _mm512_set1_ps(1.0_f32 / 720.0_f32);
+    y = _mm512_fmadd_ps(y, r, _mm512_set1_ps(1.0_f32 / 120.0_f32));
+    y = _mm512_fmadd_ps(y, r, _mm512_set1_ps(1.0_f32 / 24.0_f32));
+    y = _mm512_fmadd_ps(y, r, _mm512_set1_ps(1.0_f32 / 6.0_f32));
+    y = _mm512_fmadd_ps(y, r, _mm512_set1_ps(0.5_f32));
+    y = _mm512_fmadd_ps(y, r, one);
+    y = _mm512_fmadd_ps(y, r, one);
+
+    let k_i32 = _mm512_cvtps_epi32(fx);
+    let exp_bits = _mm512_slli_epi32(_mm512_add_epi32(k_i32, _mm512_set1_epi32(127)), 23);
+    _mm512_mul_ps(y, _mm512_castsi512_ps(exp_bits))
+}
+
+#[inline]
+pub fn rmsnorm_1p_zen5(x: &[f32], weight: &[f32], eps: f32, out: &mut [f32]) {
+    let n = x.len();
+    debug_assert_eq!(n, out.len());
+    debug_assert!(weight.len() >= n);
+    if n == 0 {
+        return;
+    }
+
+    if has_avx512_fma() {
+        #[cfg(target_arch = "x86_64")]
+        unsafe {
+            rmsnorm_1p_avx512(x, weight, eps, out);
+            return;
+        }
+    }
+    rmsnorm_1p_scalar(x, weight, eps, out);
+}
+
+#[inline]
+pub fn grouped_rmsnorm_1p_zen5(
+    x: &[f32],
+    weight: &[f32],
+    group_size: usize,
+    eps: f32,
+    out: &mut [f32],
+) {
+    let gs = group_size.max(1);
+    debug_assert_eq!(x.len(), out.len());
+    debug_assert!(weight.len() >= x.len());
+    for (g_idx, (x_g, out_g)) in x.chunks_exact(gs).zip(out.chunks_exact_mut(gs)).enumerate() {
+        rmsnorm_1p_zen5(x_g, &weight[g_idx * gs..(g_idx + 1) * gs], eps, out_g);
+    }
+}
+
+#[inline]
+pub fn dot4_rows_bf16_zen5(x: &[f32], mat_4rows_bf16: &[u16], cols: usize) -> [f32; 4] {
+    debug_assert!(x.len() >= cols && mat_4rows_bf16.len() >= 4 * cols);
+    if has_avx512_fma() {
+        #[cfg(target_arch = "x86_64")]
+        unsafe {
+            return dot4_rows_bf16_avx512(x, mat_4rows_bf16, cols);
+        }
+    }
+    let mut res = [0.0f32; 4];
+    for s in 0..4 {
+        let row = &mat_4rows_bf16[s * cols..(s + 1) * cols];
+        let mut dot = 0.0f32;
+        for d in 0..cols {
+            dot = x[d].mul_add(f32::from_bits((row[d] as u32) << 16), dot);
+        }
+        res[s] = dot;
+    }
+    res
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,fma")]
+unsafe fn dot4_rows_bf16_avx512(x: &[f32], mat_4rows_bf16: &[u16], cols: usize) -> [f32; 4] {
+    use std::arch::x86_64::*;
+
+    let xp = x.as_ptr();
+    let r0 = mat_4rows_bf16.as_ptr();
+    let r1 = r0.add(cols);
+    let r2 = r1.add(cols);
+    let r3 = r2.add(cols);
+
+    let mut a0 = _mm512_setzero_ps();
+    let mut a1 = _mm512_setzero_ps();
+    let mut a2 = _mm512_setzero_ps();
+    let mut a3 = _mm512_setzero_ps();
+
+    let mut i = 0usize;
+    while i + 16 <= cols {
+        let xv = _mm512_loadu_ps(xp.add(i));
+        let w0 = _mm512_castsi512_ps(_mm512_slli_epi32(
+            _mm512_cvtepu16_epi32(_mm256_loadu_si256(r0.add(i) as *const __m256i)),
+            16,
+        ));
+        let w1 = _mm512_castsi512_ps(_mm512_slli_epi32(
+            _mm512_cvtepu16_epi32(_mm256_loadu_si256(r1.add(i) as *const __m256i)),
+            16,
+        ));
+        let w2 = _mm512_castsi512_ps(_mm512_slli_epi32(
+            _mm512_cvtepu16_epi32(_mm256_loadu_si256(r2.add(i) as *const __m256i)),
+            16,
+        ));
+        let w3 = _mm512_castsi512_ps(_mm512_slli_epi32(
+            _mm512_cvtepu16_epi32(_mm256_loadu_si256(r3.add(i) as *const __m256i)),
+            16,
+        ));
+        a0 = _mm512_fmadd_ps(xv, w0, a0);
+        a1 = _mm512_fmadd_ps(xv, w1, a1);
+        a2 = _mm512_fmadd_ps(xv, w2, a2);
+        a3 = _mm512_fmadd_ps(xv, w3, a3);
+        i += 16;
+    }
+
+    let mut out = [0.0f32; 4];
+    _mm_storeu_ps(out.as_mut_ptr(), hsum4_avx512(a0, a1, a2, a3));
+    while i < cols {
+        let xv = *xp.add(i);
+        out[0] = xv.mul_add(f32::from_bits((*r0.add(i) as u32) << 16), out[0]);
+        out[1] = xv.mul_add(f32::from_bits((*r1.add(i) as u32) << 16), out[1]);
+        out[2] = xv.mul_add(f32::from_bits((*r2.add(i) as u32) << 16), out[2]);
+        out[3] = xv.mul_add(f32::from_bits((*r3.add(i) as u32) << 16), out[3]);
+        i += 1;
+    }
+    out
+}
+
+#[inline]
+pub fn dot4_rows_f32_zen5(x: &[f32], mat_4rows: &[f32], cols: usize) -> [f32; 4] {
+    debug_assert!(x.len() >= cols && mat_4rows.len() >= 4 * cols);
+    if has_avx512_fma() {
+        #[cfg(target_arch = "x86_64")]
+        unsafe {
+            return dot4_rows_f32_avx512(x, mat_4rows, cols);
+        }
+    }
+    let mut res = [0.0f32; 4];
+    for s in 0..4 {
+        let row = &mat_4rows[s * cols..(s + 1) * cols];
+        let mut dot = 0.0f32;
+        for d in 0..cols {
+            dot = x[d].mul_add(row[d], dot);
+        }
+        res[s] = dot;
+    }
+    res
+}
+
+#[inline]
+pub fn hc_collapse_gated_mean_zen5(
+    hc_normed: &[f32],
+    mix_weights: &[f32],
+    h_dim: usize,
+    out: &mut [f32],
+) {
+    debug_assert!(hc_normed.len() >= 4 * h_dim);
+    debug_assert!(mix_weights.len() >= 4 * h_dim);
+    debug_assert!(out.len() >= h_dim);
+    if has_avx512_fma() {
+        #[cfg(target_arch = "x86_64")]
+        unsafe {
+            hc_collapse_gated_mean_avx512(hc_normed, mix_weights, h_dim, out);
+            return;
+        }
+    }
+    for d in 0..h_dim {
+        let w0 = 1.0f32 / (1.0f32 + (-mix_weights[d]).exp());
+        let w1 = 1.0f32 / (1.0f32 + (-mix_weights[h_dim + d]).exp());
+        let w2 = 1.0f32 / (1.0f32 + (-mix_weights[2 * h_dim + d]).exp());
+        let w3 = 1.0f32 / (1.0f32 + (-mix_weights[3 * h_dim + d]).exp());
+        out[d] = 0.25f32
+            * (w0 * hc_normed[d]
+                + w1 * hc_normed[h_dim + d]
+                + w2 * hc_normed[2 * h_dim + d]
+                + w3 * hc_normed[3 * h_dim + d]);
+    }
+}
+
+#[inline]
+pub fn silu_scale_inplace_zen5(v: &mut [f32], scale: f32) {
+    if has_avx512_fma() {
+        #[cfg(target_arch = "x86_64")]
+        unsafe {
+            silu_scale_inplace_avx512(v, scale);
+            return;
+        }
+    }
+    for x in v.iter_mut() {
+        let s = *x * scale;
+        *x = s / (1.0f32 + (-s).exp());
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f")]
+#[inline]
+pub(crate) unsafe fn hsum4_avx512(
+    a0: std::arch::x86_64::__m512,
+    a1: std::arch::x86_64::__m512,
+    a2: std::arch::x86_64::__m512,
+    a3: std::arch::x86_64::__m512,
+) -> std::arch::x86_64::__m128 {
+    use std::arch::x86_64::*;
+
+    let v0 = _mm256_add_ps(_mm512_castps512_ps256(a0), _mm512_extractf32x8_ps(a0, 1));
+    let v1 = _mm256_add_ps(_mm512_castps512_ps256(a1), _mm512_extractf32x8_ps(a1, 1));
+    let v2 = _mm256_add_ps(_mm512_castps512_ps256(a2), _mm512_extractf32x8_ps(a2, 1));
+    let v3 = _mm256_add_ps(_mm512_castps512_ps256(a3), _mm512_extractf32x8_ps(a3, 1));
+
+    let x0 = _mm_add_ps(_mm256_castps256_ps128(v0), _mm256_extractf128_ps(v0, 1));
+    let x1 = _mm_add_ps(_mm256_castps256_ps128(v1), _mm256_extractf128_ps(v1, 1));
+    let x2 = _mm_add_ps(_mm256_castps256_ps128(v2), _mm256_extractf128_ps(v2, 1));
+    let x3 = _mm_add_ps(_mm256_castps256_ps128(v3), _mm256_extractf128_ps(v3, 1));
+
+    let t0 = _mm_unpacklo_ps(x0, x1);
+    let t1 = _mm_unpackhi_ps(x0, x1);
+    let t2 = _mm_unpacklo_ps(x2, x3);
+    let t3 = _mm_unpackhi_ps(x2, x3);
+
+    let c0 = _mm_movelh_ps(t0, t2);
+    let c1 = _mm_movehl_ps(t2, t0);
+    let c2 = _mm_movelh_ps(t1, t3);
+    let c3 = _mm_movehl_ps(t3, t1);
+
+    _mm_add_ps(_mm_add_ps(c0, c1), _mm_add_ps(c2, c3))
+}
+
+#[inline]
+pub fn causal_conv1d_silu_soa_zen5(
+    x: &mut [f32],
+    conv_state_soa: &mut [f32],
+    weight_soa: &[f32],
+) {
+    let channels = x.len();
+    if channels == 0 || weight_soa.len() < channels * 4 || conv_state_soa.len() < channels * 3 {
+        return;
+    }
+    if has_avx512_fma() {
+        #[cfg(target_arch = "x86_64")]
+        unsafe {
+            causal_conv1d_silu_soa_avx512(x, conv_state_soa, weight_soa, channels);
+            return;
+        }
+    }
+    causal_conv1d_silu_soa_scalar(x, conv_state_soa, weight_soa, channels);
+}
+
+#[inline]
+fn causal_conv1d_silu_soa_scalar(
+    x: &mut [f32],
+    conv_state_soa: &mut [f32],
+    weight_soa: &[f32],
+    channels: usize,
+) {
+    let (s0, rest) = conv_state_soa[..channels * 3].split_at_mut(channels);
+    let (s1, s2) = rest.split_at_mut(channels);
+    let w0 = &weight_soa[..channels];
+    let w1 = &weight_soa[channels..2 * channels];
+    let w2 = &weight_soa[2 * channels..3 * channels];
+    let w3 = &weight_soa[3 * channels..4 * channels];
+    for c in 0..channels {
+        let cur = x[c];
+        let acc = s0[c].mul_add(w0[c], s1[c].mul_add(w1[c], s2[c].mul_add(w2[c], cur * w3[c])));
+        s0[c] = s1[c];
+        s1[c] = s2[c];
+        s2[c] = cur;
+        x[c] = acc / (1.0f32 + (-acc).exp());
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,fma")]
+unsafe fn causal_conv1d_silu_soa_avx512(
+    x: &mut [f32],
+    conv_state_soa: &mut [f32],
+    weight_soa: &[f32],
+    channels: usize,
+) {
+    use std::arch::x86_64::*;
+
+    let xp = x.as_mut_ptr();
+    let s0p = conv_state_soa.as_mut_ptr();
+    let s1p = s0p.add(channels);
+    let s2p = s1p.add(channels);
+    let w0p = weight_soa.as_ptr();
+    let w1p = w0p.add(channels);
+    let w2p = w1p.add(channels);
+    let w3p = w2p.add(channels);
+    let one = _mm512_set1_ps(1.0f32);
+    let neg_zero = _mm512_set1_ps(-0.0f32);
+
+    let mut c = 0usize;
+    while c + 16 <= channels {
+        let cur = _mm512_loadu_ps(xp.add(c));
+        let h0 = _mm512_loadu_ps(s0p.add(c));
+        let h1 = _mm512_loadu_ps(s1p.add(c));
+        let h2 = _mm512_loadu_ps(s2p.add(c));
+        let acc = _mm512_fmadd_ps(
+            h0,
+            _mm512_loadu_ps(w0p.add(c)),
+            _mm512_fmadd_ps(
+                h1,
+                _mm512_loadu_ps(w1p.add(c)),
+                _mm512_fmadd_ps(
+                    h2,
+                    _mm512_loadu_ps(w2p.add(c)),
+                    _mm512_mul_ps(cur, _mm512_loadu_ps(w3p.add(c))),
+                ),
+            ),
+        );
+        _mm512_storeu_ps(s0p.add(c), h1);
+        _mm512_storeu_ps(s1p.add(c), h2);
+        _mm512_storeu_ps(s2p.add(c), cur);
+        let denom = _mm512_add_ps(one, fast_exp_avx512(_mm512_xor_ps(acc, neg_zero)));
+        _mm512_storeu_ps(xp.add(c), _mm512_div_ps(acc, denom));
+        c += 16;
+    }
+    while c < channels {
+        let cur = *xp.add(c);
+        let h0 = *s0p.add(c);
+        let h1 = *s1p.add(c);
+        let h2 = *s2p.add(c);
+        let acc = h0.mul_add(
+            *w0p.add(c),
+            h1.mul_add(*w1p.add(c), h2.mul_add(*w2p.add(c), cur * *w3p.add(c))),
+        );
+        *s0p.add(c) = h1;
+        *s1p.add(c) = h2;
+        *s2p.add(c) = cur;
+        *xp.add(c) = acc / (1.0f32 + (-acc).exp());
+        c += 1;
+    }
+}
+
+#[inline]
+pub fn l2_norm_heads_zen5(
+    vec: &mut [f32],
+    num_heads: usize,
+    head_dim: usize,
+    extra_scale: f32,
+    eps: f32,
+) {
+    if num_heads == 0 || head_dim == 0 || vec.len() < num_heads * head_dim {
+        return;
+    }
+    if has_avx512_fma() {
+        #[cfg(target_arch = "x86_64")]
+        unsafe {
+            l2_norm_heads_avx512(vec, num_heads, head_dim, extra_scale, eps);
+            return;
+        }
+    }
+    l2_norm_heads_scalar(vec, num_heads, head_dim, extra_scale, eps);
+}
+
+#[inline]
+fn l2_norm_heads_scalar(
+    vec: &mut [f32],
+    num_heads: usize,
+    head_dim: usize,
+    extra_scale: f32,
+    eps: f32,
+) {
+    for h in 0..num_heads {
+        let slice = &mut vec[h * head_dim..(h + 1) * head_dim];
+        let mut sq = 0.0f32;
+        for &v in slice.iter() {
+            sq = v.mul_add(v, sq);
+        }
+        let inv = extra_scale / (sq + eps).sqrt();
+        for v in slice.iter_mut() {
+            *v *= inv;
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,fma")]
+unsafe fn l2_norm_heads_avx512(
+    vec: &mut [f32],
+    num_heads: usize,
+    head_dim: usize,
+    extra_scale: f32,
+    eps: f32,
+) {
+    use std::arch::x86_64::*;
+
+    let base = vec.as_mut_ptr();
+    for h in 0..num_heads {
+        let hp = base.add(h * head_dim);
+        let mut acc0 = _mm512_setzero_ps();
+        let mut acc1 = _mm512_setzero_ps();
+        let mut i = 0usize;
+        while i + 32 <= head_dim {
+            let v0 = _mm512_loadu_ps(hp.add(i));
+            let v1 = _mm512_loadu_ps(hp.add(i + 16));
+            acc0 = _mm512_fmadd_ps(v0, v0, acc0);
+            acc1 = _mm512_fmadd_ps(v1, v1, acc1);
+            i += 32;
+        }
+        while i + 16 <= head_dim {
+            let v0 = _mm512_loadu_ps(hp.add(i));
+            acc0 = _mm512_fmadd_ps(v0, v0, acc0);
+            i += 16;
+        }
+        let mut sq = _mm512_reduce_add_ps(_mm512_add_ps(acc0, acc1));
+        while i < head_dim {
+            let v = *hp.add(i);
+            sq = v.mul_add(v, sq);
+            i += 1;
+        }
+        let inv = extra_scale / (sq + eps).sqrt();
+        let inv_v = _mm512_set1_ps(inv);
+        let mut j = 0usize;
+        while j + 16 <= head_dim {
+            _mm512_storeu_ps(hp.add(j), _mm512_mul_ps(_mm512_loadu_ps(hp.add(j)), inv_v));
+            j += 16;
+        }
+        while j < head_dim {
+            *hp.add(j) *= inv;
+            j += 1;
+        }
+    }
+}
+
+#[inline]
+pub fn weighted_accum_f32_zen5(dst: &mut [f32], src: &[f32], weight: f32) {
+    let n = dst.len().min(src.len());
+    if n == 0 {
+        return;
+    }
+    if has_avx512_fma() {
+        #[cfg(target_arch = "x86_64")]
+        unsafe {
+            weighted_accum_f32_avx512(dst, src, weight, n);
+            return;
+        }
+    }
+    for i in 0..n {
+        dst[i] = weight.mul_add(src[i], dst[i]);
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,fma")]
+unsafe fn weighted_accum_f32_avx512(dst: &mut [f32], src: &[f32], weight: f32, n: usize) {
+    use std::arch::x86_64::*;
+
+    let dp = dst.as_mut_ptr();
+    let sp = src.as_ptr();
+    let wv = _mm512_set1_ps(weight);
+    let mut i = 0usize;
+    while i + 32 <= n {
+        let d0 = _mm512_loadu_ps(dp.add(i));
+        let d1 = _mm512_loadu_ps(dp.add(i + 16));
+        let s0 = _mm512_loadu_ps(sp.add(i));
+        let s1 = _mm512_loadu_ps(sp.add(i + 16));
+        _mm512_storeu_ps(dp.add(i), _mm512_fmadd_ps(wv, s0, d0));
+        _mm512_storeu_ps(dp.add(i + 16), _mm512_fmadd_ps(wv, s1, d1));
+        i += 32;
+    }
+    while i + 16 <= n {
+        let d0 = _mm512_loadu_ps(dp.add(i));
+        let s0 = _mm512_loadu_ps(sp.add(i));
+        _mm512_storeu_ps(dp.add(i), _mm512_fmadd_ps(wv, s0, d0));
+        i += 16;
+    }
+    while i < n {
+        *dp.add(i) = weight.mul_add(*sp.add(i), *dp.add(i));
+        i += 1;
+    }
+}
+
+#[inline]
+pub fn swiglu_zen5(gate: &[f32], up: &[f32], out: &mut [f32]) {
+    let n = out.len();
+    debug_assert!(gate.len() >= n && up.len() >= n);
+    if has_avx512_fma() {
+        #[cfg(target_arch = "x86_64")]
+        unsafe {
+            swiglu_avx512(gate, up, out);
+            return;
+        }
+    }
+    for i in 0..n {
+        let g = gate[i];
+        out[i] = (g / (1.0f32 + (-g).exp())) * up[i];
+    }
+}
+
+#[inline]
+fn rmsnorm_1p_scalar(x: &[f32], weight: &[f32], eps: f32, out: &mut [f32]) {
+    let mut sq = 0.0f32;
+    for &v in x {
+        sq = v.mul_add(v, sq);
+    }
+    let inv = 1.0f32 / ((sq / (x.len() as f32)) + eps).sqrt();
+    for i in 0..x.len() {
+        out[i] = x[i] * inv * (1.0f32 + weight[i]);
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,fma")]
+unsafe fn rmsnorm_1p_avx512(x: &[f32], weight: &[f32], eps: f32, out: &mut [f32]) {
+    use std::arch::x86_64::*;
+    let n = x.len();
+    let xp = x.as_ptr();
+    let wp = weight.as_ptr();
+    let op = out.as_mut_ptr();
+
+    let mut acc0 = _mm512_setzero_ps();
+    let mut acc1 = _mm512_setzero_ps();
+    let mut i = 0usize;
+    while i + 32 <= n {
+        let v0 = _mm512_loadu_ps(xp.add(i));
+        let v1 = _mm512_loadu_ps(xp.add(i + 16));
+        acc0 = _mm512_fmadd_ps(v0, v0, acc0);
+        acc1 = _mm512_fmadd_ps(v1, v1, acc1);
+        i += 32;
+    }
+    while i + 16 <= n {
+        let v0 = _mm512_loadu_ps(xp.add(i));
+        acc0 = _mm512_fmadd_ps(v0, v0, acc0);
+        i += 16;
+    }
+    let mut sq = _mm512_reduce_add_ps(_mm512_add_ps(acc0, acc1));
+    while i < n {
+        let v = *xp.add(i);
+        sq = v.mul_add(v, sq);
+        i += 1;
+    }
+
+    let inv = 1.0f32 / ((sq / (n as f32)) + eps).sqrt();
+    let inv_v = _mm512_set1_ps(inv);
+    let one = _mm512_set1_ps(1.0f32);
+    let mut j = 0usize;
+    while j + 16 <= n {
+        let xv = _mm512_loadu_ps(xp.add(j));
+        let wv = _mm512_add_ps(one, _mm512_loadu_ps(wp.add(j)));
+        _mm512_storeu_ps(op.add(j), _mm512_mul_ps(_mm512_mul_ps(xv, inv_v), wv));
+        j += 16;
+    }
+    while j < n {
+        *op.add(j) = *xp.add(j) * inv * (1.0f32 + *wp.add(j));
+        j += 1;
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,fma")]
+unsafe fn dot4_rows_f32_avx512(x: &[f32], mat_4rows: &[f32], cols: usize) -> [f32; 4] {
+    use std::arch::x86_64::*;
+    let xp = x.as_ptr();
+    let r0 = mat_4rows.as_ptr();
+    let r1 = r0.add(cols);
+    let r2 = r1.add(cols);
+    let r3 = r2.add(cols);
+
+    let mut a0 = _mm512_setzero_ps();
+    let mut a1 = _mm512_setzero_ps();
+    let mut a2 = _mm512_setzero_ps();
+    let mut a3 = _mm512_setzero_ps();
+
+    let mut i = 0usize;
+    while i + 16 <= cols {
+        let xv = _mm512_loadu_ps(xp.add(i));
+        a0 = _mm512_fmadd_ps(xv, _mm512_loadu_ps(r0.add(i)), a0);
+        a1 = _mm512_fmadd_ps(xv, _mm512_loadu_ps(r1.add(i)), a1);
+        a2 = _mm512_fmadd_ps(xv, _mm512_loadu_ps(r2.add(i)), a2);
+        a3 = _mm512_fmadd_ps(xv, _mm512_loadu_ps(r3.add(i)), a3);
+        i += 16;
+    }
+
+    let mut out = [
+        _mm512_reduce_add_ps(a0),
+        _mm512_reduce_add_ps(a1),
+        _mm512_reduce_add_ps(a2),
+        _mm512_reduce_add_ps(a3),
+    ];
+    while i < cols {
+        let xv = *xp.add(i);
+        out[0] = xv.mul_add(*r0.add(i), out[0]);
+        out[1] = xv.mul_add(*r1.add(i), out[1]);
+        out[2] = xv.mul_add(*r2.add(i), out[2]);
+        out[3] = xv.mul_add(*r3.add(i), out[3]);
+        i += 1;
+    }
+    out
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,fma")]
+unsafe fn hc_collapse_gated_mean_avx512(
+    hc_normed: &[f32],
+    mix_weights: &[f32],
+    h_dim: usize,
+    out: &mut [f32],
+) {
+    use std::arch::x86_64::*;
+    let np0 = hc_normed.as_ptr();
+    let np1 = np0.add(h_dim);
+    let np2 = np1.add(h_dim);
+    let np3 = np2.add(h_dim);
+    let mp0 = mix_weights.as_ptr();
+    let mp1 = mp0.add(h_dim);
+    let mp2 = mp1.add(h_dim);
+    let mp3 = mp2.add(h_dim);
+    let op = out.as_mut_ptr();
+
+    let one = _mm512_set1_ps(1.0f32);
+    let two = _mm512_set1_ps(2.0f32);
+    let qtr = _mm512_set1_ps(0.25f32);
+    let neg_zero = _mm512_set1_ps(-0.0f32);
+
+    #[inline(always)]
+    unsafe fn rcp_nr_avx512(d: __m512, two: __m512) -> __m512 {
+        let r = _mm512_rcp14_ps(d);
+        _mm512_mul_ps(r, _mm512_fnmadd_ps(d, r, two))
+    }
+
+    let mut d = 0usize;
+    while d + 16 <= h_dim {
+        let s0 = rcp_nr_avx512(_mm512_add_ps(one, fast_exp_avx512(_mm512_xor_ps(_mm512_loadu_ps(mp0.add(d)), neg_zero))), two);
+        let s1 = rcp_nr_avx512(_mm512_add_ps(one, fast_exp_avx512(_mm512_xor_ps(_mm512_loadu_ps(mp1.add(d)), neg_zero))), two);
+        let s2 = rcp_nr_avx512(_mm512_add_ps(one, fast_exp_avx512(_mm512_xor_ps(_mm512_loadu_ps(mp2.add(d)), neg_zero))), two);
+        let s3 = rcp_nr_avx512(_mm512_add_ps(one, fast_exp_avx512(_mm512_xor_ps(_mm512_loadu_ps(mp3.add(d)), neg_zero))), two);
+
+        let mut acc = _mm512_mul_ps(s0, _mm512_loadu_ps(np0.add(d)));
+        acc = _mm512_fmadd_ps(s1, _mm512_loadu_ps(np1.add(d)), acc);
+        acc = _mm512_fmadd_ps(s2, _mm512_loadu_ps(np2.add(d)), acc);
+        acc = _mm512_fmadd_ps(s3, _mm512_loadu_ps(np3.add(d)), acc);
+        _mm512_storeu_ps(op.add(d), _mm512_mul_ps(acc, qtr));
+        d += 16;
+    }
+    while d < h_dim {
+        let w0 = 1.0f32 / (1.0f32 + (-*mp0.add(d)).exp());
+        let w1 = 1.0f32 / (1.0f32 + (-*mp1.add(d)).exp());
+        let w2 = 1.0f32 / (1.0f32 + (-*mp2.add(d)).exp());
+        let w3 = 1.0f32 / (1.0f32 + (-*mp3.add(d)).exp());
+        *op.add(d) = 0.25f32
+            * (w0 * *np0.add(d) + w1 * *np1.add(d) + w2 * *np2.add(d) + w3 * *np3.add(d));
+        d += 1;
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,fma")]
+unsafe fn silu_scale_inplace_avx512(v: &mut [f32], scale: f32) {
+    use std::arch::x86_64::*;
+    let n = v.len();
+    let vp = v.as_mut_ptr();
+    let sc_v = _mm512_set1_ps(scale);
+    let one = _mm512_set1_ps(1.0f32);
+    let neg_zero = _mm512_set1_ps(-0.0f32);
+
+    let mut i = 0usize;
+    while i + 16 <= n {
+        let x = _mm512_mul_ps(_mm512_loadu_ps(vp.add(i)), sc_v);
+        let denom = _mm512_add_ps(one, fast_exp_avx512(_mm512_xor_ps(x, neg_zero)));
+        _mm512_storeu_ps(vp.add(i), _mm512_div_ps(x, denom));
+        i += 16;
+    }
+    while i < n {
+        let s = *vp.add(i) * scale;
+        *vp.add(i) = s / (1.0f32 + (-s).exp());
+        i += 1;
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,fma")]
+unsafe fn swiglu_avx512(gate: &[f32], up: &[f32], out: &mut [f32]) {
+    use std::arch::x86_64::*;
+    let n = out.len();
+    let gp = gate.as_ptr();
+    let up_p = up.as_ptr();
+    let op = out.as_mut_ptr();
+    let one = _mm512_set1_ps(1.0f32);
+    let neg_zero = _mm512_set1_ps(-0.0f32);
+
+    let mut i = 0usize;
+    while i + 16 <= n {
+        let gv = _mm512_loadu_ps(gp.add(i));
+        let uv = _mm512_loadu_ps(up_p.add(i));
+        let sig_g = _mm512_div_ps(gv, _mm512_add_ps(one, fast_exp_avx512(_mm512_xor_ps(gv, neg_zero))));
+        _mm512_storeu_ps(op.add(i), _mm512_mul_ps(sig_g, uv));
+        i += 16;
+    }
+    while i < n {
+        let g = *gp.add(i);
+        *op.add(i) = (g / (1.0f32 + (-g).exp())) * *up_p.add(i);
+        i += 1;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_simd_ops_parity_with_scalar() {
+        let n = 2048usize;
+        let x: Vec<f32> = (0..n).map(|i| (((i * 37) % 101) as f32 - 50.0) * 0.08).collect();
+        let w: Vec<f32> = (0..n).map(|i| ((i % 73) as f32 - 36.0) * 0.01).collect();
+        let mut out_simd = vec![0.0f32; n];
+        let mut out_ref = vec![0.0f32; n];
+        rmsnorm_1p_zen5(&x, &w, 1e-6, &mut out_simd);
+        rmsnorm_1p_scalar(&x, &w, 1e-6, &mut out_ref);
+        let max_norm_err = out_simd
+            .iter()
+            .zip(&out_ref)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(max_norm_err < 1e-5, "rmsnorm_1p max_err={max_norm_err}");
+
+        let hc_n: Vec<f32> = (0..4 * n).map(|i| ((i as f32) * 0.013).sin() * 2.0).collect();
+        let mw: Vec<f32> = (0..4 * n).map(|i| ((i as f32) * 0.029).cos() * 4.0).collect();
+        let mut col_simd = vec![0.0f32; n];
+        hc_collapse_gated_mean_zen5(&hc_n, &mw, n, &mut col_simd);
+        for d in 0..n {
+            let w0 = 1.0f32 / (1.0f32 + (-mw[d]).exp());
+            let w1 = 1.0f32 / (1.0f32 + (-mw[n + d]).exp());
+            let w2 = 1.0f32 / (1.0f32 + (-mw[2 * n + d]).exp());
+            let w3 = 1.0f32 / (1.0f32 + (-mw[3 * n + d]).exp());
+            let r = 0.25 * (w0 * hc_n[d] + w1 * hc_n[n + d] + w2 * hc_n[2 * n + d] + w3 * hc_n[3 * n + d]);
+            assert!((col_simd[d] - r).abs() < 1e-5, "collapse drift at {d}");
+        }
+
+        let dots = dot4_rows_f32_zen5(&x, &hc_n, n);
+        for s in 0..4 {
+            let ref_d: f32 = x.iter().zip(&hc_n[s * n..(s + 1) * n]).map(|(a, b)| a * b).sum();
+            assert!((dots[s] - ref_d).abs() < 1e-3, "dot4 stream {s}");
+        }
+
+        let hc_bf16: Vec<u16> = hc_n
+            .iter()
+            .map(|&v| crate::q8_dense::f32_to_bf16(v))
+            .collect();
+        let dots_bf16 = dot4_rows_bf16_zen5(&x, &hc_bf16, n);
+        for s in 0..4 {
+            let ref_d: f32 = x
+                .iter()
+                .zip(&hc_bf16[s * n..(s + 1) * n])
+                .map(|(&a, &b)| a * crate::q8_dense::bf16_to_f32(b))
+                .sum();
+            assert!(
+                (dots_bf16[s] - ref_d).abs() < 1e-3,
+                "dot4_bf16 stream {s}: got {} vs {}",
+                dots_bf16[s],
+                ref_d
+            );
+        }
+
+        let mut s_v = mw[..256].to_vec();
+        let s_orig = s_v.clone();
+        silu_scale_inplace_zen5(&mut s_v, 0.25);
+        for i in 0..256 {
+            let sc = s_orig[i] * 0.25;
+            let r = sc / (1.0f32 + (-sc).exp());
+            assert!((s_v[i] - r).abs() < 1e-5, "silu_scale at {i}");
+        }
+
+        let mut sw_out = vec![0.0f32; 512];
+        swiglu_zen5(&mw[..512], &hc_n[..512], &mut sw_out);
+        for i in 0..512 {
+            let g = mw[i];
+            let r = (g / (1.0f32 + (-g).exp())) * hc_n[i];
+            assert!((sw_out[i] - r).abs() < 1e-5, "swiglu at {i}");
+        }
+    }
+
+    #[test]
+    fn test_causal_conv1d_silu_soa_and_l2_norm_parity() {
+        let channels = 147usize; // non-multiple of 16 to exercise tail
+        let x_init: Vec<f32> = (0..channels).map(|c| ((c as f32) * 0.11).sin() * 0.9).collect();
+        let state_aos_init: Vec<f32> = (0..channels * 3)
+            .map(|i| ((i as f32) * 0.07).cos() * 0.5)
+            .collect();
+        let weight_aos: Vec<f32> = (0..channels * 4)
+            .map(|i| ((i as f32) * 0.05).sin() * 0.4)
+            .collect();
+
+        // Scalar AoS reference
+        let mut x_ref = x_init.clone();
+        let mut st_aos = state_aos_init.clone();
+        for c in 0..channels {
+            let hs = &mut st_aos[c * 3..c * 3 + 3];
+            let w = &weight_aos[c * 4..c * 4 + 4];
+            let cur = x_ref[c];
+            let acc = hs[0].mul_add(w[0], hs[1].mul_add(w[1], hs[2].mul_add(w[2], cur * w[3])));
+            hs[0] = hs[1];
+            hs[1] = hs[2];
+            hs[2] = cur;
+            x_ref[c] = acc / (1.0f32 + (-acc).exp());
+        }
+
+        // Convert to SoA
+        let mut st_soa = vec![0.0f32; channels * 3];
+        let mut w_soa = vec![0.0f32; channels * 4];
+        for c in 0..channels {
+            for t in 0..3 {
+                st_soa[t * channels + c] = state_aos_init[c * 3 + t];
+            }
+            for t in 0..4 {
+                w_soa[t * channels + c] = weight_aos[c * 4 + t];
+            }
+        }
+        let mut x_simd = x_init;
+        causal_conv1d_silu_soa_zen5(&mut x_simd, &mut st_soa, &w_soa);
+        for c in 0..channels {
+            let dx = (x_simd[c] - x_ref[c]).abs();
+            assert!(dx < 1e-5, "conv1d out drift at {c}: {dx}");
+            for t in 0..3 {
+                let ds = (st_soa[t * channels + c] - st_aos[c * 3 + t]).abs();
+                assert!(ds < 1e-6, "conv1d state drift at ({t},{c}): {ds}");
+            }
+        }
+
+        // l2_norm_heads parity
+        let num_heads = 16usize;
+        let head_dim = 128usize;
+        let mut v_simd: Vec<f32> = (0..num_heads * head_dim)
+            .map(|i| ((i as f32) * 0.031).sin() * 2.0)
+            .collect();
+        let mut v_ref = v_simd.clone();
+        l2_norm_heads_zen5(&mut v_simd, num_heads, head_dim, 1.0 / 128.0f32.sqrt(), 1e-6);
+        l2_norm_heads_scalar(&mut v_ref, num_heads, head_dim, 1.0 / 128.0f32.sqrt(), 1e-6);
+        let max_err = v_simd
+            .iter()
+            .zip(&v_ref)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(max_err < 1e-5, "l2_norm_heads max_err={max_err}");
+
+        let n_acc = 2067usize;
+        let src: Vec<f32> = (0..n_acc).map(|i| ((i as f32) * 0.017).sin() * 1.5).collect();
+        let mut dst_simd: Vec<f32> = (0..n_acc).map(|i| ((i as f32) * 0.023).cos() * 0.8).collect();
+        let mut dst_ref = dst_simd.clone();
+        let w_acc = 0.37f32;
+        weighted_accum_f32_zen5(&mut dst_simd, &src, w_acc);
+        for i in 0..n_acc {
+            dst_ref[i] = w_acc.mul_add(src[i], dst_ref[i]);
+        }
+        let acc_err = dst_simd
+            .iter()
+            .zip(&dst_ref)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(acc_err < 1e-6, "weighted_accum max_err={acc_err}");
+    }
+}

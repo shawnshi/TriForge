@@ -1,0 +1,9 @@
+[package]
+name = "qwen4-hal-rocm"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Dynamic Windows amdhip64.dll / hiprtc64.dll bare-metal FFI with APU zero-copy unified memory and RDNA 3.5 gfx1150 Wave32 kernel dispatch"
+
+[dependencies]
+qwen4-hal-win32 = { path = "../qwen4-hal-win32" }

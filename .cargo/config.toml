@@ -1,0 +1,8 @@
+# 通用 x86_64 AVX2 基线编译配置 + 运行时 Zen 5 AVX-512 (VBMI/VNNI/BF16) 动态分派
+# 热点算子 (nf4.rs / q8_dense.rs) 已使用 #[target_feature] + is_x86_feature_detected!，
+# 因此在 Zen 5 上自动全速走 512-bit AVX-512，在仅支持 AVX2 的主机上安全回退不触发非法指令。
+[target.x86_64-pc-windows-msvc]
+rustflags = [
+    "-C", "target-feature=+avx2,+fma,+f16c",
+    "-C", "link-arg=/STACK:16777216",
+]

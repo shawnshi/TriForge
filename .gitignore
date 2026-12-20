@@ -1,0 +1,27 @@
+# Rust / Cargo build outputs
+/target/
+**/*.rs.bk
+Cargo.lock
+
+# Compiled GPU / HIP code objects, bundled vendor runtimes & portable dist
+kernels/*.hsaco
+/dist/
+runtime/flm/
+runtime/rocm/*.dll
+runtime/rocm/*.hsaco
+*.pdb
+*.exp
+*.lib
+
+# Local runtime state, logs & cached model weights
+.qwen4_foundry/
+models/
+*.safetensors
+*.gguf
+*.q4nx
+
+# Editor & OS metadata
+.vscode/
+.idea/
+Thumbs.db
+.DS_Store

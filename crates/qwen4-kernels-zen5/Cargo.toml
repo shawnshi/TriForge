@@ -1,0 +1,9 @@
+[package]
+name = "qwen4-kernels-zen5"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "AMD Zen 5 bare-metal AVX-512 (VBMI + BF16 + VNNI) fused NF4 / Q8_0 / GDN SIMD kernels and _mm_pause() lock-free spin thread pool"
+
+[dependencies]
+qwen4-hal-win32 = { path = "../qwen4-hal-win32" }

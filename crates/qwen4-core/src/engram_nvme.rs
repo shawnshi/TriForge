@@ -1,0 +1,653 @@
+//! 第 2 层 20.5 GB FP8 N-gram 嵌入表 (`engram` / PLE) 的 **Layer-0 -> Layer-2 异步超前 NVMe IOCP 直读引擎**。
+//!
+//! 物理延迟隐藏机制：
+//! Qwen4-35B-A3B 仅在第 2 层 (`ple_layer_ids = [2]`) 为当前 Token 检索 16 条 N-gram 向量
+//! （8 个 bigram 头 + 8 个 trigram 头，每行 128 个 `F8_E4M3` 字节 = 总计仅 **2,048 字节**）。
+//! 1. **热行无锁驻留缓存 (`HotRowClockCache`, 默认 256 MB = 200 万条高频二/三元组)**：命中延迟 `< 150 ns`。
+//! 2. **零文件缓存污染 (`DirectNvmeIocpReader`)**：未命中行在 **Layer 0 词嵌入刚拿到的瞬间** 立即向 NVMe 投递
+//!    4 KiB 扇区对齐的 IOCP 散列读；在 CPU/GPU 计算 Layer 0 与 Layer 1（耗时 ~1.2 ms）期间，
+//!    PCIe 4.0 NVMe（~30 µs）早已在后台完成 DMA，到达 Layer 2 时实现 **零 I/O 停顿（Zero-Stall Lookahead）**。
+
+use std::path::Path;
+
+use qwen4_hal_win32::{Aligned4KBuffer, DirectNvmeIocpReader, IocpScatterWorkspace};
+use qwen4_kernels_zen5::{bf16_to_f32, f32_to_bf16, fp8_e4m3_to_f32};
+
+use crate::arena::MAX_SPAN_BATCH;
+use crate::safetensors::{MultiShardSafetensors, TensorDtype};
+use crate::tokenizer::QWEN4_EOS_TOKEN_ID;
+
+const PLE_ROW_DIM: usize = 128;
+const SECTOR_DEDUP_CAP: usize = 4096; // power-of-2; holds up to 2x MAX_SPAN_BATCH * 16 * 2 sectors at <25% load
+
+#[derive(Clone, Copy)]
+struct EngramShardDescriptor {
+    nvme_file_idx: usize,
+    base_byte_offset: u64,
+    num_rows: usize,
+    dtype: TensorDtype,
+    row_bytes: usize,
+}
+
+#[derive(Clone)]
+struct CacheSlot {
+    key: u64, // (head_id << 48) | row_idx, u64::MAX = empty
+    values_bf16: [u16; PLE_ROW_DIM],
+}
+
+/// 单条未命中缓存的 PLE 扇区映射记录
+struct PendingPleMiss {
+    token_idx: usize,
+    head: usize,
+    cache_key: u64,
+    slot_idx: usize,
+    shard_id: usize,
+    in_sector_off: usize,
+    req_slot: usize,
+    /// 跨 4 KiB 扇区边界时保存高半扇区的去重槽位；单扇区内为 `usize::MAX`
+    req_slot_hi: usize,
+}
+
+/// Layer-0 投递、Layer-2 收割的两阶段异步 NVMe 预取句柄（零堆分配）
+pub struct PendingEngramPrefetch {
+    pending_iocp: u32,
+}
+
+pub struct AsyncNvmeEngramEngine {
+    reader: DirectNvmeIocpReader,
+    shards: Vec<EngramShardDescriptor>,
+    total_heads: usize,
+    rows_per_shard: usize,
+    weight_scale: f32,
+    head_offsets: Vec<u64>,
+    head_vocab_sizes: Vec<u64>,
+    layer_multipliers: Vec<u64>,
+    cache_mask: usize,
+    cache: Vec<CacheSlot>,
+    scratch_4k: Aligned4KBuffer,
+    iocp_ws: IocpScatterWorkspace,
+    scratch_misses: Vec<PendingPleMiss>,
+    scratch_sector_reqs: Vec<(usize, u64)>,
+    dedup_keys: Vec<u64>,
+    dedup_vals: Vec<u32>,
+    dedup_gens: Vec<u32>,
+    dedup_gen: u32,
+    pub cache_hits: u64,
+    pub nvme_fetches: u64,
+    pub dedup_saved_reads: u64,
+}
+
+impl AsyncNvmeEngramEngine {
+    /// 从已打开的 `MultiShardSafetensors` 自动定位全部 `ngram_embedding` 分片并建立无缓冲 IOCP 通道
+    pub fn from_safetensors(
+        st: &MultiShardSafetensors,
+        total_heads: usize,
+        hot_cache_megabytes: usize,
+    ) -> Result<Option<Self>, String> {
+        let mut engram_keys: Vec<String> = st
+            .tensor_names()
+            .filter(|k| k.contains("ngram_embedding.shard_") && k.ends_with(".weight"))
+            .cloned()
+            .collect();
+        if engram_keys.is_empty() {
+            return Ok(None);
+        }
+        engram_keys.sort_by(|a, b| {
+            let idx_a = extract_engram_shard_index(a).unwrap_or(usize::MAX);
+            let idx_b = extract_engram_shard_index(b).unwrap_or(usize::MAX);
+            idx_a.cmp(&idx_b).then_with(|| a.cmp(b))
+        });
+
+        // 读取真实 weight_scale (BF16 [1]) 与每头偏移/素数表长/乘子
+        let mut weight_scale = 1.0f32;
+        if let Some(ws_key) = st
+            .tensor_names()
+            .find(|k| k.ends_with("ngram_embedding.weight_scale"))
+        {
+            if let Some(raw) = st.tensor_bytes(ws_key) {
+                if raw.len() >= 2 {
+                    let s = bf16_to_f32(u16::from_le_bytes([raw[0], raw[1]]));
+                    if s.is_finite() && s > 0.0 {
+                        weight_scale = s;
+                    }
+                }
+            }
+        }
+        let read_i64_vec = |suffix: &str| -> Vec<u64> {
+            if let Some(k) = st.tensor_names().find(|k| k.ends_with(suffix)) {
+                if let Some(raw) = st.tensor_bytes(k) {
+                    return raw
+                        .chunks_exact(8)
+                        .map(|c| i64::from_le_bytes(c.try_into().unwrap()).max(0) as u64)
+                        .collect();
+                }
+            }
+            Vec::new()
+        };
+        let head_offsets = read_i64_vec("ngram_heads_offsets");
+        let head_vocab_sizes = read_i64_vec("ngram_heads_vocab_sizes");
+        let layer_multipliers = read_i64_vec("layer_multipliers");
+
+        let shard_paths_ref: Vec<&Path> = st.shard_paths().iter().map(|p| p.as_path()).collect();
+        let reader = DirectNvmeIocpReader::open_shards(&shard_paths_ref)
+            .map_err(|e| format!("初始化 NVMe IOCP 直读器失败: {e}"))?;
+
+        let mut descriptors = Vec::with_capacity(engram_keys.len());
+        let mut rows_per_shard = 1usize;
+        for key in &engram_keys {
+            let entry = st.get_entry(key).unwrap();
+            let elem_bytes = match entry.dtype {
+                TensorDtype::F8E4M3 | TensorDtype::U8 => 1,
+                TensorDtype::BF16 | TensorDtype::F16 => 2,
+                _ => 2,
+            };
+            let row_bytes = PLE_ROW_DIM * elem_bytes;
+            let num_rows = entry.byte_len / row_bytes;
+            rows_per_shard = rows_per_shard.max(num_rows);
+            descriptors.push(EngramShardDescriptor {
+                nvme_file_idx: entry.shard_idx,
+                base_byte_offset: entry.file_byte_offset,
+                num_rows,
+                dtype: entry.dtype,
+                row_bytes,
+            });
+        }
+
+        // 构建 2 的幂次大小直接映射热行缓存
+        let bytes_per_slot = std::mem::size_of::<CacheSlot>();
+        let desired_slots = ((hot_cache_megabytes.max(16)) * 1024 * 1024) / bytes_per_slot;
+        let cap = desired_slots.next_power_of_two().max(1024);
+        let cache = vec![
+            CacheSlot {
+                key: u64::MAX,
+                values_bf16: [0; PLE_ROW_DIM],
+            };
+            cap
+        ];
+
+        // 预分配足以容纳整批 MAX_SPAN_BATCH * total_heads * 2 个 4 KiB 扇区的 DMA 对齐缓冲（4 MiB）与零分配工作区
+        let max_sector_reqs = MAX_SPAN_BATCH * total_heads * 2;
+        let scratch_4k = Aligned4KBuffer::new(max_sector_reqs * 4096)
+            .map_err(|e| format!("分配 4K DMA 缓冲失败: {e}"))?;
+
+        Ok(Some(Self {
+            reader,
+            shards: descriptors,
+            total_heads,
+            rows_per_shard,
+            weight_scale,
+            head_offsets,
+            head_vocab_sizes,
+            layer_multipliers,
+            cache_mask: cap - 1,
+            cache,
+            scratch_4k,
+            iocp_ws: IocpScatterWorkspace::new(max_sector_reqs),
+            scratch_misses: Vec::with_capacity(MAX_SPAN_BATCH * total_heads),
+            scratch_sector_reqs: Vec::with_capacity(max_sector_reqs),
+            dedup_keys: vec![0u64; SECTOR_DEDUP_CAP],
+            dedup_vals: vec![0u32; SECTOR_DEDUP_CAP],
+            dedup_gens: vec![0u32; SECTOR_DEDUP_CAP],
+            dedup_gen: 0,
+            cache_hits: 0,
+            nvme_fetches: 0,
+            dedup_saved_reads: 0,
+        }))
+    }
+
+    #[inline]
+    fn reset_sector_dedup(&mut self) {
+        self.dedup_gen = self.dedup_gen.wrapping_add(1);
+        if self.dedup_gen == 0 {
+            self.dedup_gens.fill(0);
+            self.dedup_gen = 1;
+        }
+    }
+
+    /// 批内扇区去重：相同 `(file_idx, aligned_4k_off)` 在同一预取批次内仅提交一次 NVMe `ReadFile`
+    #[inline]
+    fn intern_sector(&mut self, file_idx: usize, aligned_4k_off: u64) -> usize {
+        let key = ((file_idx as u64) << 48) | (aligned_4k_off >> 12);
+        let mask = SECTOR_DEDUP_CAP - 1;
+        let mut idx = (key.wrapping_mul(0x9E37_79B9_7F4A_7C15) as usize) & mask;
+        let cur_gen = self.dedup_gen;
+        for _ in 0..SECTOR_DEDUP_CAP {
+            if self.dedup_gens[idx] != cur_gen {
+                let slot = self.scratch_sector_reqs.len();
+                self.scratch_sector_reqs.push((file_idx, aligned_4k_off));
+                self.dedup_gens[idx] = cur_gen;
+                self.dedup_keys[idx] = key;
+                self.dedup_vals[idx] = slot as u32;
+                return slot;
+            }
+            if self.dedup_keys[idx] == key {
+                self.dedup_saved_reads += 1;
+                return self.dedup_vals[idx] as usize;
+            }
+            idx = (idx + 1) & mask;
+        }
+        let slot = self.scratch_sector_reqs.len();
+        self.scratch_sector_reqs.push((file_idx, aligned_4k_off));
+        slot
+    }
+
+    /// 异步阶段 1（Layer-0 词嵌入后立刻调用）：
+    /// 命中热缓存的行直接写入 `out_ple_batch`，未命中行经批内去重后合并为单批次零分配 IOCP 散列读并立即返回，
+    /// 使 NVMe DMA 与 Layer-0 / Layer-1 的计算完全流水重叠。
+    pub fn begin_prefetch_batch(
+        &mut self,
+        full_history_prefix: &[u32],
+        batch: usize,
+        out_ple_batch: &mut [f32],
+    ) -> Result<PendingEngramPrefetch, String> {
+        let h_dim = self.total_heads * PLE_ROW_DIM;
+        debug_assert!(out_ple_batch.len() >= batch * h_dim);
+        self.scratch_misses.clear();
+        self.scratch_sector_reqs.clear();
+        let total_rows: usize = self.shards.iter().map(|s| s.num_rows).sum();
+        if total_rows == 0 || batch == 0 {
+            out_ple_batch[..batch * h_dim].fill(0.0);
+            return Ok(PendingEngramPrefetch { pending_iocp: 0 });
+        }
+
+        self.reset_sector_dedup();
+        let half_heads = self.total_heads / 2;
+
+        for t in 0..batch {
+            let hist_end = full_history_prefix.len() - batch + t + 1;
+            let tail_start = hist_end.saturating_sub(3);
+            let recent = &full_history_prefix[tail_start..hist_end];
+            let (t2, t1, t0) = extract_trigram_ignore_eos(recent, QWEN4_EOS_TOKEN_ID);
+            let out_tok = &mut out_ple_batch[t * h_dim..(t + 1) * h_dim];
+
+            for head in 0..self.total_heads {
+                let ngram_hash = if !self.layer_multipliers.is_empty() {
+                    let m0 = self.layer_multipliers.get(0).copied().unwrap_or(1);
+                    let m1 = self.layer_multipliers.get(1).copied().unwrap_or(1);
+                    let m2 = self.layer_multipliers.get(2).copied().unwrap_or(1);
+                    if head < half_heads {
+                        t0.wrapping_mul(m0) ^ t1.wrapping_mul(m1)
+                    } else {
+                        t0.wrapping_mul(m0) ^ t1.wrapping_mul(m1) ^ t2.wrapping_mul(m2)
+                    }
+                } else if head < half_heads {
+                    mix_ngram_hash(t1, t0, 0, head as u64)
+                } else {
+                    mix_ngram_hash(t2, t1, t0, head as u64)
+                };
+                let global_row = if let (Some(&off), Some(&vsz)) = (
+                    self.head_offsets.get(head),
+                    self.head_vocab_sizes.get(head),
+                ) {
+                    if vsz > 0 {
+                        ((off + (ngram_hash % vsz)) as usize) % total_rows
+                    } else {
+                        (ngram_hash as usize) % total_rows
+                    }
+                } else {
+                    (ngram_hash as usize) % total_rows
+                };
+                let cache_key = ((head as u64) << 48) | (global_row as u64);
+                let slot_idx = ((global_row as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)
+                    ^ ((head as u64) << 16)) as usize
+                    & self.cache_mask;
+
+                if self.cache[slot_idx].key == cache_key {
+                    self.cache_hits += 1;
+                    let dst = &mut out_tok[head * PLE_ROW_DIM..(head + 1) * PLE_ROW_DIM];
+                    let src_bf16 = &self.cache[slot_idx].values_bf16;
+                    for i in 0..PLE_ROW_DIM {
+                        dst[i] = bf16_to_f32(src_bf16[i]);
+                    }
+                } else {
+                    let shard_id = (global_row / self.rows_per_shard).min(self.shards.len() - 1);
+                    let desc = self.shards[shard_id];
+                    let local_row = global_row % desc.num_rows.max(1);
+                    let exact_byte_off =
+                        desc.base_byte_offset + (local_row * desc.row_bytes) as u64;
+                    let aligned_4k_off = exact_byte_off & !4095u64;
+                    let in_sector_off = (exact_byte_off - aligned_4k_off) as usize;
+                    let req_slot = self.intern_sector(desc.nvme_file_idx, aligned_4k_off);
+                    let req_slot_hi = if in_sector_off + desc.row_bytes > 4096 {
+                        self.intern_sector(desc.nvme_file_idx, aligned_4k_off + 4096)
+                    } else {
+                        usize::MAX
+                    };
+                    self.scratch_misses.push(PendingPleMiss {
+                        token_idx: t,
+                        head,
+                        cache_key,
+                        slot_idx,
+                        shard_id,
+                        in_sector_off,
+                        req_slot,
+                        req_slot_hi,
+                    });
+                }
+            }
+        }
+
+        let pending_iocp = if !self.scratch_sector_reqs.is_empty() {
+            let needed_bytes = self.scratch_sector_reqs.len() * 4096;
+            if self.scratch_4k.len() < needed_bytes {
+                self.scratch_4k = Aligned4KBuffer::new(needed_bytes)
+                    .map_err(|e| format!("扩容 4K DMA 缓冲失败: {e}"))?;
+            }
+            self.nvme_fetches += self.scratch_sector_reqs.len() as u64;
+            self.reader
+                .submit_scatter_read_4k_sectors_with_ws(
+                    &self.scratch_sector_reqs,
+                    &mut self.scratch_4k,
+                    &mut self.iocp_ws,
+                )
+                .map_err(|e| format!("异步投递 NVMe IOCP Engram 读失败: {e}"))?
+        } else {
+            0
+        };
+
+        Ok(PendingEngramPrefetch { pending_iocp })
+    }
+
+    /// 异步阶段 2（到达 Layer-2 消费点之前调用）：
+    /// 收割已完成的 IOCP DMA 扇区，解码 FP8/BF16（兼容跨 4K 扇区去重拼接）并回填 `out_ple_batch` 与热行缓存。
+    pub fn finish_prefetch_batch(
+        &mut self,
+        pending: PendingEngramPrefetch,
+        out_ple_batch: &mut [f32],
+    ) -> Result<(), String> {
+        if pending.pending_iocp == 0 {
+            self.scratch_misses.clear();
+            return Ok(());
+        }
+        let harvest_res = self
+            .reader
+            .harvest_scatter_read_with_ws(pending.pending_iocp, &mut self.iocp_ws);
+        if let Err(e) = harvest_res {
+            self.scratch_misses.clear();
+            return Err(format!("收割 NVMe IOCP Engram 读失败: {e}"));
+        }
+
+        let h_dim = self.total_heads * PLE_ROW_DIM;
+        let dma_buf = self.scratch_4k.as_slice();
+        let scale = self.weight_scale;
+        let mut cross_buf = [0u8; PLE_ROW_DIM * 2];
+
+        for idx in 0..self.scratch_misses.len() {
+            let m = &self.scratch_misses[idx];
+            let desc = self.shards[m.shard_id];
+            let raw_row: &[u8] = if m.req_slot_hi == usize::MAX {
+                let raw_start = m.req_slot * 4096 + m.in_sector_off;
+                &dma_buf[raw_start..raw_start + desc.row_bytes]
+            } else {
+                let first_len = 4096 - m.in_sector_off;
+                let second_len = desc.row_bytes - first_len;
+                let src0 = m.req_slot * 4096 + m.in_sector_off;
+                let src1 = m.req_slot_hi * 4096;
+                cross_buf[..first_len].copy_from_slice(&dma_buf[src0..src0 + first_len]);
+                cross_buf[first_len..desc.row_bytes]
+                    .copy_from_slice(&dma_buf[src1..src1 + second_len]);
+                &cross_buf[..desc.row_bytes]
+            };
+
+            let mut decoded = [0.0f32; PLE_ROW_DIM];
+            match desc.dtype {
+                TensorDtype::F8E4M3 | TensorDtype::U8 => {
+                    for i in 0..PLE_ROW_DIM {
+                        decoded[i] = fp8_e4m3_to_f32(raw_row[i]) * scale;
+                    }
+                }
+                _ => {
+                    for i in 0..PLE_ROW_DIM {
+                        let lo = raw_row[i * 2] as u16;
+                        let hi = raw_row[i * 2 + 1] as u16;
+                        decoded[i] = f32::from_bits(((lo | (hi << 8)) as u32) << 16) * scale;
+                    }
+                }
+            }
+
+            let out_tok = &mut out_ple_batch[m.token_idx * h_dim..(m.token_idx + 1) * h_dim];
+            let dst = &mut out_tok[m.head * PLE_ROW_DIM..(m.head + 1) * PLE_ROW_DIM];
+            dst.copy_from_slice(&decoded);
+
+            // 读写严格使用同一个 slot_idx，确保热行缓存命中率生效（BF16 紧凑存储，容量翻倍）
+            let mut packed_bf16 = [0u16; PLE_ROW_DIM];
+            for i in 0..PLE_ROW_DIM {
+                packed_bf16[i] = f32_to_bf16(decoded[i]);
+            }
+            self.cache[m.slot_idx] = CacheSlot {
+                key: m.cache_key,
+                values_bf16: packed_bf16,
+            };
+        }
+        self.scratch_misses.clear();
+        Ok(())
+    }
+
+    /// 单 Token 便捷同步接口（内部复用两阶段异步原语）
+    pub fn lookup_ple_embedding(
+        &mut self,
+        recent_tokens: &[u32],
+        out_2048: &mut [f32],
+    ) -> Result<(), String> {
+        let pending = self.begin_prefetch_batch(recent_tokens, 1, out_2048)?;
+        self.finish_prefetch_batch(pending, out_2048)
+    }
+}
+
+#[inline]
+fn extract_engram_shard_index(key: &str) -> Option<usize> {
+    let pos = key.find("ngram_embedding.shard_")?;
+    let rest = &key[pos + "ngram_embedding.shard_".len()..];
+    let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+    digits.parse::<usize>().ok()
+}
+
+/// Strict match for `Qwen4MoeTextNGramEmbedding._shift_right_ignore_eos`:
+/// pad before sequence start or across any `eos_token_id` boundary with `eos_token_id`.
+#[inline(always)]
+fn extract_trigram_ignore_eos(recent_tokens: &[u32], eos_token_id: u32) -> (u64, u64, u64) {
+    let eos = eos_token_id as u64;
+    let len = recent_tokens.len();
+    if len == 0 {
+        return (eos, eos, eos);
+    }
+    let t0 = recent_tokens[len - 1] as u64;
+    let t1 = if len >= 2 && recent_tokens[len - 2] != eos_token_id {
+        recent_tokens[len - 2] as u64
+    } else {
+        eos
+    };
+    let t2 = if len >= 3
+        && recent_tokens[len - 2] != eos_token_id
+        && recent_tokens[len - 3] != eos_token_id
+    {
+        recent_tokens[len - 3] as u64
+    } else {
+        eos
+    };
+    (t2, t1, t0)
+}
+
+/// 确定性 N-gram SplitMix64 哈希（契约说明：当前 `Qwen4-35B-A3B` 公开配置仅给出
+/// `ngram_vocab_size_base=10_000_000`, `heads_per_ngram=8`, `ngram_size=3`，待官方
+/// `modeling_qwen4.py` 开源具体哈希多项式常数后可直接替换本函数，不影响 IOCP 异步框架）。
+#[inline(always)]
+fn mix_ngram_hash(a: u64, b: u64, c: u64, head_salt: u64) -> u64 {
+    let mut z = a
+        .wrapping_mul(0x9E37_79B9_7F4A_7C15)
+        .wrapping_add(b.wrapping_mul(0xBF58_476D_1CE4_E5B9))
+        .wrapping_add(c.wrapping_mul(0x94D0_49BB_1331_11EB))
+        .wrapping_add(head_salt.wrapping_mul(0xD6E8_FEB8_6659_FD93));
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    z ^ (z >> 31)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_ngram_hash_deterministic_and_head_distinct() {
+        let h0 = mix_ngram_hash(100, 200, 300, 0);
+        let h1 = mix_ngram_hash(100, 200, 300, 1);
+        assert_eq!(h0, mix_ngram_hash(100, 200, 300, 0));
+        assert_ne!(h0, h1);
+    }
+
+    #[test]
+    fn test_extract_trigram_ignore_eos_boundaries() {
+        let eos = QWEN4_EOS_TOKEN_ID;
+        assert_eq!(extract_trigram_ignore_eos(&[42], eos), (eos as u64, eos as u64, 42));
+        assert_eq!(extract_trigram_ignore_eos(&[10, 42], eos), (eos as u64, 10, 42));
+        assert_eq!(extract_trigram_ignore_eos(&[7, 10, 42], eos), (7, 10, 42));
+        assert_eq!(extract_trigram_ignore_eos(&[7, eos, 42], eos), (eos as u64, eos as u64, 42));
+        assert_eq!(extract_trigram_ignore_eos(&[eos, 10, 42], eos), (eos as u64, 10, 42));
+    }
+
+    #[test]
+    fn test_iocp_two_phase_async_read_roundtrip() {
+        let tmp = std::env::temp_dir().join("triforge_test_iocp_4k.bin");
+        let mut payload = vec![0u8; 8192];
+        for i in 0..8192 {
+            payload[i] = ((i * 31 + 7) & 0xff) as u8;
+        }
+        std::fs::write(&tmp, &payload).expect("write temp 8k file");
+
+        let reader = DirectNvmeIocpReader::open_shards(&[tmp.as_path()]).expect("open iocp");
+        let mut scratch = Aligned4KBuffer::new(8192).expect("alloc 4k");
+        let reqs = [(0usize, 4096u64), (0usize, 0u64)];
+        let pending = reader
+            .submit_scatter_read_4k_sectors(&reqs, &mut scratch)
+            .expect("submit async read");
+        reader.harvest_scatter_read(pending).expect("harvest async read");
+
+        let got = scratch.as_slice();
+        assert_eq!(&got[0..4096], &payload[4096..8192]);
+        assert_eq!(&got[4096..8192], &payload[0..4096]);
+        let _ = std::fs::remove_file(&tmp);
+    }
+
+    #[test]
+    fn test_iocp_workspace_reuse_and_roundtrip() {
+        let tmp = std::env::temp_dir().join("triforge_test_iocp_ws_4k.bin");
+        let mut payload = vec![0u8; 8192];
+        for i in 0..8192 {
+            payload[i] = ((i * 17 + 13) & 0xff) as u8;
+        }
+        std::fs::write(&tmp, &payload).expect("write temp 8k file");
+
+        let reader = DirectNvmeIocpReader::open_shards(&[tmp.as_path()]).expect("open iocp");
+        let mut scratch = Aligned4KBuffer::new(8192).expect("alloc 4k");
+        let mut ws = IocpScatterWorkspace::new(4);
+
+        for reqs in [&[(0usize, 4096u64), (0usize, 0u64)][..], &[(0usize, 0u64), (0usize, 4096u64)][..]] {
+            let pending = reader
+                .submit_scatter_read_4k_sectors_with_ws(reqs, &mut scratch, &mut ws)
+                .expect("submit ws read");
+            reader
+                .harvest_scatter_read_with_ws(pending, &mut ws)
+                .expect("harvest ws read");
+            let got = scratch.as_slice();
+            for (slot, &(_, off)) in reqs.iter().enumerate() {
+                let off_u = off as usize;
+                assert_eq!(&got[slot * 4096..(slot + 1) * 4096], &payload[off_u..off_u + 4096]);
+            }
+        }
+        let _ = std::fs::remove_file(&tmp);
+    }
+
+    #[test]
+    fn test_engram_intrabatch_dedup_and_cross_sector_decode() {
+        let tmp = std::env::temp_dir().join("triforge_test_engram_dedup_cross.bin");
+        let mut payload = vec![0u8; 8192];
+        // Row at base offset 4032 (spans 64 bytes in sector 0 and 64 bytes in sector 1)
+        let base_off = 4032usize;
+        for i in 0..PLE_ROW_DIM {
+            // FP8 E4M3FN byte for 1.0 is 0x38, 0.5 is 0x30
+            payload[base_off + i] = if i < 64 { 0x38 } else { 0x30 };
+        }
+        std::fs::write(&tmp, &payload).expect("write temp engram cross-sector");
+
+        let reader = DirectNvmeIocpReader::open_shards(&[tmp.as_path()]).expect("open iocp");
+        let mut eng = AsyncNvmeEngramEngine {
+            reader,
+            shards: vec![EngramShardDescriptor {
+                nvme_file_idx: 0,
+                base_byte_offset: base_off as u64,
+                num_rows: 1,
+                dtype: TensorDtype::F8E4M3,
+                row_bytes: PLE_ROW_DIM,
+            }],
+            total_heads: 2,
+            rows_per_shard: 1,
+            weight_scale: 1.0,
+            head_offsets: vec![],
+            head_vocab_sizes: vec![],
+            layer_multipliers: vec![],
+            cache_mask: 1023,
+            cache: vec![
+                CacheSlot {
+                    key: u64::MAX,
+                    values_bf16: [0; PLE_ROW_DIM],
+                };
+                1024
+            ],
+            scratch_4k: Aligned4KBuffer::new(16 * 4096).expect("alloc 4k"),
+            iocp_ws: IocpScatterWorkspace::new(16),
+            scratch_misses: Vec::with_capacity(8),
+            scratch_sector_reqs: Vec::with_capacity(16),
+            dedup_keys: vec![0u64; SECTOR_DEDUP_CAP],
+            dedup_vals: vec![0u32; SECTOR_DEDUP_CAP],
+            dedup_gens: vec![0u32; SECTOR_DEDUP_CAP],
+            dedup_gen: 0,
+            cache_hits: 0,
+            nvme_fetches: 0,
+            dedup_saved_reads: 0,
+        };
+
+        // 2 tokens x 2 heads = 4 misses, all pointing to the same cross-sector row (only 2 unique 4K sectors)
+        let mut out = vec![0.0f32; 2 * 2 * PLE_ROW_DIM];
+        let pend = eng
+            .begin_prefetch_batch(&[10, 10], 2, &mut out)
+            .expect("begin prefetch");
+        assert_eq!(pend.pending_iocp, 2);
+        assert_eq!(eng.nvme_fetches, 2);
+        assert_eq!(eng.dedup_saved_reads, 6);
+        eng.finish_prefetch_batch(pend, &mut out)
+            .expect("finish prefetch");
+
+        for t in 0..2 {
+            for h in 0..2 {
+                let sl = &out[(t * 2 + h) * PLE_ROW_DIM..(t * 2 + h + 1) * PLE_ROW_DIM];
+                for i in 0..64 {
+                    assert!((sl[i] - 1.0).abs() < 1e-6);
+                }
+                for i in 64..PLE_ROW_DIM {
+                    assert!((sl[i] - 0.5).abs() < 1e-6);
+                }
+            }
+        }
+        let _ = std::fs::remove_file(&tmp);
+    }
+
+    #[test]
+    fn test_engram_shard_sorting_and_weight_scale_exclusion() {
+        let mut keys = vec![
+            "model.language_model.layers.1.ple.ple_embedding.ngram_embedding.weight_scale".to_string(),
+            "model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_10.weight".to_string(),
+            "model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_2.weight".to_string(),
+            "model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_0.weight".to_string(),
+        ];
+        keys.retain(|k| k.contains("ngram_embedding.shard_") && k.ends_with(".weight"));
+        keys.sort_by(|a, b| {
+            let idx_a = extract_engram_shard_index(a).unwrap_or(usize::MAX);
+            let idx_b = extract_engram_shard_index(b).unwrap_or(usize::MAX);
+            idx_a.cmp(&idx_b).then_with(|| a.cmp(b))
+        });
+        assert_eq!(keys.len(), 3);
+        assert_eq!(extract_engram_shard_index(&keys[0]), Some(0));
+        assert_eq!(extract_engram_shard_index(&keys[1]), Some(2));
+        assert_eq!(extract_engram_shard_index(&keys[2]), Some(10));
+    }
+}

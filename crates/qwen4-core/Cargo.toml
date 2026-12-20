@@ -1,0 +1,13 @@
+[package]
+name = "qwen4-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Bare-metal Qwen4-35B-A3B execution graph, Unsloth bnb-4bit Safetensors loader, Layer-2 NVMe IOCP Engram, and Tri-Silicon (Zen 5 + Radeon 880M gfx1150 + XDNA 2 NPU Q4NX) Scheduler"
+
+[dependencies]
+qwen4-json = { path = "../qwen4-json" }
+qwen4-hal-win32 = { path = "../qwen4-hal-win32" }
+qwen4-hal-rocm = { path = "../qwen4-hal-rocm" }
+qwen4-hal-npu = { path = "../qwen4-hal-npu" }
+qwen4-kernels-zen5 = { path = "../qwen4-kernels-zen5" }

@@ -1,0 +1,6 @@
+[package]
+name = "qwen4-json"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Zero-dependency pure-std RFC-8259 JSON parser, serializer, JSON Pointer, and json! macro for offline bare-metal builds"

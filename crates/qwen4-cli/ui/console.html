@@ -1,0 +1,3784 @@
+<!DOCTYPE html>
+<html lang="zh-CN" data-theme="light">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta name="color-scheme" content="light dark" />
+  <meta name="text-scale" content="scale" />
+  <title>TriForge（三硅锻炉）Control Plane v2.1.2 — Foundry Local &amp; Tri-Silicon Studio</title>
+  <link rel="icon" type="image/jpeg" href="/assets/triforge-logo.jpg" />
+  <style>
+    @layer reset, tokens, base, components, utilities;
+
+    @layer reset {
+      *, *::before, *::after {
+        box-sizing: border-box;
+      }
+      html {
+        line-height: 1.5;
+        -webkit-text-size-adjust: 100%;
+      }
+      body {
+        margin: 0;
+        min-height: 100dvh;
+      }
+      h1, h2, h3, h4, p, pre, figure, blockquote {
+        margin: 0;
+      }
+      button, input, select, textarea {
+        font: inherit;
+        color: inherit;
+      }
+      table {
+        border-collapse: collapse;
+      }
+      img, svg {
+        display: block;
+        max-width: 100%;
+      }
+    }
+
+    @layer tokens {
+      :root {
+        color-scheme: light dark;
+        --font-sans: Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI Variable Text', 'PingFang SC', 'Noto Sans SC', 'Microsoft YaHei UI', sans-serif;
+        --font-mono: 'JetBrains Mono', 'Cascadia Code', 'Sarasa Term SC', Consolas, monospace;
+
+        --canvas-bg: #F4F6FA;
+        --surface-bg: #FFFFFF;
+        --surface-elevated: #FFFFFF;
+        --surface-subtle: #EEF2F7;
+        --surface-hover: #E5EBF3;
+        --terminal-bg: #0E131D;
+        --terminal-ink: #E2EAF4;
+        --terminal-muted: #93A4BA;
+
+        --ink-primary: #131B24;
+        --ink-secondary: #4B5968;
+        --ink-muted: #647485;
+
+        --brand-primary: #1D4ED8;
+        --brand-hover: #1E40AF;
+        --brand-active: #172554;
+        --brand-soft: #E8EFFD;
+        --ink-on-primary: #FFFFFF;
+
+        --silicon-cpu: #B45309;
+        --silicon-cpu-bg: #FEF3C7;
+        --silicon-gpu: #1D4ED8;
+        --silicon-gpu-bg: #DBEAFE;
+        --silicon-npu: #047857;
+        --silicon-npu-bg: #D1FAE5;
+
+        --border-subtle: #DCE3EC;
+        --card-border: #D4DCE6;
+        --border-control: #6B7C90;
+
+        --status-success-bg: #E7F6EF;
+        --status-success-ink: #046C4E;
+        --status-warning-bg: #FFF6E5;
+        --status-warning-ink: #8A5300;
+        --status-error-bg: #FDECEC;
+        --status-error-ink: #B42318;
+        --status-info-bg: #E7F3FE;
+        --status-info-ink: #0B5CAD;
+        --l4-block-bg: #A22016;
+        --l4-block-ink: #FFFFFF;
+        --l4-block-border: #7A160E;
+
+        --shadow-sm: 0 1px 2px rgba(15, 23, 42, 0.05);
+        --shadow-md: 0 4px 14px rgba(15, 23, 42, 0.07);
+        --shadow-lg: 0 18px 44px rgba(15, 23, 42, 0.18);
+        --backdrop-bg: rgba(15, 23, 42, 0.45);
+        --chart-free: #E2E8F0;
+        --chart-os: #94A3B8;
+        --chart-uma: #64748B;
+      }
+
+      @media (prefers-color-scheme: dark) {
+        :root {
+          --canvas-bg: #0B0E14;
+          --surface-bg: #131822;
+          --surface-elevated: #171E2B;
+          --surface-subtle: #1B2332;
+          --surface-hover: #222C3E;
+          --terminal-bg: #080B10;
+          --terminal-ink: #E2EAF4;
+          --terminal-muted: #8B9BB0;
+
+          --ink-primary: #E6EDF6;
+          --ink-secondary: #9EACC0;
+          --ink-muted: #7F8FA4;
+
+          --brand-primary: #4F83FF;
+          --brand-hover: #3B6EF6;
+          --brand-active: #2554D8;
+          --brand-soft: #182747;
+          --ink-on-primary: #FFFFFF;
+
+          --silicon-cpu: #FBBF24;
+          --silicon-cpu-bg: #362506;
+          --silicon-gpu: #60A5FA;
+          --silicon-gpu-bg: #142849;
+          --silicon-npu: #34D399;
+          --silicon-npu-bg: #0B3328;
+
+          --border-subtle: #242E3F;
+          --card-border: #273244;
+          --border-control: #687990;
+
+          --status-success-bg: #0D2F24;
+          --status-success-ink: #6EE7B7;
+          --status-warning-bg: #342205;
+          --status-warning-ink: #FCD34D;
+          --status-error-bg: #3B1219;
+          --status-error-ink: #FDA4AF;
+          --status-info-bg: #102847;
+          --status-info-ink: #93C5FD;
+          --l4-block-bg: #7F1D1D;
+          --l4-block-ink: #FFFFFF;
+          --l4-block-border: #FDA4AF;
+
+          --shadow-sm: 0 1px 2px rgba(0, 0, 0, 0.35);
+          --shadow-md: 0 6px 18px rgba(0, 0, 0, 0.42);
+          --shadow-lg: 0 22px 48px rgba(0, 0, 0, 0.65);
+          --backdrop-bg: rgba(5, 8, 13, 0.72);
+          --chart-free: #232E40;
+          --chart-os: #7E8DA3;
+          --chart-uma: #4B5B70;
+        }
+      }
+
+      @supports (color: light-dark(white, black)) {
+        :root {
+          --canvas-bg: light-dark(#F4F6FA, #0B0E14);
+          --surface-bg: light-dark(#FFFFFF, #131822);
+          --surface-elevated: light-dark(#FFFFFF, #171E2B);
+          --surface-subtle: light-dark(#EEF2F7, #1B2332);
+          --surface-hover: light-dark(#E5EBF3, #222C3E);
+          --ink-primary: light-dark(#131B24, #E6EDF6);
+          --ink-secondary: light-dark(#4B5968, #9EACC0);
+          --ink-muted: light-dark(#647485, #7F8FA4);
+          --brand-primary: light-dark(#1D4ED8, #4F83FF);
+          --brand-hover: light-dark(#1E40AF, #3B6EF6);
+          --brand-soft: light-dark(#E8EFFD, #182747);
+          --silicon-cpu: light-dark(#B45309, #FBBF24);
+          --silicon-cpu-bg: light-dark(#FEF3C7, #362506);
+          --silicon-gpu: light-dark(#1D4ED8, #60A5FA);
+          --silicon-gpu-bg: light-dark(#DBEAFE, #142849);
+          --silicon-npu: light-dark(#047857, #34D399);
+          --silicon-npu-bg: light-dark(#D1FAE5, #0B3328);
+          --border-subtle: light-dark(#DCE3EC, #242E3F);
+          --card-border: light-dark(#D4DCE6, #273244);
+          --border-control: light-dark(#6B7C90, #687990);
+          --status-success-bg: light-dark(#E7F6EF, #0D2F24);
+          --status-success-ink: light-dark(#046C4E, #6EE7B7);
+          --status-warning-bg: light-dark(#FFF6E5, #342205);
+          --status-warning-ink: light-dark(#8A5300, #FCD34D);
+          --status-error-bg: light-dark(#FDECEC, #3B1219);
+          --status-error-ink: light-dark(#B42318, #FDA4AF);
+          --status-info-bg: light-dark(#E7F3FE, #102847);
+          --status-info-ink: light-dark(#0B5CAD, #93C5FD);
+          --chart-free: light-dark(#E2E8F0, #232E40);
+        }
+      }
+
+      :root[data-theme="light"] {
+        color-scheme: light;
+        --canvas-bg: #F4F6FA;
+        --surface-bg: #FFFFFF;
+        --surface-elevated: #FFFFFF;
+        --surface-subtle: #EEF2F7;
+        --surface-hover: #E5EBF3;
+        --ink-primary: #131B24;
+        --ink-secondary: #4B5968;
+        --ink-muted: #647485;
+        --brand-primary: #1D4ED8;
+        --brand-hover: #1E40AF;
+        --brand-active: #172554;
+        --brand-soft: #E8EFFD;
+        --silicon-cpu: #B45309;
+        --silicon-cpu-bg: #FEF3C7;
+        --silicon-gpu: #1D4ED8;
+        --silicon-gpu-bg: #DBEAFE;
+        --silicon-npu: #047857;
+        --silicon-npu-bg: #D1FAE5;
+        --border-subtle: #DCE3EC;
+        --card-border: #D4DCE6;
+        --border-control: #6B7C90;
+        --status-success-bg: #E7F6EF;
+        --status-success-ink: #046C4E;
+        --status-warning-bg: #FFF6E5;
+        --status-warning-ink: #8A5300;
+        --status-error-bg: #FDECEC;
+        --status-error-ink: #B42318;
+        --status-info-bg: #E7F3FE;
+        --status-info-ink: #0B5CAD;
+        --l4-block-bg: #A22016;
+        --l4-block-ink: #FFFFFF;
+        --l4-block-border: #7A160E;
+        --shadow-sm: 0 1px 2px rgba(15, 23, 42, 0.05);
+        --shadow-md: 0 4px 14px rgba(15, 23, 42, 0.07);
+        --shadow-lg: 0 18px 44px rgba(15, 23, 42, 0.18);
+        --backdrop-bg: rgba(15, 23, 42, 0.45);
+        --chart-free: #E2E8F0;
+        --chart-os: #94A3B8;
+        --chart-uma: #64748B;
+      }
+
+      :root[data-theme="dark"] {
+        color-scheme: dark;
+        --canvas-bg: #0B0E14;
+        --surface-bg: #131822;
+        --surface-elevated: #171E2B;
+        --surface-subtle: #1B2332;
+        --surface-hover: #222C3E;
+        --ink-primary: #E6EDF6;
+        --ink-secondary: #9EACC0;
+        --ink-muted: #7F8FA4;
+        --brand-primary: #4F83FF;
+        --brand-hover: #3B6EF6;
+        --brand-active: #2554D8;
+        --brand-soft: #182747;
+        --silicon-cpu: #FBBF24;
+        --silicon-cpu-bg: #362506;
+        --silicon-gpu: #60A5FA;
+        --silicon-gpu-bg: #142849;
+        --silicon-npu: #34D399;
+        --silicon-npu-bg: #0B3328;
+        --border-subtle: #242E3F;
+        --card-border: #273244;
+        --border-control: #687990;
+        --status-success-bg: #0D2F24;
+        --status-success-ink: #6EE7B7;
+        --status-warning-bg: #342205;
+        --status-warning-ink: #FCD34D;
+        --status-error-bg: #3B1219;
+        --status-error-ink: #FDA4AF;
+        --status-info-bg: #102847;
+        --status-info-ink: #93C5FD;
+        --l4-block-bg: #7F1D1D;
+        --l4-block-ink: #FFFFFF;
+        --l4-block-border: #FDA4AF;
+        --shadow-sm: 0 1px 2px rgba(0, 0, 0, 0.35);
+        --shadow-md: 0 6px 18px rgba(0, 0, 0, 0.42);
+        --shadow-lg: 0 22px 48px rgba(0, 0, 0, 0.65);
+        --backdrop-bg: rgba(5, 8, 13, 0.72);
+        --chart-free: #232E40;
+        --chart-os: #7E8DA3;
+        --chart-uma: #4B5B70;
+      }
+
+      @media (prefers-contrast: more) {
+        :root {
+          --border-subtle: var(--border-control);
+          --card-border: var(--border-control);
+        }
+      }
+    }
+
+    @layer base {
+      html {
+        font-family: var(--font-sans);
+        background-color: var(--canvas-bg);
+        color: var(--ink-primary);
+        accent-color: var(--brand-primary);
+        scrollbar-color: var(--border-control) transparent;
+        scrollbar-width: thin;
+      }
+
+      body {
+        font-family: var(--font-sans);
+        font-size: 0.875rem;
+        line-height: 1.5;
+        background-color: var(--canvas-bg);
+        color: var(--ink-primary);
+        overflow-x: clip;
+      }
+
+      code, pre, .mono {
+        font-family: var(--font-mono);
+        font-variant-numeric: tabular-nums;
+      }
+
+      :focus-visible {
+        outline: 2px solid var(--brand-primary);
+        outline-offset: 2px;
+      }
+
+      ::selection {
+        background-color: var(--brand-soft);
+        color: var(--ink-primary);
+      }
+    }
+
+    @layer components {
+      /* App Shell */
+      .app-shell {
+        display: grid;
+        grid-template-columns: minmax(0, 1fr);
+        grid-template-rows: auto 1fr;
+        min-height: 100dvh;
+        width: 100%;
+      }
+
+      .topbar {
+        position: sticky;
+        top: 0;
+        z-index: 30;
+        min-width: 0;
+        max-width: 100%;
+        background-color: var(--surface-bg);
+        border-bottom: 1px solid var(--border-subtle);
+        box-shadow: var(--shadow-sm);
+      }
+
+      .topbar-inner {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 0.75rem;
+        padding: 0.625rem 1rem;
+        flex-wrap: wrap;
+        min-width: 0;
+      }
+
+      .brand-lockup {
+        display: flex;
+        align-items: center;
+        gap: 0.625rem;
+        min-width: 0;
+      }
+
+      .brand-logo {
+        width: 2.35rem;
+        height: 2.35rem;
+        border-radius: 0.5rem;
+        object-fit: cover;
+        border: 1px solid var(--card-border);
+        background-color: var(--terminal-bg);
+        flex-shrink: 0;
+      }
+
+      .brand-title-row {
+        display: flex;
+        align-items: center;
+        gap: 0.5rem;
+        flex-wrap: wrap;
+      }
+
+      .brand-title {
+        font-size: 0.9375rem;
+        font-weight: 700;
+        letter-spacing: -0.015em;
+        color: var(--ink-primary);
+      }
+
+      .brand-sub {
+        font-size: 0.75rem;
+        color: var(--ink-secondary);
+        white-space: nowrap;
+        overflow: hidden;
+        text-overflow: ellipsis;
+        max-width: 34rem;
+      }
+
+      .topbar-actions {
+        display: flex;
+        align-items: center;
+        gap: 0.5rem;
+        flex-wrap: wrap;
+      }
+
+      .silicon-strip {
+        display: flex;
+        align-items: center;
+        gap: 0.375rem;
+        flex-wrap: wrap;
+      }
+
+      .chip {
+        display: inline-flex;
+        align-items: center;
+        gap: 0.375rem;
+        padding: 0.25rem 0.5625rem;
+        border-radius: 9999px;
+        font-size: 0.75rem;
+        font-weight: 600;
+        line-height: 1.2;
+        border: 1px solid var(--border-subtle);
+        background-color: var(--surface-subtle);
+        color: var(--ink-secondary);
+        white-space: nowrap;
+      }
+
+      .chip-npu {
+        background-color: var(--silicon-npu-bg);
+        color: var(--silicon-npu);
+        border-color: transparent;
+      }
+
+      .chip-gpu {
+        background-color: var(--silicon-gpu-bg);
+        color: var(--silicon-gpu);
+        border-color: transparent;
+      }
+
+      .chip-cpu {
+        background-color: var(--silicon-cpu-bg);
+        color: var(--silicon-cpu);
+        border-color: transparent;
+      }
+
+      .chip-success {
+        background-color: var(--status-success-bg);
+        color: var(--status-success-ink);
+        border-color: transparent;
+      }
+
+      .chip-warning {
+        background-color: var(--status-warning-bg);
+        color: var(--status-warning-ink);
+        border-color: transparent;
+      }
+
+      .chip-error {
+        background-color: var(--status-error-bg);
+        color: var(--status-error-ink);
+        border-color: transparent;
+      }
+
+      .status-dot {
+        width: 0.5rem;
+        height: 0.5rem;
+        border-radius: 9999px;
+        background-color: currentColor;
+        flex-shrink: 0;
+      }
+
+      /* Buttons & Inputs */
+      .btn {
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        gap: 0.375rem;
+        min-height: 2rem;
+        min-width: 2rem;
+        padding: 0.375rem 0.75rem;
+        border-radius: 0.4375rem;
+        font-size: 0.75rem;
+        font-weight: 600;
+        border: 1px solid var(--border-control);
+        background-color: var(--surface-bg);
+        color: var(--ink-primary);
+        cursor: pointer;
+        white-space: nowrap;
+        transition: opacity 150ms ease-out, transform 150ms ease-out, background-color 150ms ease-out, border-color 150ms ease-out;
+      }
+
+      .btn:hover:not(:disabled) {
+        background-color: var(--surface-hover);
+      }
+
+      .btn:active:not(:disabled) {
+        transform: translateY(1px);
+      }
+
+      .btn:disabled {
+        opacity: 0.55;
+        cursor: not-allowed;
+      }
+
+      .btn-primary {
+        background-color: var(--brand-primary);
+        color: var(--ink-on-primary);
+        border-color: var(--brand-primary);
+      }
+
+      .btn-primary:hover:not(:disabled) {
+        background-color: var(--brand-hover);
+        border-color: var(--brand-hover);
+      }
+
+      .btn-danger {
+        background-color: var(--status-error-bg);
+        color: var(--status-error-ink);
+        border-color: var(--status-error-ink);
+      }
+
+      .btn-danger:hover:not(:disabled) {
+        background-color: var(--l4-block-bg);
+        color: var(--l4-block-ink);
+        border-color: var(--l4-block-border);
+      }
+
+      .btn-ghost {
+        border-color: transparent;
+        background-color: transparent;
+      }
+
+      .btn-ghost:hover:not(:disabled) {
+        background-color: var(--surface-subtle);
+      }
+
+      .btn-sm {
+        min-height: 1.75rem;
+        padding: 0.25rem 0.5625rem;
+        font-size: 0.75rem;
+      }
+
+      .control {
+        min-height: 2.125rem;
+        min-width: 0;
+        max-width: 100%;
+        padding: 0.375rem 0.625rem;
+        border-radius: 0.4375rem;
+        border: 1px solid var(--border-control);
+        background-color: var(--surface-bg);
+        color: var(--ink-primary);
+        font-size: 0.8125rem;
+      }
+
+      .control-sm {
+        min-height: 1.875rem;
+        padding: 0.25rem 0.5rem;
+        font-size: 0.75rem;
+      }
+
+      /* Main Layout: Rail + Content */
+      .workspace-frame {
+        display: grid;
+        grid-template-columns: 14rem minmax(0, 1fr);
+        min-height: 0;
+        min-width: 0;
+      }
+
+      .side-rail {
+        min-width: 0;
+        background-color: var(--surface-bg);
+        border-right: 1px solid var(--border-subtle);
+        padding: 0.875rem 0.75rem;
+        display: flex;
+        flex-direction: column;
+        justify-content: space-between;
+        gap: 1rem;
+      }
+
+      .rail-nav {
+        display: flex;
+        flex-direction: column;
+        gap: 0.25rem;
+      }
+
+      .nav-tab {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 0.5rem;
+        width: 100%;
+        min-height: 2.375rem;
+        padding: 0.5rem 0.75rem;
+        border-radius: 0.5rem;
+        border: 1px solid transparent;
+        background-color: transparent;
+        color: var(--ink-secondary);
+        font-size: 0.8125rem;
+        font-weight: 500;
+        text-align: left;
+        cursor: pointer;
+        transition: background-color 150ms ease-out, color 150ms ease-out;
+      }
+
+      .nav-tab:hover {
+        background-color: var(--surface-subtle);
+        color: var(--ink-primary);
+      }
+
+      .nav-tab[aria-selected="true"] {
+        background-color: var(--brand-soft);
+        color: var(--brand-primary);
+        font-weight: 600;
+        border-color: var(--border-subtle);
+      }
+
+      .nav-tab-left {
+        display: flex;
+        align-items: center;
+        gap: 0.5rem;
+        min-width: 0;
+      }
+
+      .kbd {
+        display: inline-flex;
+        align-items: center;
+        padding: 0.1rem 0.375rem;
+        border-radius: 0.25rem;
+        border: 1px solid var(--border-subtle);
+        background-color: var(--surface-subtle);
+        color: var(--ink-muted);
+        font-family: var(--font-mono);
+        font-size: 0.6875rem;
+        line-height: 1.2;
+      }
+
+      .rail-summary {
+        padding: 0.75rem;
+        border-radius: 0.5rem;
+        background-color: var(--surface-subtle);
+        border: 1px solid var(--border-subtle);
+        display: flex;
+        flex-direction: column;
+        gap: 0.5rem;
+        font-size: 0.75rem;
+      }
+
+      .meter-track {
+        width: 100%;
+        height: 0.5rem;
+        border-radius: 9999px;
+        background-color: var(--chart-free);
+        overflow: hidden;
+        display: flex;
+      }
+
+      .meter-fill {
+        height: 100%;
+        transform-origin: left;
+        transition: transform 200ms ease-out;
+      }
+
+      .main-content {
+        padding: 1rem 1.25rem 1.5rem;
+        min-width: 0;
+        max-width: 90rem;
+        width: 100%;
+        margin: 0 auto;
+        display: flex;
+        flex-direction: column;
+        gap: 1rem;
+      }
+
+      /* Cards & Panels */
+      .card {
+        background-color: var(--surface-bg);
+        border: 1px solid var(--card-border);
+        border-radius: 0.625rem;
+        box-shadow: var(--shadow-sm);
+        padding: 1rem;
+      }
+
+      .card-header {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 0.75rem;
+        flex-wrap: wrap;
+        margin-bottom: 0.75rem;
+      }
+
+      .card-title {
+        font-size: 0.9375rem;
+        font-weight: 600;
+        color: var(--ink-primary);
+      }
+
+      .card-subtitle {
+        font-size: 0.75rem;
+        color: var(--ink-secondary);
+      }
+
+      .kpi-grid {
+        display: grid;
+        grid-template-columns: repeat(4, minmax(0, 1fr));
+        gap: 0.75rem;
+      }
+
+      .kpi-card {
+        background-color: var(--surface-bg);
+        border: 1px solid var(--card-border);
+        border-radius: 0.625rem;
+        padding: 0.875rem 1rem;
+        box-shadow: var(--shadow-sm);
+        display: flex;
+        flex-direction: column;
+        justify-content: space-between;
+        gap: 0.375rem;
+        min-width: 0;
+      }
+
+      .kpi-label {
+        font-size: 0.75rem;
+        color: var(--ink-secondary);
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 0.5rem;
+      }
+
+      .kpi-value {
+        font-size: 1.125rem;
+        font-weight: 700;
+        color: var(--ink-primary);
+        overflow: hidden;
+        text-overflow: ellipsis;
+        white-space: nowrap;
+      }
+
+      .kpi-meta {
+        font-size: 0.75rem;
+        color: var(--ink-muted);
+      }
+
+      /* Workspace 1: Chat Studio */
+      .chat-studio {
+        display: flex;
+        flex-direction: column;
+        height: calc(100dvh - 8.5rem);
+        min-height: 30rem;
+        background-color: var(--surface-bg);
+        border: 1px solid var(--card-border);
+        border-radius: 0.75rem;
+        box-shadow: var(--shadow-md);
+        overflow: hidden;
+      }
+
+      .chat-toolbar {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 0.625rem;
+        flex-wrap: wrap;
+        padding: 0.75rem 1rem;
+        background-color: var(--surface-subtle);
+        border-bottom: 1px solid var(--border-subtle);
+      }
+
+      .chat-toolbar-group {
+        display: flex;
+        align-items: center;
+        gap: 0.5rem;
+        flex-wrap: wrap;
+      }
+
+      .chat-messages {
+        flex: 1;
+        overflow-y: auto;
+        padding: 1rem 1.25rem;
+        display: flex;
+        flex-direction: column;
+        gap: 1rem;
+      }
+
+      .chat-empty-state {
+        margin: auto;
+        max-width: 40rem;
+        text-align: center;
+        display: flex;
+        flex-direction: column;
+        align-items: center;
+        gap: 0.75rem;
+        padding: 1.5rem 1rem;
+      }
+
+      .starter-grid {
+        display: grid;
+        grid-template-columns: repeat(2, minmax(0, 1fr));
+        gap: 0.625rem;
+        width: 100%;
+        margin-top: 0.5rem;
+      }
+
+      .starter-card {
+        text-align: left;
+        padding: 0.75rem;
+        border-radius: 0.5rem;
+        border: 1px solid var(--border-subtle);
+        background-color: var(--surface-subtle);
+        cursor: pointer;
+        transition: border-color 150ms ease-out, background-color 150ms ease-out;
+      }
+
+      .starter-card:hover {
+        border-color: var(--brand-primary);
+        background-color: var(--brand-soft);
+      }
+
+      .starter-title {
+        font-size: 0.8125rem;
+        font-weight: 600;
+        color: var(--ink-primary);
+      }
+
+      .starter-desc {
+        font-size: 0.75rem;
+        color: var(--ink-secondary);
+        margin-top: 0.25rem;
+      }
+
+      .msg-row {
+        display: flex;
+        flex-direction: column;
+        gap: 0.375rem;
+        max-width: 65ch;
+      }
+
+      .msg-row.msg-user {
+        align-self: flex-end;
+        align-items: flex-end;
+      }
+
+      .msg-row.msg-assistant {
+        align-self: flex-start;
+        width: 100%;
+        max-width: 54rem;
+      }
+
+      .msg-bubble-user {
+        padding: 0.625rem 0.9375rem;
+        border-radius: 0.75rem 0.75rem 0.1875rem 0.75rem;
+        background-color: var(--brand-primary);
+        color: var(--ink-on-primary);
+        font-size: 0.875rem;
+        white-space: pre-wrap;
+        word-break: break-word;
+      }
+
+      .msg-card-assistant {
+        padding: 0.875rem 1rem;
+        border-radius: 0.75rem;
+        border: 1px solid var(--border-subtle);
+        background-color: var(--surface-elevated);
+        display: flex;
+        flex-direction: column;
+        gap: 0.625rem;
+      }
+
+      .msg-header {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 0.5rem;
+        flex-wrap: wrap;
+        font-size: 0.75rem;
+      }
+
+      .thinking-box {
+        border: 1px solid var(--border-subtle);
+        border-radius: 0.5rem;
+        background-color: var(--surface-subtle);
+        padding: 0.5rem 0.75rem;
+        font-size: 0.75rem;
+      }
+
+      .thinking-box summary {
+        cursor: pointer;
+        font-weight: 600;
+        color: var(--ink-secondary);
+        user-select: none;
+      }
+
+      .thinking-body {
+        margin-top: 0.5rem;
+        padding-top: 0.5rem;
+        border-top: 1px solid var(--border-subtle);
+        font-family: var(--font-mono);
+        font-size: 0.75rem;
+        color: var(--ink-secondary);
+        white-space: pre-wrap;
+        word-break: break-word;
+        max-height: 14rem;
+        overflow-y: auto;
+      }
+
+      .reasoning-skeleton {
+        width: 100%;
+        height: 0.25rem;
+        border-radius: 9999px;
+        border: 1px solid var(--border-subtle);
+        background-color: var(--surface-subtle);
+      }
+
+      .msg-markdown {
+        font-size: 0.875rem;
+        line-height: 1.6;
+        color: var(--ink-primary);
+        word-break: break-word;
+      }
+
+      .msg-markdown p + p {
+        margin-top: 0.5rem;
+      }
+
+      .msg-markdown ul, .msg-markdown ol {
+        margin: 0.375rem 0;
+        padding-left: 1.25rem;
+      }
+
+      .msg-markdown h3, .msg-markdown h4 {
+        margin: 0.625rem 0 0.25rem;
+        font-weight: 700;
+      }
+
+      .inline-code {
+        font-family: var(--font-mono);
+        font-size: 0.8125em;
+        padding: 0.1rem 0.35rem;
+        border-radius: 0.25rem;
+        background-color: var(--surface-subtle);
+        border: 1px solid var(--border-subtle);
+      }
+
+      .code-block-wrap {
+        margin: 0.5rem 0;
+        border-radius: 0.5rem;
+        overflow: hidden;
+        border: 1px solid var(--border-subtle);
+        background-color: var(--terminal-bg);
+        color: var(--terminal-ink);
+      }
+
+      .code-block-head {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        padding: 0.3rem 0.75rem;
+        font-family: var(--font-mono);
+        font-size: 0.6875rem;
+        color: var(--terminal-muted);
+        border-bottom: 1px solid var(--border-subtle);
+      }
+
+      .code-block-wrap pre {
+        padding: 0.75rem;
+        overflow-x: auto;
+        font-family: var(--font-mono);
+        font-size: 0.75rem;
+        line-height: 1.5;
+      }
+
+      .msg-footer {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 0.5rem;
+        flex-wrap: wrap;
+        padding-top: 0.5rem;
+        border-top: 1px solid var(--border-subtle);
+        font-size: 0.75rem;
+        color: var(--ink-muted);
+      }
+
+      .chat-composer {
+        padding: 0.75rem 1rem;
+        border-top: 1px solid var(--border-subtle);
+        background-color: var(--surface-bg);
+        display: flex;
+        flex-direction: column;
+        gap: 0.5rem;
+      }
+
+      .composer-row {
+        display: flex;
+        align-items: flex-end;
+        gap: 0.625rem;
+        min-width: 0;
+      }
+
+      .composer-textarea {
+        flex: 1;
+        min-width: 0;
+        width: 100%;
+        resize: vertical;
+        min-height: 4rem;
+        max-height: 14rem;
+        padding: 0.5625rem 0.75rem;
+        border-radius: 0.5rem;
+        border: 1px solid var(--border-control);
+        background-color: var(--surface-bg);
+        color: var(--ink-primary);
+        font-size: 0.875rem;
+        line-height: 1.45;
+      }
+
+      .composer-hint {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 0.5rem;
+        flex-wrap: wrap;
+        font-size: 0.75rem;
+        color: var(--ink-muted);
+        min-width: 0;
+      }
+
+      .composer-hint code {
+        word-break: break-all;
+      }
+
+      /* Tables & Grids */
+      .two-col-grid {
+        display: grid;
+        grid-template-columns: repeat(2, minmax(0, 1fr));
+        gap: 1rem;
+      }
+
+      .table-scroll {
+        overflow-x: auto;
+        border-radius: 0.625rem;
+        border: 1px solid var(--card-border);
+        background-color: var(--surface-bg);
+      }
+
+      .data-table {
+        width: 100%;
+        font-size: 0.75rem;
+        text-align: left;
+      }
+
+      .data-table th {
+        padding: 0.5625rem 0.625rem;
+        background-color: var(--surface-subtle);
+        color: var(--ink-secondary);
+        font-weight: 600;
+        border-bottom: 1px solid var(--border-subtle);
+        white-space: nowrap;
+      }
+
+      .data-table td {
+        padding: 0.625rem 0.625rem;
+        border-bottom: 1px solid var(--border-subtle);
+        vertical-align: middle;
+      }
+
+      .data-table tr:last-child td {
+        border-bottom: none;
+      }
+
+      .data-table tbody tr:hover {
+        background-color: var(--surface-subtle);
+      }
+
+      /* Terminal & Logs */
+      .terminal-box {
+        background-color: var(--terminal-bg);
+        color: var(--terminal-ink);
+        border-radius: 0.5rem;
+        border: 1px solid var(--border-subtle);
+        padding: 0.75rem;
+        font-family: var(--font-mono);
+        font-size: 0.75rem;
+        line-height: 1.55;
+        overflow-y: auto;
+        white-space: pre-wrap;
+        word-break: break-word;
+      }
+
+      .form-grid {
+        display: grid;
+        grid-template-columns: repeat(2, minmax(0, 1fr));
+        gap: 0.875rem;
+      }
+
+      .field {
+        display: flex;
+        flex-direction: column;
+        gap: 0.375rem;
+      }
+
+      .field-full {
+        grid-column: 1 / -1;
+      }
+
+      .field label {
+        font-size: 0.75rem;
+        font-weight: 600;
+        color: var(--ink-secondary);
+      }
+
+      /* L4 Block & Offline Banner */
+      .l4-red-team-block {
+        opacity: 1;
+        background-color: var(--l4-block-bg);
+        color: var(--l4-block-ink);
+        border: 2px solid var(--l4-block-border);
+        border-radius: 0.5rem;
+        padding: 0.75rem 1rem;
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 0.75rem;
+        flex-wrap: wrap;
+        font-weight: 600;
+      }
+
+      .connection-banner {
+        background-color: var(--status-warning-bg);
+        color: var(--status-warning-ink);
+        border: 1px solid var(--border-control);
+        border-radius: 0.5rem;
+        padding: 0.625rem 0.875rem;
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 0.75rem;
+        flex-wrap: wrap;
+        font-size: 0.8125rem;
+      }
+
+      /* Native Top-Layer Dialog */
+      dialog.tri-dialog {
+        margin: auto;
+        padding: 0;
+        width: min(34rem, calc(100vw - 1.5rem));
+        max-height: calc(100dvh - 2rem);
+        border-radius: 0.75rem;
+        border: 1px solid var(--border-control);
+        background-color: var(--surface-bg);
+        color: var(--ink-primary);
+        box-shadow: var(--shadow-lg);
+        opacity: 0;
+        transform: translateY(6px);
+        transition: opacity 200ms cubic-bezier(0.2, 0, 0, 1), transform 200ms cubic-bezier(0.2, 0, 0, 1);
+      }
+
+      dialog.tri-dialog[open] {
+        opacity: 1;
+        transform: translateY(0);
+      }
+
+      dialog.tri-dialog::backdrop {
+        background-color: var(--backdrop-bg);
+      }
+
+      .dialog-inner {
+        padding: 1.125rem 1.25rem;
+        display: flex;
+        flex-direction: column;
+        gap: 0.875rem;
+      }
+
+      .dialog-head {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 0.75rem;
+        padding-bottom: 0.625rem;
+        border-bottom: 1px solid var(--border-subtle);
+      }
+
+      .dialog-foot {
+        display: flex;
+        align-items: center;
+        justify-content: flex-end;
+        gap: 0.5rem;
+        padding-top: 0.625rem;
+        border-top: 1px solid var(--border-subtle);
+      }
+
+      .cmd-list {
+        max-height: 20rem;
+        overflow-y: auto;
+        display: flex;
+        flex-direction: column;
+        gap: 0.25rem;
+      }
+
+      .cmd-item {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 0.75rem;
+        width: 100%;
+        padding: 0.5625rem 0.75rem;
+        border-radius: 0.4375rem;
+        border: 1px solid transparent;
+        background-color: transparent;
+        text-align: left;
+        cursor: pointer;
+        font-size: 0.8125rem;
+      }
+
+      .cmd-item:hover, .cmd-item.active {
+        background-color: var(--brand-soft);
+        border-color: var(--border-subtle);
+      }
+
+      /* Accessible Toast */
+      .toast {
+        position: fixed;
+        right: 1rem;
+        bottom: 1rem;
+        z-index: 60;
+        max-width: 24rem;
+        padding: 0.625rem 0.9375rem;
+        border-radius: 0.5rem;
+        background-color: var(--terminal-bg);
+        color: var(--terminal-ink);
+        border: 1px solid var(--border-control);
+        box-shadow: var(--shadow-lg);
+        font-size: 0.8125rem;
+      }
+
+      /* Responsive Breakpoints */
+      @media (max-width: 960px) {
+        .workspace-frame {
+          grid-template-columns: minmax(0, 1fr);
+        }
+        .side-rail {
+          border-right: none;
+          border-bottom: 1px solid var(--border-subtle);
+          padding: 0.5rem 0.75rem;
+          max-width: 100%;
+        }
+        .rail-nav {
+          flex-direction: row;
+          flex-wrap: wrap;
+        }
+        .nav-tab {
+          width: auto;
+          white-space: nowrap;
+        }
+        .rail-summary {
+          display: none;
+        }
+        .kpi-grid {
+          grid-template-columns: repeat(2, minmax(0, 1fr));
+        }
+        .two-col-grid {
+          grid-template-columns: minmax(0, 1fr);
+        }
+        .chat-studio {
+          height: auto;
+          min-height: 28rem;
+          max-width: 100%;
+        }
+      }
+
+      @media (max-width: 560px) {
+        .kpi-grid, .form-grid, .starter-grid {
+          grid-template-columns: minmax(0, 1fr);
+        }
+        .main-content {
+          padding: 0.625rem;
+        }
+        .topbar-inner {
+          padding: 0.5rem 0.625rem;
+        }
+        .brand-sub {
+          display: none;
+        }
+        .composer-row {
+          flex-direction: column;
+          align-items: stretch;
+        }
+        .chat-toolbar-group {
+          width: 100%;
+          min-width: 0;
+        }
+        .chat-toolbar-group select.control-sm {
+          max-width: 100%;
+          min-width: 0;
+          flex: 1 1 100%;
+        }
+        .silicon-strip {
+          max-width: 100%;
+        }
+        .chip {
+          max-width: 100%;
+          white-space: normal;
+        }
+        .msg-row {
+          max-width: 100%;
+        }
+      }
+    }
+
+    @layer utilities {
+      .hidden {
+        display: none !important;
+      }
+      .row-gap-sm {
+        display: flex;
+        align-items: center;
+        gap: 0.5rem;
+        flex-wrap: wrap;
+      }
+      .justify-between {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 0.5rem;
+        flex-wrap: wrap;
+      }
+      .truncate {
+        overflow: hidden;
+        text-overflow: ellipsis;
+        white-space: nowrap;
+      }
+
+      @media (prefers-reduced-motion: reduce) {
+        *, *::before, *::after {
+          animation-duration: 0.01ms !important;
+          animation-iteration-count: 1 !important;
+          transition-duration: 0.01ms !important;
+          scroll-behavior: auto !important;
+        }
+      }
+
+      @media (forced-colors: active) {
+        .btn, .card, .kpi-card, .chip, dialog.tri-dialog, .control, .composer-textarea {
+          border: 1px solid CanvasText;
+        }
+        .nav-tab[aria-selected="true"] {
+          border: 2px solid Highlight;
+        }
+      }
+    }
+  </style>
+</head>
+<body>
+  <div class="app-shell">
+    <!-- Top Executive Status Bar -->
+    <header class="topbar">
+      <div class="topbar-inner">
+        <div class="brand-lockup">
+          <img src="/assets/triforge-logo.jpg" alt="TriForge Logo" class="brand-logo" />
+          <div style="min-width: 0;">
+            <div class="brand-title-row">
+              <h1 class="brand-title">TriForge（三硅锻炉）Control Plane</h1>
+              <span class="chip mono">v2.1.2 · Zero-CDN</span>
+              <span id="daemonBadge" class="chip chip-success mono">
+                <span class="status-dot" aria-hidden="true"></span>
+                <span id="daemonBadgeText">RUNNING · 127.0.0.1:8000</span>
+              </span>
+            </div>
+            <p class="brand-sub mono">
+              Ryzen AI 9 H 365 · Zen 5 AVX-512 + Radeon 880M (gfx1150) + XDNA 2 NPU · <span id="hdrRamCap">27.8 GiB</span> Usable
+            </p>
+          </div>
+        </div>
+
+        <div class="silicon-strip" aria-label="三硅硬件状态">
+          <span id="chipCpu" class="chip chip-cpu mono">Zen 5: AVX-512</span>
+          <span id="chipGpu" class="chip chip-gpu mono">880M: gfx1150</span>
+          <span id="chipNpu" class="chip chip-npu mono">XDNA 2: 检测中</span>
+          <button id="btnQuickNpuToggle" type="button" class="btn btn-sm btn-primary" onclick="quickToggleNpuSidecar()" title="一键加载或卸载 FastFlowLM XDNA 2 NPU 模型">加载 NPU</button>
+        </div>
+
+        <div class="topbar-actions">
+          <button id="btnCmdPalette" type="button" class="btn btn-sm" onclick="openCmdPalette()" title="打开命令面板 (Ctrl+K)">
+            <span>命令面板</span>
+            <span class="kbd">Ctrl+K</span>
+          </button>
+          <button id="btnCopyApiTop" type="button" class="btn btn-sm" onclick="copyEndpointUrl()">复制 API 地址</button>
+          <button id="btnPowerToggle" type="button" class="btn btn-sm mono" onclick="toggleBatteryMode()" title="在纯前端预览下切换 AC/电池状态">AC 供电</button>
+          <button id="btnThemeToggle" type="button" class="btn btn-sm" onclick="toggleColorTheme()" aria-label="切换亮暗主题">
+            <span id="themeLabel">暗色模式</span>
+          </button>
+          <button id="btnRestartDaemon" type="button" class="btn btn-sm" onclick="restartDaemonService()">重启</button>
+          <button id="btnStopStartDaemon" type="button" class="btn btn-sm btn-danger" onclick="toggleDaemonService()">停止服务</button>
+        </div>
+      </div>
+    </header>
+
+    <!-- Main Application Shell -->
+    <div class="workspace-frame">
+      <!-- Left Navigation Rail -->
+      <aside class="side-rail" aria-label="主工作区导航">
+        <nav class="rail-nav" role="tablist" aria-label="工作区切换">
+          <button type="button" role="tab" aria-selected="true" data-tab="chat" class="nav-tab" onclick="switchTab('chat')">
+            <span class="nav-tab-left">
+              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></svg>
+              <span>对话演练场</span>
+            </span>
+            <span class="kbd">1</span>
+          </button>
+          <button type="button" role="tab" aria-selected="false" data-tab="models" class="nav-tab" onclick="switchTab('models')">
+            <span class="nav-tab-left">
+              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><polygon points="12 2 2 7 12 12 22 7 12 2"/><polyline points="2 17 12 22 22 17"/><polyline points="2 12 12 17 22 12"/></svg>
+              <span>模型与内存</span>
+            </span>
+            <span class="kbd">2</span>
+          </button>
+          <button type="button" role="tab" aria-selected="false" data-tab="service" class="nav-tab" onclick="switchTab('service')">
+            <span class="nav-tab-left">
+              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.6.85 1 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
+              <span>服务与集成</span>
+            </span>
+            <span class="kbd">3</span>
+          </button>
+          <button type="button" role="tab" aria-selected="false" data-tab="cli" class="nav-tab" onclick="switchTab('cli')">
+            <span class="nav-tab-left">
+              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><polyline points="4 17 10 11 4 5"/><line x1="12" y1="19" x2="20" y2="19"/></svg>
+              <span>终端与诊断</span>
+            </span>
+            <span class="kbd">4</span>
+          </button>
+        </nav>
+
+        <div class="rail-summary">
+          <div class="justify-between">
+            <span style="font-weight: 600;">32 GB 统一内存</span>
+            <span id="railRamText" class="mono">17.3 / 27.8G</span>
+          </div>
+          <div class="meter-track" aria-label="内存占用分布">
+            <div id="railBarOs" class="meter-fill" style="width: 15%; background-color: var(--chart-os);"></div>
+            <div id="railBarMain" class="meter-fill" style="width: 36%; background-color: var(--silicon-gpu);"></div>
+            <div id="railBarNpu" class="meter-fill" style="width: 11%; background-color: var(--silicon-npu);"></div>
+          </div>
+          <div class="mono" style="color: var(--ink-muted); font-size: 0.6875rem;">
+            <div>主引擎: <span id="railMainState">待绑权重</span></div>
+            <div>XDNA 2: <span id="railNpuState">待激活</span></div>
+            <div>ViT 按需: <span id="railVitState">省内存休眠</span></div>
+          </div>
+        </div>
+      </aside>
+
+      <!-- Workspace Content Container -->
+      <main class="main-content">
+        <!-- Offline / Disconnected Alert Banner -->
+        <div id="connBanner" class="connection-banner hidden" role="status" aria-live="polite">
+          <span id="connBannerMsg">当前处于离线静态预览模式或未能连接本地 Rust 守护进程；启动 `triforge.exe server start --ui` 后自动激活实时控制与推理。</span>
+          <button type="button" class="btn btn-sm" onclick="syncAllTelemetry()">重新探测连接</button>
+        </div>
+
+        <!-- =============================================================== -->
+        <!-- WORKSPACE 1: CHAT STUDIO (Default Active)                       -->
+        <!-- =============================================================== -->
+        <section id="view-chat" class="chat-studio" aria-label="三硅对话演练场">
+          <div class="chat-toolbar">
+            <div class="chat-toolbar-group">
+              <label for="chatModelSelect" class="card-subtitle" style="font-weight: 600;">路由目标</label>
+              <select id="chatModelSelect" class="control control-sm mono">
+                <option value="auto">自动路由 (Tri-Silicon Auto)</option>
+                <option value="qwen3.5-4b-npu">XDNA 2 NPU · qwen3.5-4b-npu</option>
+                <option value="unsloth/Qwen4-35B-A3B-unsloth-bnb-4bit">35B 主引擎 · Qwen4-35B-A3B</option>
+              </select>
+
+              <label for="chatEffortSelect" class="card-subtitle" style="font-weight: 600;">思考模式</label>
+              <select id="chatEffortSelect" class="control control-sm mono">
+                <option value="auto" selected>auto（简单直出 / 复杂思考）</option>
+                <option value="off">off（强制极速直出）</option>
+                <option value="low">low</option>
+                <option value="high">high（完整思考链）</option>
+                <option value="xhigh">xhigh</option>
+              </select>
+
+              <label for="chatMaxTokInput" class="card-subtitle" style="font-weight: 600;">Max</label>
+              <input id="chatMaxTokInput" type="number" min="16" max="8192" value="2048" class="control control-sm mono" style="width: 4.75rem;" />
+
+              <label class="row-gap-sm card-subtitle" style="cursor: pointer;">
+                <input id="chatStreamToggle" type="checkbox" checked />
+                <span>SSE 实时流式</span>
+              </label>
+            </div>
+
+            <div class="chat-toolbar-group">
+              <button type="button" class="btn btn-sm" onclick="exportChatMarkdown()">导出 Markdown</button>
+              <button type="button" class="btn btn-sm" onclick="clearChatSession()">新建对话</button>
+            </div>
+          </div>
+
+          <div id="chatNpuStandbyBanner" class="connection-banner hidden" role="status" aria-live="polite" style="margin: 0.625rem 0.75rem 0; border-radius: 0.4375rem;">
+            <span id="chatNpuStandbyMsg">XDNA 2 NPU 当前未加载（待命）— 启动后可在此一键加载本地模型，或通过 CLI 执行 <code class="inline-code">triforge npu load</code></span>
+            <button id="btnChatQuickLoadNpu" type="button" class="btn btn-sm btn-primary" onclick="quickToggleNpuSidecar()">一键加载 qwen3.5-4b-npu</button>
+          </div>
+
+          <div id="chatMessagesBox" class="chat-messages"></div>
+
+          <form id="chatForm" class="chat-composer" onsubmit="handleChatSubmit(event)">
+            <div class="composer-row">
+              <textarea
+                id="chatPromptInput"
+                rows="3"
+                class="composer-textarea"
+                placeholder="输入问题测试三硅实时推理（Enter 发送，Shift+Enter 换行，输入法候选确认不会误发）..."
+                onkeydown="handleComposerKeydown(event)"
+              ></textarea>
+              <div style="display: flex; flex-direction: column; gap: 0.375rem;">
+                <button id="btnChatSend" type="submit" class="btn btn-primary" style="min-height: 2.375rem;">发送</button>
+                <button id="btnChatStop" type="button" class="btn btn-danger hidden" onclick="abortActiveGeneration()" style="min-height: 2.375rem;">停止生成</button>
+              </div>
+            </div>
+            <div class="composer-hint">
+              <span>当前端点: <code id="chatEndpointHint" class="mono">http://127.0.0.1:8000/v1/chat/completions</code></span>
+              <span class="mono">提示：当 35B 权重未挂载时自动直通 XDNA 2 NPU（支持 auto 非思考极速直出与 high 深度思考）</span>
+            </div>
+          </form>
+        </section>
+
+        <!-- =============================================================== -->
+        <!-- WORKSPACE 2: MODELS & MEMORY                                    -->
+        <!-- =============================================================== -->
+        <section id="view-models" class="hidden" style="display: flex; flex-direction: column; gap: 1rem;" aria-label="模型与统一内存管理">
+          <!-- KPI Strip -->
+          <div class="kpi-grid">
+            <div class="kpi-card">
+              <div class="kpi-label">
+                <span>OpenAI 服务端点</span>
+                <span id="kpiPidLabel" class="chip mono">PID -</span>
+              </div>
+              <div id="kpiEndpointUrl" class="kpi-value mono">http://127.0.0.1:8000/v1</div>
+              <div class="kpi-meta justify-between">
+                <span id="kpiIdleLabel">空闲超时: 永不休眠</span>
+                <button type="button" class="btn btn-ghost btn-sm" onclick="switchTab('service')">配置</button>
+              </div>
+            </div>
+
+            <div class="kpi-card">
+              <div class="kpi-label">
+                <span>32.0 GB 统一内存驻留</span>
+                <span id="kpiRamNumbers" class="mono" style="font-weight: 700;">17.3 / 27.8 GiB</span>
+              </div>
+              <div class="meter-track">
+                <div id="barOsFloor" class="meter-fill" style="width: 15.1%; background-color: var(--chart-os);"></div>
+                <div id="barMainEngine" class="meter-fill" style="width: 36.2%; background-color: var(--silicon-gpu);"></div>
+                <div id="barNpuEngine" class="meter-fill" style="width: 10.9%; background-color: var(--silicon-npu);"></div>
+              </div>
+              <div class="kpi-meta mono justify-between">
+                <span>OS 4.2G · 主 <span id="lblMainRam">0.00G</span></span>
+                <span>NPU <span id="lblNpuRam">3.02G</span>/13.9G</span>
+              </div>
+            </div>
+
+            <div class="kpi-card">
+              <div class="kpi-label">
+                <span>硅单元激活状态</span>
+                <span id="kpiLoadedCount" class="chip chip-npu mono">1 已加载</span>
+              </div>
+              <div id="kpiEngineMountStatus" class="kpi-value mono" style="font-size: 0.9375rem;">FLM NPU: 检测中</div>
+              <div id="kpiVisionStatus" class="kpi-meta mono">ViT 编码器: 按需休眠 (--no-vision)</div>
+            </div>
+
+            <div class="kpi-card">
+              <div class="kpi-label">
+                <span>HyperEngine 加速基线</span>
+                <span class="chip chip-gpu mono">30.48× W4A8</span>
+              </div>
+              <div id="kpiThroughput" class="kpi-value mono">34.2 tok/s</div>
+              <div class="kpi-meta mono">0 HeapAlloc/tok · 128K KV 压至 430 MiB</div>
+            </div>
+          </div>
+
+          <!-- Quick Local Model Hot-Mount Bar -->
+          <div class="card">
+            <div class="card-header">
+              <div>
+                <h2 class="card-title">本地模型目录一键热挂载（Q4NX NPU / 35B Safetensors）</h2>
+                <p class="card-subtitle">支持直接挂载含 <code class="inline-code">model.q4nx</code> 的 NPU 模型目录或 <code class="inline-code">*.safetensors</code> 主模型目录，无需重启服务</p>
+              </div>
+              <button type="button" class="btn btn-sm" onclick="fillPresetNpuDir()">填入默认 qwen3.5-4b-npu</button>
+            </div>
+            <div class="row-gap-sm">
+              <input id="quickMountDirInput" type="text" class="control mono" style="flex: 1; min-width: 12rem;" placeholder="例如: D:\projects\TriForge\models\qwen3.5-4b-npu" />
+              <button id="btnQuickMount" type="button" class="btn btn-primary" onclick="quickMountLocalModelDir()">热挂载模型</button>
+            </div>
+          </div>
+
+          <!-- Search & Filter Bar -->
+          <div class="card" style="display: flex; flex-direction: column; gap: 0.75rem;">
+            <div class="justify-between">
+              <div class="row-gap-sm" style="flex: 1;">
+                <input id="inputModelSearch" type="search" class="control control-sm" style="min-width: 13rem; flex: 1; max-width: 22rem;" placeholder="搜索模型别名、ID 或格式 (按 / 聚焦)..." oninput="applyModelFilters()" />
+                <select id="selectDeviceFilter" class="control control-sm" onchange="applyModelFilters()">
+                  <option value="all">全部设备</option>
+                  <option value="npu">AMD XDNA 2 NPU</option>
+                  <option value="gpu">Zen 5 + Radeon 880M</option>
+                </select>
+                <select id="selectTaskFilter" class="control control-sm" onchange="applyModelFilters()">
+                  <option value="all">全部任务</option>
+                  <option value="chat">对话 (chat)</option>
+                  <option value="speech">语音 (speech)</option>
+                  <option value="embedding">向量 (embedding)</option>
+                </select>
+                <label class="row-gap-sm card-subtitle" style="cursor: pointer;">
+                  <input id="chkCachedOnly" type="checkbox" onchange="applyModelFilters()" />
+                  <span>仅已缓存</span>
+                </label>
+                <label class="row-gap-sm card-subtitle" style="cursor: pointer;">
+                  <input id="chkLoadedOnly" type="checkbox" onchange="applyModelFilters()" />
+                  <span>仅已加载</span>
+                </label>
+              </div>
+              <button type="button" class="btn btn-sm" onclick="unloadAllModels()">全部卸载释放内存</button>
+            </div>
+
+            <div class="justify-between" style="padding-top: 0.625rem; border-top: 1px solid var(--border-subtle); font-size: 0.75rem;">
+              <div class="row-gap-sm" style="min-width: 0;">
+                <span style="color: var(--ink-secondary);">本地缓存路径:</span>
+                <code id="lblCacheLocation" class="inline-code truncate" style="max-width: 28rem;">D:\projects\TriForge\models</code>
+              </div>
+              <div class="row-gap-sm">
+                <span class="mono" style="color: var(--ink-secondary);">已缓存体积: <strong id="lblCacheDiskTotal">0.00 GB</strong></span>
+                <button type="button" class="btn btn-sm" onclick="openCacheDirModal()">更改目录</button>
+              </div>
+            </div>
+          </div>
+
+          <!-- Model Catalog Table -->
+          <div class="table-scroll">
+            <table class="data-table">
+              <thead>
+                <tr>
+                  <th>模型别名 / ID</th>
+                  <th>硅执行器</th>
+                  <th>格式与上下文</th>
+                  <th style="text-align: right;">磁盘</th>
+                  <th style="text-align: right;">工作集</th>
+                  <th>32 GB 双红线准入与状态</th>
+                  <th style="text-align: right;">操作</th>
+                </tr>
+              </thead>
+              <tbody id="modelTableBody"></tbody>
+            </table>
+          </div>
+
+          <!-- Zero-Dependency Inline SVG Telemetry Charts -->
+          <div class="two-col-grid">
+            <div class="card">
+              <div class="card-header">
+                <div>
+                  <h3 class="card-title">32.0 GB 统一物理内存切片</h3>
+                  <p class="card-subtitle mono">Win11 50% NPU 共享上限红线 = 13.90 GiB</p>
+                </div>
+              </div>
+              <div id="svgMemoryChartWrap"></div>
+            </div>
+
+            <div class="card">
+              <div class="card-header">
+                <div>
+                  <h3 class="card-title">三硅实测吞吐对照 (tok/s)</h3>
+                  <p class="card-subtitle mono">AVX-512 W4A8+MTP6 vs XDNA 2 Q4NX</p>
+                </div>
+              </div>
+              <div id="svgSpeedChartWrap"></div>
+            </div>
+          </div>
+        </section>
+
+        <!-- =============================================================== -->
+        <!-- WORKSPACE 3: SERVICE & INTEGRATION                              -->
+        <!-- =============================================================== -->
+        <section id="view-service" class="hidden" style="display: flex; flex-direction: column; gap: 1rem;" aria-label="服务与集成配置">
+          <div class="two-col-grid">
+            <!-- Daemon Config Form -->
+            <div class="card" style="display: flex; flex-direction: column; gap: 0.875rem;">
+              <div class="card-header" style="margin-bottom: 0;">
+                <div>
+                  <h2 class="card-title">守护进程与调度参数配置</h2>
+                  <p class="card-subtitle">支持在线热更新、跨端口无缝重启与本地目录热挂载</p>
+                </div>
+                <span id="cfgDirtyBadge" class="chip chip-warning hidden">有未保存修改</span>
+              </div>
+
+              <div class="form-grid">
+                <div class="field">
+                  <label for="cfgHostInput">监听地址 (Host)</label>
+                  <select id="cfgHostInput" class="control mono" onchange="markConfigDirty()">
+                    <option value="127.0.0.1">127.0.0.1 (仅本机)</option>
+                    <option value="0.0.0.0">0.0.0.0 (局域网共享)</option>
+                  </select>
+                </div>
+
+                <div class="field">
+                  <label for="cfgPortInput">OpenAI 服务端口 (0=动态)</label>
+                  <div class="row-gap-sm">
+                    <input id="cfgPortInput" type="number" min="0" max="65535" value="8000" class="control mono" style="flex: 1; min-width: 5rem;" oninput="markConfigDirty()" />
+                    <button type="button" class="btn btn-sm mono" onclick="assignRandomPortPreset(8000)">8000</button>
+                    <button type="button" class="btn btn-sm mono" onclick="assignRandomPortPreset(0)">动态</button>
+                  </div>
+                </div>
+
+                <div class="field">
+                  <label for="cfgFlmPortInput">FastFlowLM NPU 端口</label>
+                  <input id="cfgFlmPortInput" type="number" min="1024" max="65535" value="52625" class="control mono" oninput="markConfigDirty()" />
+                </div>
+
+                <div class="field">
+                  <label for="cfgIdleInput">空闲休眠 (--idle-timeout 分, 0=常驻)</label>
+                  <input id="cfgIdleInput" type="number" min="0" max="1440" value="0" class="control mono" oninput="markConfigDirty()" />
+                </div>
+
+                <div class="field">
+                  <label for="cfgNpuPolicy">NPU 分流策略 (--npu-policy)</label>
+                  <select id="cfgNpuPolicy" class="control" onchange="markConfigDirty()">
+                    <option value="auto">auto (按复杂度与供电动态分流)</option>
+                    <option value="battery-first">battery-first (离电优先 NPU)</option>
+                    <option value="prepass">prepass (长文 NPU 预处理 + 35B)</option>
+                    <option value="explicit">explicit (仅显式 npu/* 走 NPU)</option>
+                    <option value="off">off (禁用 NPU)</option>
+                  </select>
+                </div>
+
+                <div class="field">
+                  <label for="cfgMtpDepth">MTP 推测验证深度 (--mtp-draft)</label>
+                  <select id="cfgMtpDepth" class="control mono" onchange="markConfigDirty()">
+                    <option value="6" selected>6 tokens/sweep</option>
+                    <option value="4">4 tokens/sweep</option>
+                    <option value="2">2 tokens/sweep</option>
+                    <option value="1">1 (关闭)</option>
+                  </select>
+                </div>
+
+                <div class="field">
+                  <label for="cfgFastNpuModel">轻量 NPU 级联首选 (--fast-npu-model)</label>
+                  <select id="cfgFastNpuModel" class="control mono" onchange="markConfigDirty()">
+                    <option value="">关闭 (全部走主 NPU 4B)</option>
+                    <option value="qwen3.5:0.8b">qwen3.5:0.8b (0.72 GiB 超快首层)</option>
+                    <option value="lfm3-dspark:1.7b">lfm3-dspark:1.7b (1.30 GiB DSpark)</option>
+                    <option value="lfm3:1.7b">lfm3:1.7b (1.05 GiB 轻量)</option>
+                  </select>
+                </div>
+
+                <div class="field field-full">
+                  <label for="cfgModelDirInput">本地模型目录 (--model-dir：Q4NX NPU 目录或 35B Safetensors 目录)</label>
+                  <input id="cfgModelDirInput" type="text" class="control mono" placeholder="D:\projects\TriForge\models\qwen3.5-4b-npu" oninput="markConfigDirty()" />
+                </div>
+              </div>
+
+              <div class="justify-between" style="padding-top: 0.75rem; border-top: 1px solid var(--border-subtle);">
+                <code id="lblEquivalentServerCli" class="inline-code">triforge server restart --port 8000 --idle-timeout 0</code>
+                <div class="row-gap-sm">
+                  <button type="button" class="btn btn-sm" onclick="discardConfigEdits()">还原</button>
+                  <button type="button" class="btn btn-sm" onclick="exportRuntimeConfigJson()">导出 JSON</button>
+                  <button type="button" class="btn btn-primary btn-sm" onclick="applyServerConfiguration()">应用并热同步</button>
+                </div>
+              </div>
+            </div>
+
+            <!-- Multi-Client Integration Panel -->
+            <div class="card" style="display: flex; flex-direction: column; justify-content: space-between; gap: 0.75rem;">
+              <div style="display: flex; flex-direction: column; gap: 0.625rem;">
+                <div class="card-header" style="margin-bottom: 0;">
+                  <div>
+                    <h2 class="card-title">客户端一键接入</h2>
+                    <p class="card-subtitle">零代码接入 Cursor、Open WebUI、Python 与 JS</p>
+                  </div>
+                </div>
+                <div class="row-gap-sm" role="tablist" aria-label="接入语言切换">
+                  <button type="button" class="btn btn-sm snippet-tab" data-lang="python" onclick="selectSnippetLang('python')">Python SDK</button>
+                  <button type="button" class="btn btn-sm snippet-tab" data-lang="curl" onclick="selectSnippetLang('curl')">PowerShell curl</button>
+                  <button type="button" class="btn btn-sm snippet-tab" data-lang="js" onclick="selectSnippetLang('js')">Fetch JS</button>
+                  <button type="button" class="btn btn-sm snippet-tab" data-lang="ide" onclick="selectSnippetLang('ide')">Cursor / Open WebUI</button>
+                </div>
+                <pre id="codeIntegrationSnippet" class="terminal-box" style="min-height: 12.5rem; margin: 0;"></pre>
+              </div>
+              <button type="button" class="btn" onclick="copyIntegrationSnippet()">复制当前示例代码</button>
+            </div>
+          </div>
+
+          <!-- Live Daemon Logs -->
+          <div class="card" style="display: flex; flex-direction: column; gap: 0.625rem;">
+            <div class="justify-between">
+              <div class="row-gap-sm">
+                <h2 class="card-title">守护进程实时日志</h2>
+                <button type="button" class="btn btn-sm log-lvl-btn" data-lvl="ALL" onclick="setLogFilter('ALL')">ALL</button>
+                <button type="button" class="btn btn-sm log-lvl-btn" data-lvl="INFO" onclick="setLogFilter('INFO')">INFO</button>
+                <button type="button" class="btn btn-sm log-lvl-btn" data-lvl="WARN" onclick="setLogFilter('WARN')">WARN</button>
+                <button type="button" class="btn btn-sm log-lvl-btn" data-lvl="ERROR" onclick="setLogFilter('ERROR')">ERROR</button>
+              </div>
+              <div class="row-gap-sm">
+                <input id="logSearchInput" type="search" class="control control-sm" placeholder="过滤日志关键字..." oninput="renderLogs()" />
+                <button id="btnLogAutoscroll" type="button" class="btn btn-sm" onclick="toggleLogAutoScroll()">自动滚动: 开</button>
+                <button type="button" class="btn btn-sm" onclick="copyDaemonLogs()">复制</button>
+                <button type="button" class="btn btn-sm" onclick="clearDaemonLogs()">清空</button>
+              </div>
+            </div>
+            <div id="daemonLogContainer" class="terminal-box" style="height: 14rem;"></div>
+          </div>
+        </section>
+
+        <!-- =============================================================== -->
+        <!-- WORKSPACE 4: TERMINAL & DIAGNOSTICS                             -->
+        <!-- =============================================================== -->
+        <section id="view-cli" class="hidden" style="display: flex; flex-direction: column; gap: 1rem;" aria-label="CLI 终端与硬件诊断">
+          <div class="kpi-grid">
+            <div class="kpi-card">
+              <div class="kpi-label"><span>Zen 5 CPU 指令集</span><span class="chip chip-cpu mono">SIMD</span></div>
+              <div id="diagCpuVal" class="kpi-value mono">AVX-512 BF16</div>
+              <div class="kpi-meta mono">W4A8 VBMI+VNNI · 0 HeapAlloc</div>
+            </div>
+            <div class="kpi-card">
+              <div class="kpi-label"><span>Radeon 880M iGPU</span><span class="chip chip-gpu mono">gfx1150</span></div>
+              <div id="diagGpuVal" class="kpi-value mono">ROCm 检测中</div>
+              <div class="kpi-meta mono">Wave32 sdot4 + 32-Token LDS GEMM</div>
+            </div>
+            <div class="kpi-card">
+              <div class="kpi-label"><span>AMD XDNA 2 NPU</span><span class="chip chip-npu mono">50 TOPS</span></div>
+              <div id="diagNpuVal" class="kpi-value mono">FLM 待探测</div>
+              <div id="diagNpuMeta" class="kpi-meta mono">pmode=turbo · ctx=8192</div>
+            </div>
+            <div class="kpi-card">
+              <div class="kpi-label"><span>物理内存与供电</span><span class="chip mono">Win32</span></div>
+              <div id="diagMemVal" class="kpi-value mono">27.80 GiB</div>
+              <div id="diagPwrMeta" class="kpi-meta mono">AC 供电 · 空闲内存探测中</div>
+            </div>
+          </div>
+
+          <div class="card" style="display: flex; flex-direction: column; gap: 0.75rem;">
+            <div class="justify-between">
+              <div>
+                <h2 class="card-title">TriForge 控制台终端（Foundry Local 兼容语法）</h2>
+                <p class="card-subtitle">支持方向键 <code class="inline-code">↑ / ↓</code> 历史回溯、实时实机诊断与算子基准测试</p>
+              </div>
+              <div class="row-gap-sm">
+                <button type="button" class="btn btn-sm mono" onclick="runQuickCli('triforge status')">status</button>
+                <button type="button" class="btn btn-sm mono" onclick="runQuickCli('triforge npu status')">npu status</button>
+                <button type="button" class="btn btn-sm btn-primary mono" onclick="runQuickCli('triforge npu load qwen3.5-4b-npu')">npu load</button>
+                <button type="button" class="btn btn-sm mono" onclick="runQuickCli('triforge npu stop')">npu stop</button>
+                <button type="button" class="btn btn-sm mono" onclick="runQuickCli('triforge model list --verbose')">model list</button>
+                <button type="button" class="btn btn-sm mono" onclick="runQuickCli('triforge server status')">server status</button>
+                <button type="button" class="btn btn-sm mono" onclick="runQuickCli('triforge bench-10x')">bench-10x</button>
+                <button type="button" class="btn btn-sm mono" onclick="runQuickCli('triforge config')">config</button>
+                <button type="button" class="btn btn-sm" onclick="clearCliTerminal()">清屏</button>
+              </div>
+            </div>
+
+            <div id="cliOutputScreen" class="terminal-box" style="height: 22rem;"></div>
+
+            <form class="row-gap-sm" onsubmit="handleCliSubmit(event)">
+              <span class="mono" style="font-weight: 700; color: var(--brand-primary);">PS&gt;</span>
+              <input
+                id="cliCommandInput"
+                type="text"
+                class="control mono"
+                style="flex: 1;"
+                placeholder="输入 triforge npu load / triforge model load qwen3.5-4b-npu / triforge npu stop / triforge status..."
+                onkeydown="handleCliKeydown(event)"
+              />
+              <button type="submit" class="btn btn-primary">执行指令</button>
+            </form>
+          </div>
+        </section>
+      </main>
+    </div>
+  </div>
+
+  <!-- Native Top-Layer Modal Dialog -->
+  <dialog id="appDialog" class="tri-dialog" closedby="any" aria-labelledby="dialogTitle">
+    <div class="dialog-inner">
+      <div class="dialog-head">
+        <h3 id="dialogTitle" class="card-title">详情</h3>
+        <button type="button" class="btn btn-ghost btn-sm" onclick="closeAppDialog()" aria-label="关闭弹窗">✕</button>
+      </div>
+      <div id="dialogBody" style="font-size: 0.8125rem; color: var(--ink-secondary); display: flex; flex-direction: column; gap: 0.625rem;"></div>
+      <div id="dialogFooter" class="dialog-foot"></div>
+    </div>
+  </dialog>
+
+  <!-- Ctrl+K Command Palette Dialog -->
+  <dialog id="cmdPaletteDialog" class="tri-dialog" closedby="any" aria-labelledby="cmdPaletteLabel">
+    <div class="dialog-inner">
+      <div class="dialog-head">
+        <span id="cmdPaletteLabel" class="card-title">TriForge 快捷命令面板</span>
+        <button type="button" class="btn btn-ghost btn-sm" onclick="closeCmdPalette()" aria-label="关闭命令面板">ESC ✕</button>
+      </div>
+      <input
+        id="cmdPaletteInput"
+        type="text"
+        class="control"
+        placeholder="输入指令搜索：切换暗色 / 对话 / 压测 / 卸载 / 复制..."
+        oninput="renderCommandPaletteList()"
+        onkeydown="handleCmdPaletteKeydown(event)"
+      />
+      <div id="cmdPaletteList" class="cmd-list" role="listbox" aria-label="可执行动作列表"></div>
+    </div>
+  </dialog>
+
+  <!-- Accessible Non-Blocking Toast -->
+  <div id="toastBanner" class="toast hidden" role="status" aria-live="polite">
+    <span id="toastText"></span>
+  </div>
+
+  <script>
+    // =========================================================================
+    // 1. Hardware Constants & Initial Model Catalog
+    // =========================================================================
+    const HW_CONSTANTS = {
+      totalPhysicalGiB: 32.0,
+      win11UsableGiB: 27.8,
+      availableGiB: 15.0,
+      biosUmaGiB: 4.2,
+      osFloorGiB: 4.2,
+      win11NpuSharedWallGiB: 13.9,
+      xdna2DriverVersion: '32.0.20102.4480'
+    };
+
+    const INITIAL_MODELS = [
+      {
+        id: 'unsloth/Qwen4-35B-A3B-unsloth-bnb-4bit',
+        alias: 'qwen4-35b-bnb4',
+        device: 'gpu',
+        engineLabel: 'Zen 5 AVX-512 + Radeon 880M (gfx1150)',
+        format: 'Safetensors · NF4 + FP8 Engram',
+        task: 'chat',
+        diskGiB: 45.40,
+        activeRamGiB: 10.05,
+        contextLen: '1,048,576',
+        speedNote: '30.48× W4A8 VBMI+VNNI · 20.5G Engram IOCP 直读',
+        license: 'Apache-2.0',
+        cached: false,
+        loaded: false
+      },
+      {
+        id: 'qwen3.5:4b',
+        alias: 'qwen3.5-4b-npu',
+        device: 'npu',
+        engineLabel: 'AMD XDNA 2 NPU (FastFlowLM Q4NX)',
+        format: 'Q4NX (W4A16 · 8-bit KV)',
+        task: 'chat',
+        diskGiB: 2.56,
+        activeRamGiB: 3.22,
+        contextLen: '8,192 / 32,768',
+        speedNote: 'turbo 实测 Prefill 648–1,643 tok/s · Decode 17.5–18.3 tok/s',
+        license: 'Apache-2.0',
+        cached: true,
+        loaded: true
+      },
+      {
+        id: 'qwen3.5-dflash2:4b',
+        alias: 'qwen3.5-4b-dflash2',
+        device: 'npu',
+        engineLabel: 'AMD XDNA 2 NPU (DFlash2 + verify.xclbin)',
+        format: 'Q4NX + DFlash2 (0.5B 并行块验证)',
+        task: 'chat',
+        diskGiB: 3.15,
+        activeRamGiB: 3.90,
+        contextLen: '32,768',
+        speedNote: '激活 verify.xclbin 并行验证，无损单流提速 2.5x–4x',
+        license: 'Apache-2.0',
+        cached: false,
+        loaded: false
+      },
+      {
+        id: 'qwen3.5:0.8b',
+        alias: 'qwen3.5-0.8b-npu',
+        device: 'npu',
+        engineLabel: 'AMD XDNA 2 NPU (超轻量极速级联)',
+        format: 'Q4NX (W4A16 · 8-bit KV)',
+        task: 'chat',
+        diskGiB: 0.72,
+        activeRamGiB: 1.15,
+        contextLen: '32,768',
+        speedNote: '体积仅为 4B 的 1/5，承接轻量问答与改写达 80–150+ tok/s',
+        license: 'Apache-2.0',
+        cached: false,
+        loaded: false
+      },
+      {
+        id: 'lfm3:1.7b',
+        alias: 'lfm3-1.7b-npu',
+        device: 'npu',
+        engineLabel: 'AMD XDNA 2 NPU (FastFlowLM Q4NX)',
+        format: 'Q4NX (W4A16 · 8-bit KV)',
+        task: 'chat',
+        diskGiB: 1.05,
+        activeRamGiB: 1.56,
+        contextLen: '32,768',
+        speedNote: '40.7 tok/s @ <2W · 适合超快意图分类与轻量草稿',
+        license: 'LFM-Open-1.0',
+        cached: false,
+        loaded: false
+      },
+      {
+        id: 'lfm3-dspark:1.7b',
+        alias: 'lfm3-1.7b-dspark',
+        device: 'npu',
+        engineLabel: 'AMD XDNA 2 NPU (DSpark + verify.xclbin)',
+        format: 'Q4NX + DSpark (硬件推测验证)',
+        task: 'chat',
+        diskGiB: 1.30,
+        activeRamGiB: 1.85,
+        contextLen: '32,768',
+        speedNote: '1.7B + DSpark 推测头 · 轻量级高吞吐级联主力',
+        license: 'LFM-Open-1.0',
+        cached: false,
+        loaded: false
+      },
+      {
+        id: 'qwen3.5:9b',
+        alias: 'qwen3.5-9b-npu',
+        device: 'npu',
+        engineLabel: 'AMD XDNA 2 NPU (FastFlowLM Q4NX)',
+        format: 'Q4NX (W4A16)',
+        task: 'chat',
+        diskGiB: 5.40,
+        activeRamGiB: 6.59,
+        contextLen: '32,768',
+        speedNote: '9.5 tok/s · 中型 NPU 推理（低于 13.9G 共享墙）',
+        license: 'Apache-2.0',
+        cached: false,
+        loaded: false
+      },
+      {
+        id: 'r2t2:1.7b',
+        alias: 'r2t2-1.7b-npu',
+        device: 'npu',
+        engineLabel: 'AMD XDNA 2 NPU (FastFlowLM Audio)',
+        format: 'Q4NX Audio',
+        task: 'speech',
+        diskGiB: 1.12,
+        activeRamGiB: 1.62,
+        contextLen: '8,192',
+        speedNote: '服务 /v1/audio/transcriptions 本地离线转写',
+        license: 'Apache-2.0',
+        cached: false,
+        loaded: false
+      },
+      {
+        id: 'bge-m3:embed-npu',
+        alias: 'bge-m3-npu',
+        device: 'npu',
+        engineLabel: 'AMD XDNA 2 NPU (FastFlowLM Embed)',
+        format: 'Q4NX Embedding',
+        task: 'embedding',
+        diskGiB: 0.68,
+        activeRamGiB: 1.18,
+        contextLen: '8,192',
+        speedNote: '100% NPU 卸载 /v1/embeddings 本地 RAG 向量化',
+        license: 'MIT',
+        cached: false,
+        loaded: false
+      },
+      {
+        id: 'qwen3.6-moe-core:35b-a3b',
+        alias: 'qwen4-35b-npu',
+        device: 'npu',
+        engineLabel: 'AMD XDNA 2 NPU (需 >=64GB 主机)',
+        format: 'Q4NX MoE',
+        task: 'chat',
+        diskGiB: 24.50,
+        activeRamGiB: 26.94,
+        contextLen: '32,768',
+        speedNote: '超出 32GB Win11 50% NPU 共享上限 (13.9 GiB)',
+        license: 'Apache-2.0',
+        cached: false,
+        loaded: false
+      }
+    ];
+
+    const state = {
+      activeTab: 'chat',
+      theme: 'light',
+      daemonRunning: true,
+      backendOnline: false,
+      pid: 0,
+      host: '127.0.0.1',
+      port: 8000,
+      flmPort: 52625,
+      idleTimeoutMin: 0,
+      npuPolicy: 'auto',
+      npuPmode: 'turbo',
+      mtpDepth: 6,
+      onBattery: false,
+      batteryPercent: 100,
+      rocmActive: false,
+      avx512Bf16: true,
+      flmBinaryDetected: false,
+      flmSidecarLive: false,
+      flmSidecarStarting: false,
+      activeNpuModel: 'qwen3.5:4b',
+      fastNpuModel: '',
+      npuActionBusy: false,
+      loadingModelId: null,
+      safetensorsMounted: false,
+      visionMounted: false,
+      cacheLocation: 'D:\\projects\\TriForge\\models',
+      primaryModelDir: 'D:\\projects\\TriForge\\models\\qwen3.5-4b-npu',
+      configDirty: false,
+      snippetLang: 'python',
+      logFilter: 'ALL',
+      logAutoScroll: true,
+      models: JSON.parse(JSON.stringify(INITIAL_MODELS)),
+      remoteModels: [],
+      logs: [],
+      cliHistory: [],
+      cliHistoryIdx: -1,
+      chatMessages: [],
+      activeAbort: null,
+      cmdSelectedIdx: 0
+    };
+
+    let toastTimer = null;
+
+    // =========================================================================
+    // 2. Utilities: Safe Escaping, Toast, Clipboard, Markdown Renderer
+    // =========================================================================
+    function escapeHtml(str) {
+      return String(str == null ? '' : str)
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;')
+        .replace(/'/g, '&#39;');
+    }
+
+    function showToast(msg) {
+      const el = document.getElementById('toastBanner');
+      const txt = document.getElementById('toastText');
+      if (!el || !txt) return;
+      txt.textContent = msg;
+      el.classList.remove('hidden');
+      if (toastTimer) clearTimeout(toastTimer);
+      toastTimer = setTimeout(function () {
+        el.classList.add('hidden');
+      }, 3400);
+    }
+
+    function copyTextSafe(txt, label) {
+      if (navigator.clipboard && navigator.clipboard.writeText) {
+        navigator.clipboard.writeText(txt).then(function () {
+          showToast(`已复制 ${label}`);
+        }).catch(function () {
+          fallbackCopy(txt, label);
+        });
+      } else {
+        fallbackCopy(txt, label);
+      }
+    }
+
+    function fallbackCopy(txt, label) {
+      const ta = document.createElement('textarea');
+      ta.value = txt;
+      ta.style.position = 'fixed';
+      ta.style.opacity = '0';
+      document.body.appendChild(ta);
+      ta.select();
+      try {
+        document.execCommand('copy');
+        showToast(`已复制 ${label}`);
+      } catch (_e) {
+        showToast('复制失败，请手动选中复制');
+      }
+      document.body.removeChild(ta);
+    }
+
+    function copyEndpointUrl() {
+      copyTextSafe(`http://${state.host}:${state.port}/v1`, 'OpenAI Base URL');
+    }
+
+    function renderInlineMd(escapedLine) {
+      return escapedLine
+        .replace(/`([^`]+)`/g, '<code class="inline-code">$1</code>')
+        .replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>')
+        .replace(/\*([^*]+)\*/g, '<em>$1</em>');
+    }
+
+    function renderSafeMarkdown(rawText) {
+      const src = String(rawText || '').replace(/\r\n/g, '\n');
+      if (!src.trim()) return '';
+      const segments = src.split(/```/);
+      let html = '';
+      for (let i = 0; i < segments.length; i++) {
+        if (i % 2 === 1) {
+          const lines = segments[i].split('\n');
+          const lang = escapeHtml((lines[0] || '').trim() || 'code');
+          const body = escapeHtml(lines.slice(1).join('\n'));
+          const codeId = 'cb_' + Math.random().toString(36).slice(2, 9);
+          html += `
+            <div class="code-block-wrap">
+              <div class="code-block-head">
+                <span>${lang}</span>
+                <button type="button" class="btn btn-ghost btn-sm" onclick="copyCodeBlock('${codeId}')">复制代码</button>
+              </div>
+              <pre id="${codeId}"><code>${body}</code></pre>
+            </div>
+          `;
+        } else {
+          const lines = segments[i].split('\n');
+          let inList = false;
+          for (let j = 0; j < lines.length; j++) {
+            const line = lines[j];
+            const trimmed = line.trim();
+            if (!trimmed) {
+              if (inList) {
+                html += '</ul>';
+                inList = false;
+              }
+              continue;
+            }
+            if (/^[-*]\s+/.test(trimmed)) {
+              if (!inList) {
+                html += '<ul>';
+                inList = true;
+              }
+              html += `<li>${renderInlineMd(escapeHtml(trimmed.replace(/^[-*]\s+/, '')))}</li>`;
+              continue;
+            }
+            if (inList) {
+              html += '</ul>';
+              inList = false;
+            }
+            if (/^#{1,4}\s+/.test(trimmed)) {
+              const titleTxt = trimmed.replace(/^#{1,4}\s+/, '');
+              html += `<h4>${renderInlineMd(escapeHtml(titleTxt))}</h4>`;
+            } else {
+              html += `<p>${renderInlineMd(escapeHtml(trimmed))}</p>`;
+            }
+          }
+          if (inList) html += '</ul>';
+        }
+      }
+      return html;
+    }
+
+    function copyCodeBlock(id) {
+      const el = document.getElementById(id);
+      if (el) copyTextSafe(el.textContent || '', '代码块');
+    }
+
+    // =========================================================================
+    // 3. Theme, Tabs, Native <dialog> & Command Palette
+    // =========================================================================
+    function applyTheme(themeName) {
+      state.theme = themeName === 'dark' ? 'dark' : 'light';
+      document.documentElement.setAttribute('data-theme', state.theme);
+      try {
+        localStorage.setItem('triforge_ui_theme', state.theme);
+      } catch (_e) {}
+      const lbl = document.getElementById('themeLabel');
+      if (lbl) lbl.textContent = state.theme === 'dark' ? '亮色模式' : '暗色模式';
+      renderInlineSvgCharts();
+    }
+
+    function toggleColorTheme() {
+      applyTheme(state.theme === 'dark' ? 'light' : 'dark');
+    }
+
+    function initTheme() {
+      try {
+        const saved = localStorage.getItem('triforge_ui_theme');
+        if (saved === 'dark' || saved === 'light') {
+          applyTheme(saved);
+          return;
+        }
+      } catch (_e) {}
+      const prefersDark = window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches;
+      applyTheme(prefersDark ? 'dark' : 'light');
+    }
+
+    function switchTab(tabName) {
+      state.activeTab = tabName;
+      ['chat', 'models', 'service', 'cli'].forEach(function (t) {
+        const sec = document.getElementById('view-' + t);
+        if (sec) sec.classList.toggle('hidden', t !== tabName);
+      });
+      document.querySelectorAll('.nav-tab').forEach(function (btn) {
+        const selected = btn.getAttribute('data-tab') === tabName;
+        btn.setAttribute('aria-selected', selected ? 'true' : 'false');
+      });
+      if (tabName === 'models') {
+        renderInlineSvgCharts();
+      }
+    }
+
+    function openAppDialog(title, bodyHtml, footerHtml) {
+      const dlg = document.getElementById('appDialog');
+      if (!dlg) return;
+      document.getElementById('dialogTitle').textContent = title;
+      document.getElementById('dialogBody').innerHTML = bodyHtml;
+      document.getElementById('dialogFooter').innerHTML = footerHtml;
+      if (typeof dlg.showModal === 'function') {
+        if (!dlg.open) dlg.showModal();
+      } else {
+        dlg.setAttribute('open', '');
+      }
+    }
+
+    function closeAppDialog() {
+      const dlg = document.getElementById('appDialog');
+      if (!dlg) return;
+      if (typeof dlg.close === 'function' && dlg.open) {
+        dlg.close();
+      } else {
+        dlg.removeAttribute('open');
+      }
+    }
+
+    const COMMANDS = [
+      { id: 'tab-chat', label: '切换到：对话演练场', hint: '快捷键 1', run: function () { switchTab('chat'); } },
+      { id: 'tab-models', label: '切换到：模型与内存', hint: '快捷键 2', run: function () { switchTab('models'); } },
+      { id: 'tab-service', label: '切换到：服务与集成', hint: '快捷键 3', run: function () { switchTab('service'); } },
+      { id: 'tab-cli', label: '切换到：终端与诊断', hint: '快捷键 4', run: function () { switchTab('cli'); } },
+      { id: 'toggle-theme', label: '切换 亮色 / 暗色 光学主题', hint: '外观', run: function () { toggleColorTheme(); } },
+      { id: 'copy-url', label: '复制 OpenAI Base URL', hint: 'API', run: function () { copyEndpointUrl(); } },
+      { id: 'load-npu', label: '一键加载 XDNA 2 NPU 模型 (qwen3.5-4b-npu)', hint: 'NPU', run: function () { if (!state.flmSidecarLive) quickToggleNpuSidecar(); else showToast('XDNA 2 NPU 已处于在线状态'); } },
+      { id: 'stop-npu', label: '停止 / 卸载 XDNA 2 NPU 旁路', hint: 'NPU', run: function () { if (state.flmSidecarLive) quickToggleNpuSidecar(); else showToast('XDNA 2 NPU 当前未运行'); } },
+      { id: 'mount-npu', label: '热挂载本地 qwen3.5-4b-npu 目录', hint: 'Models', run: function () { switchTab('models'); fillPresetNpuDir(); quickMountLocalModelDir(); } },
+      { id: 'new-chat', label: '清空并开启新对话', hint: 'Chat', run: function () { switchTab('chat'); clearChatSession(); } },
+      { id: 'bench-10x', label: '执行 AVX-512 算子基准测试 (bench-10x)', hint: 'CLI', run: function () { switchTab('cli'); runQuickCli('triforge bench-10x'); } },
+      { id: 'cache-cd', label: '更改本地模型缓存目录', hint: 'Cache', run: function () { openCacheDirModal(); } },
+      { id: 'unload-all', label: '卸载全部驻留模型释放统一内存', hint: 'Memory', run: function () { unloadAllModels(); } }
+    ];
+
+    function openCmdPalette() {
+      const dlg = document.getElementById('cmdPaletteDialog');
+      const inp = document.getElementById('cmdPaletteInput');
+      if (!dlg || !inp) return;
+      inp.value = '';
+      state.cmdSelectedIdx = 0;
+      renderCommandPaletteList();
+      if (typeof dlg.showModal === 'function') {
+        if (!dlg.open) dlg.showModal();
+      } else {
+        dlg.setAttribute('open', '');
+      }
+      setTimeout(function () { inp.focus(); }, 20);
+    }
+
+    function closeCmdPalette() {
+      const dlg = document.getElementById('cmdPaletteDialog');
+      if (!dlg) return;
+      if (typeof dlg.close === 'function' && dlg.open) {
+        dlg.close();
+      } else {
+        dlg.removeAttribute('open');
+      }
+    }
+
+    function getFilteredCommands() {
+      const q = (document.getElementById('cmdPaletteInput').value || '').trim().toLowerCase();
+      if (!q) return COMMANDS;
+      return COMMANDS.filter(function (c) {
+        return c.label.toLowerCase().includes(q) || c.hint.toLowerCase().includes(q);
+      });
+    }
+
+    function renderCommandPaletteList() {
+      const list = document.getElementById('cmdPaletteList');
+      const items = getFilteredCommands();
+      if (state.cmdSelectedIdx >= items.length) state.cmdSelectedIdx = 0;
+      if (items.length === 0) {
+        list.innerHTML = '<div style="padding: 1rem; text-align: center; color: var(--ink-muted);">未找到匹配的快捷命令</div>';
+        return;
+      }
+      list.innerHTML = items.map(function (c, idx) {
+        const active = idx === state.cmdSelectedIdx ? 'active' : '';
+        return `
+          <button type="button" class="cmd-item ${active}" onclick="runCommandPaletteItem('${c.id}')">
+            <span>${escapeHtml(c.label)}</span>
+            <span class="kbd">${escapeHtml(c.hint)}</span>
+          </button>
+        `;
+      }).join('');
+    }
+
+    function runCommandPaletteItem(id) {
+      const item = COMMANDS.find(function (c) { return c.id === id; });
+      closeCmdPalette();
+      if (item) item.run();
+    }
+
+    function handleCmdPaletteKeydown(e) {
+      if (e.isComposing || e.keyCode === 229) return;
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        closeCmdPalette();
+        return;
+      }
+      const items = getFilteredCommands();
+      if (!items.length) return;
+      if (e.key === 'ArrowDown') {
+        e.preventDefault();
+        state.cmdSelectedIdx = (state.cmdSelectedIdx + 1) % items.length;
+        renderCommandPaletteList();
+      } else if (e.key === 'ArrowUp') {
+        e.preventDefault();
+        state.cmdSelectedIdx = (state.cmdSelectedIdx - 1 + items.length) % items.length;
+        renderCommandPaletteList();
+      } else if (e.key === 'Enter') {
+        e.preventDefault();
+        const chosen = items[state.cmdSelectedIdx];
+        if (chosen) runCommandPaletteItem(chosen.id);
+      }
+    }
+
+    // =========================================================================
+    // 4. Memory Admission & Telemetry Math
+    // =========================================================================
+    function computeMemoryBreakdown() {
+      let mainGiB = 0;
+      let npuGiB = 0;
+      state.models.forEach(function (m) {
+        if (!m.loaded) return;
+        if (m.device === 'npu') {
+          npuGiB += m.activeRamGiB;
+        } else {
+          mainGiB += m.activeRamGiB;
+        }
+      });
+      const usedUsable = +(HW_CONSTANTS.osFloorGiB + mainGiB + npuGiB).toFixed(2);
+      const freeUsable = +Math.max(0, HW_CONSTANTS.win11UsableGiB - usedUsable).toFixed(2);
+      return {
+        mainGiB: +mainGiB.toFixed(2),
+        npuGiB: +npuGiB.toFixed(2),
+        usedUsableGiB: usedUsable,
+        freeUsableGiB: freeUsable
+      };
+    }
+
+    function checkModelAdmission(model) {
+      const mem = computeMemoryBreakdown();
+      if (model.loaded) {
+        return { ok: true, note: '已加载驻留工作集' };
+      }
+      if (model.device === 'npu') {
+        if (model.activeRamGiB + mem.npuGiB > HW_CONSTANTS.win11NpuSharedWallGiB) {
+          return {
+            ok: false,
+            note: `拦截：超出 Win11 50% NPU 共享红线 (${HW_CONSTANTS.win11NpuSharedWallGiB} GiB)`
+          };
+        }
+      }
+      if (mem.usedUsableGiB + model.activeRamGiB > HW_CONSTANTS.win11UsableGiB) {
+        return {
+          ok: false,
+          note: `拦截：统一内存余量不足 (${mem.freeUsableGiB} < ${model.activeRamGiB} GiB)`
+        };
+      }
+      return {
+        ok: true,
+        note: model.device === 'npu' ? '通过 NPU 共享墙与三硅共存检查' : '通过零换页热工作集准入'
+      };
+    }
+
+    // =========================================================================
+    // 5. Real SSE Chat Studio & Lightweight Markdown Streaming
+    // =========================================================================
+    const PROMPT_STARTERS = [
+      {
+        title: 'NPU 极速直出测速',
+        desc: '自动识别简单问答并关闭冗余思考链，测试 XDNA 2 首字与直出响应',
+        model: 'qwen3.5-4b-npu',
+        effort: 'auto',
+        prompt: 'If a train travels 90 km in 1.5 hours, what is its speed in km/h? Give only the final number.'
+      },
+      {
+        title: '深度思考推导 (high)',
+        desc: '开启完整思考链，在折叠思考区内实时观察模型逐步推演',
+        model: 'qwen3.5-4b-npu',
+        effort: 'high',
+        prompt: '从内存带宽受限（Memory-Bandwidth Bound）角度推导为什么 4-bit 推测解码能在不降低精度的前提下成倍放大 Decode 吞吐。'
+      },
+      {
+        title: '代码与架构诊断',
+        desc: '测试代码块高亮、语法分离及一键复制代码块体验',
+        model: 'auto',
+        effort: 'auto',
+        prompt: '用简短 Rust 示例说明如何用 Acquire/Release 原子序实现单生产者单消费者（SPSC）无锁环形缓冲区。'
+      },
+      {
+        title: '多轮 Prefix Cache 复用',
+        desc: '结合 --prefix-min-gain 32 测试多轮对话前缀命中效果',
+        model: 'qwen3.5-4b-npu',
+        effort: 'off',
+        prompt: '请用一句话记住内部编号 TF-2026，并在下一轮回答中确认。'
+      }
+    ];
+
+    function runStarterPrompt(idx) {
+      const st = PROMPT_STARTERS[idx];
+      if (!st) return;
+      const mSel = document.getElementById('chatModelSelect');
+      const eSel = document.getElementById('chatEffortSelect');
+      const inp = document.getElementById('chatPromptInput');
+      if (mSel && Array.from(mSel.options).some(function (o) { return o.value === st.model; })) {
+        mSel.value = st.model;
+      }
+      if (eSel) eSel.value = st.effort;
+      if (inp) inp.value = st.prompt;
+      sendChatPrompt(st.prompt);
+    }
+
+    function renderChatMessages() {
+      const box = document.getElementById('chatMessagesBox');
+      if (!box) return;
+      if (state.chatMessages.length === 0) {
+        box.innerHTML = `
+          <div class="chat-empty-state">
+            <img src="/assets/triforge-logo.jpg" alt="TriForge" class="brand-logo" style="width: 3.5rem; height: 3.5rem;" />
+            <h2 style="font-size: 1.125rem; font-weight: 700;">TriForge 三硅裸金属实时对话演练场</h2>
+            <p style="font-size: 0.8125rem; color: var(--ink-secondary); max-width: 34rem;">
+              支持 <code class="inline-code">XDNA 2 NPU (Q4NX)</code> 与 <code class="inline-code">Zen 5 + Radeon 880M (35B MoE)</code> 同端口实时 SSE 流式推理、思考链分离展示与延迟/吞吐遥测。
+            </p>
+            <div class="starter-grid">
+              ${PROMPT_STARTERS.map(function (s, idx) {
+                return `
+                  <button type="button" class="starter-card" onclick="runStarterPrompt(${idx})">
+                    <div class="starter-title">${escapeHtml(s.title)}</div>
+                    <div class="starter-desc">${escapeHtml(s.desc)}</div>
+                  </button>
+                `;
+              }).join('')}
+            </div>
+          </div>
+        `;
+        return;
+      }
+
+      box.innerHTML = state.chatMessages.map(function (m, idx) {
+        if (m.role === 'user') {
+          return `
+            <div class="msg-row msg-user">
+              <div class="msg-bubble-user">${escapeHtml(m.content)}</div>
+            </div>
+          `;
+        }
+        const routeChipClass = (m.route || '').includes('npu')
+          ? 'chip-npu'
+          : ((m.route || '').includes('error') ? 'chip-error' : 'chip-gpu');
+
+        const thinkingSection = m.reasoning
+          ? `
+            <details class="thinking-box" ${m.streaming && !m.content ? 'open' : ''}>
+              <summary>${m.streaming && !m.content ? '正在进行深度推理推演…' : `思考过程（${m.reasoning.length} 字符，点击展开）`}</summary>
+              ${m.streaming && !m.content ? '<progress class="reasoning-skeleton" aria-label="推理中"></progress>' : ''}
+              <div class="thinking-body">${escapeHtml(m.reasoning)}</div>
+            </details>
+          `
+          : '';
+
+        const bodyHtml = m.isError
+          ? `
+            <div class="l4-red-team-block" role="alert">
+              <span>${escapeHtml(m.content)}</span>
+              <button type="button" class="btn btn-sm" onclick="retryChatMessage(${idx})">重试此轮</button>
+            </div>
+          `
+          : (m.content
+              ? `<div class="msg-markdown">${renderSafeMarkdown(m.content)}</div>`
+              : (m.streaming
+                  ? '<progress class="reasoning-skeleton" aria-label="等待首字响应"></progress><div class="card-subtitle mono">等待三硅执行器首字输出...</div>'
+                  : (m.finishReason === 'length' && m.reasoning
+                      ? '<div class="card-subtitle">（思考过程已达 Max 上限被截断，建议调大 Max 或切换 low / off 模式）</div>'
+                      : (m.finishReason === 'length'
+                          ? '<div class="card-subtitle">（输出已达 Max 上限被截断）</div>'
+                          : '<div class="card-subtitle">（无正文输出）</div>'))));
+
+        const statsParts = [];
+        if (m.model) statsParts.push(`model=${m.model}`);
+        if (typeof m.ttftSec === 'number') statsParts.push(`TTFT ${m.ttftSec.toFixed(2)}s`);
+        if (typeof m.tokPerSec === 'number' && m.tokPerSec > 0) statsParts.push(`${m.tokPerSec.toFixed(1)} tok/s`);
+        if (typeof m.compTokens === 'number' && m.compTokens > 0) statsParts.push(`${m.compTokens} toks`);
+        if (m.finishReason === 'length') statsParts.push('截断(max_tokens)');
+        if (m.prefixCacheHit) statsParts.push(`PrefixCache=${m.prefixCacheHit}`);
+
+        return `
+          <div class="msg-row msg-assistant">
+            <div class="msg-card-assistant">
+              <div class="msg-header">
+                <span class="chip ${routeChipClass} mono">${escapeHtml(m.route || 'tri-silicon')}</span>
+                <span class="mono" style="color: var(--ink-muted);">${m.streaming ? '流式生成中…' : (statsParts.join(' · ') || '就绪')}</span>
+              </div>
+              ${thinkingSection}
+              ${bodyHtml}
+              <div class="msg-footer">
+                <span class="mono">${escapeHtml(m.rationale || 'TriSiliconScheduler 实机路由')}</span>
+                <div class="row-gap-sm">
+                  <button type="button" class="btn btn-ghost btn-sm" onclick="copyChatMessage(${idx})">复制正文</button>
+                  <button type="button" class="btn btn-ghost btn-sm" onclick="retryChatMessage(${idx})">重试</button>
+                </div>
+              </div>
+            </div>
+          </div>
+        `;
+      }).join('');
+      box.scrollTop = box.scrollHeight;
+    }
+
+    function copyChatMessage(idx) {
+      const m = state.chatMessages[idx];
+      if (m) copyTextSafe(m.content || m.reasoning || '', '回答内容');
+    }
+
+    function retryChatMessage(idx) {
+      for (let i = idx - 1; i >= 0; i--) {
+        if (state.chatMessages[i].role === 'user') {
+          const text = state.chatMessages[i].content;
+          state.chatMessages = state.chatMessages.slice(0, i);
+          sendChatPrompt(text);
+          return;
+        }
+      }
+    }
+
+    function clearChatSession() {
+      abortActiveGeneration();
+      state.chatMessages = [];
+      renderChatMessages();
+    }
+
+    function exportChatMarkdown() {
+      if (!state.chatMessages.length) {
+        showToast('当前对话为空');
+        return;
+      }
+      const md = state.chatMessages.map(function (m) {
+        if (m.role === 'user') return `## User\n\n${m.content}`;
+        let block = `## Assistant (${m.route || 'tri-silicon'})\n\n`;
+        if (m.reasoning) block += `<details><summary>Thinking</summary>\n\n${m.reasoning}\n\n</details>\n\n`;
+        block += m.content || '';
+        return block;
+      }).join('\n\n---\n\n');
+      const blob = new Blob([md], { type: 'text/markdown;charset=utf-8' });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = 'triforge_chat_export.md';
+      document.body.appendChild(a);
+      a.click();
+      document.body.removeChild(a);
+      URL.revokeObjectURL(url);
+      showToast('已导出 triforge_chat_export.md');
+    }
+
+    function abortActiveGeneration() {
+      if (state.activeAbort) {
+        state.activeAbort.abort();
+        state.activeAbort = null;
+      }
+      document.getElementById('btnChatSend').classList.remove('hidden');
+      document.getElementById('btnChatStop').classList.add('hidden');
+    }
+
+    function handleComposerKeydown(e) {
+      if (e.isComposing || e.keyCode === 229) return;
+      if (e.key === 'Enter' && !e.shiftKey) {
+        e.preventDefault();
+        handleChatSubmit(e);
+      }
+    }
+
+    function handleChatSubmit(ev) {
+      if (ev && ev.preventDefault) ev.preventDefault();
+      const inp = document.getElementById('chatPromptInput');
+      const text = (inp ? inp.value : '').trim();
+      if (!text) return;
+      inp.value = '';
+      sendChatPrompt(text);
+    }
+
+    async function sendChatPrompt(promptText) {
+      if (!state.daemonRunning) {
+        showToast('服务当前处于停止状态，请先点击顶部“启动服务”');
+        return;
+      }
+      abortActiveGeneration();
+
+      const selModel = document.getElementById('chatModelSelect').value;
+      const effort = document.getElementById('chatEffortSelect').value;
+      const useStream = document.getElementById('chatStreamToggle').checked;
+      const maxTokens = parseInt(document.getElementById('chatMaxTokInput').value || '2048', 10) || 2048;
+
+      state.chatMessages.push({ role: 'user', content: promptText });
+      const assistantIdx = state.chatMessages.length;
+      state.chatMessages.push({
+        role: 'assistant',
+        route: '路由调度中…',
+        model: selModel === 'auto' ? '' : selModel,
+        reasoning: '',
+        content: '',
+        streaming: true,
+        finishReason: null,
+        ttftSec: null,
+        tokPerSec: null,
+        compTokens: 0
+      });
+      renderChatMessages();
+
+      if (!state.backendOnline) {
+        const msg = state.chatMessages[assistantIdx];
+        msg.streaming = false;
+        msg.route = 'preview-simulation';
+        msg.content = `当前处于未连接守护进程的静态预览态。请在本地运行 \`triforge.exe server start --ui\`，随后此窗口将通过 \`/v1/chat/completions\` 执行真实三硅 SSE 流式推理。`;
+        renderChatMessages();
+        return;
+      }
+
+      const apiMessages = state.chatMessages
+        .slice(0, assistantIdx)
+        .filter(function (m) { return !m.isError; })
+        .slice(-10)
+        .map(function (m) { return { role: m.role, content: m.content }; });
+
+      const reqBody = {
+        messages: apiMessages,
+        max_tokens: maxTokens,
+        stream: useStream
+      };
+      if (selModel && selModel !== 'auto') {
+        reqBody.model = selModel;
+      }
+      if (effort && effort !== 'auto') {
+        reqBody.reasoning_effort = effort;
+      }
+
+      const controller = new AbortController();
+      state.activeAbort = controller;
+      document.getElementById('btnChatSend').classList.add('hidden');
+      document.getElementById('btnChatStop').classList.remove('hidden');
+
+      const tStart = performance.now();
+      let firstTokenAt = null;
+      let tokenChunks = 0;
+
+      try {
+        const resp = await fetch('/v1/chat/completions', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(reqBody),
+          signal: controller.signal
+        });
+
+        const hdrRoute = resp.headers.get('X-Silicon-Route') || 'tri-silicon';
+        const msgObj = state.chatMessages[assistantIdx];
+        msgObj.route = hdrRoute;
+
+        if (!resp.ok) {
+          const errTxt = await resp.text();
+          msgObj.streaming = false;
+          msgObj.isError = true;
+          msgObj.route = 'error';
+          msgObj.content = `推理接口返回 HTTP ${resp.status}：请检查本地模型是否已加载或查看日志。详情: ${errTxt.slice(0, 240)}`;
+          renderChatMessages();
+          return;
+        }
+
+        if (!useStream || !resp.body) {
+          const data = await resp.json();
+          const cMsg = (data.choices && data.choices[0] && data.choices[0].message) ? data.choices[0].message : {};
+          const u = data.usage || {};
+          msgObj.streaming = false;
+          msgObj.model = data.model || msgObj.model;
+          msgObj.route = data.silicon_route || hdrRoute;
+          msgObj.rationale = data.route_rationale || '';
+          msgObj.reasoning = cMsg.reasoning_content || '';
+          msgObj.content = cMsg.content || '';
+          msgObj.finishReason = (data.choices && data.choices[0] && data.choices[0].finish_reason) ? data.choices[0].finish_reason : null;
+          msgObj.compTokens = u.completion_tokens || 0;
+          msgObj.ttftSec = typeof u.prefill_duration_ttft === 'number'
+            ? u.prefill_duration_ttft
+            : (performance.now() - tStart) / 1000.0;
+          msgObj.tokPerSec = u.decoding_speed_tps || u.estimated_tok_per_sec || null;
+          if (u.flm_prefix_cache && u.flm_prefix_cache.lookup) {
+            msgObj.prefixCacheHit = u.flm_prefix_cache.lookup;
+          }
+          renderChatMessages();
+          return;
+        }
+
+        // Incremental SSE Stream Reader
+        const reader = resp.body.getReader();
+        const decoder = new TextDecoder('utf-8');
+        let buffer = '';
+
+        while (true) {
+          const step = await reader.read();
+          if (step.done) break;
+          buffer += decoder.decode(step.value, { stream: true });
+          let nlIdx;
+          while ((nlIdx = buffer.indexOf('\n')) !== -1) {
+            const rawLine = buffer.slice(0, nlIdx).trim();
+            buffer = buffer.slice(nlIdx + 1);
+            if (!rawLine.startsWith('data:')) continue;
+            const payload = rawLine.slice(5).trim();
+            if (!payload || payload === '[DONE]') continue;
+            try {
+              const chunk = JSON.parse(payload);
+              if (chunk.model && !msgObj.model) msgObj.model = chunk.model;
+              const choice0 = chunk.choices && chunk.choices[0];
+              if (choice0 && choice0.finish_reason) msgObj.finishReason = choice0.finish_reason;
+              const delta = choice0 && choice0.delta;
+              if (delta) {
+                if (typeof delta.reasoning_content === 'string' && delta.reasoning_content.length > 0) {
+                  if (!firstTokenAt) firstTokenAt = performance.now();
+                  tokenChunks++;
+                  msgObj.reasoning += delta.reasoning_content;
+                }
+                if (typeof delta.content === 'string' && delta.content.length > 0) {
+                  if (!firstTokenAt) firstTokenAt = performance.now();
+                  tokenChunks++;
+                  msgObj.content += delta.content;
+                }
+              }
+              if (chunk.usage) {
+                msgObj.compTokens = chunk.usage.completion_tokens || tokenChunks;
+                if (chunk.usage.decoding_speed_tps) msgObj.tokPerSec = chunk.usage.decoding_speed_tps;
+                if (chunk.usage.prefill_duration_ttft) msgObj.ttftSec = chunk.usage.prefill_duration_ttft;
+              }
+            } catch (_parseErr) {}
+          }
+          renderChatMessages();
+        }
+
+        const totalSec = Math.max(0.001, (performance.now() - tStart) / 1000.0);
+        if (msgObj.ttftSec == null) {
+          msgObj.ttftSec = firstTokenAt ? (firstTokenAt - tStart) / 1000.0 : totalSec;
+        }
+        if (!msgObj.compTokens) msgObj.compTokens = tokenChunks;
+        if (!msgObj.tokPerSec && msgObj.compTokens > 0) {
+          const decSec = Math.max(0.05, totalSec - msgObj.ttftSec);
+          msgObj.tokPerSec = msgObj.compTokens / decSec;
+        }
+        msgObj.streaming = false;
+        renderChatMessages();
+      } catch (err) {
+        const msgObj = state.chatMessages[assistantIdx];
+        msgObj.streaming = false;
+        if (err && err.name === 'AbortError') {
+          msgObj.rationale = '用户主动中止生成';
+        } else {
+          msgObj.isError = true;
+          msgObj.route = 'network-error';
+          msgObj.content = `请求本地推理端口失败：请确认守护进程处于 RUNNING 状态，并点击重试。(${String(err)})`;
+        }
+        renderChatMessages();
+      } finally {
+        state.activeAbort = null;
+        document.getElementById('btnChatSend').classList.remove('hidden');
+        document.getElementById('btnChatStop').classList.add('hidden');
+        syncAllTelemetry();
+      }
+    }
+
+    // =========================================================================
+    // 6. Models, SVG Charts, Service Config, Integration, Logs & CLI
+    // =========================================================================
+    function renderInlineSvgCharts() {
+      const memWrap = document.getElementById('svgMemoryChartWrap');
+      const spdWrap = document.getElementById('svgSpeedChartWrap');
+      const mem = computeMemoryBreakdown();
+
+      if (memWrap) {
+        const segs = [
+          { label: 'BIOS UMA 核显', val: HW_CONSTANTS.biosUmaGiB, color: 'var(--chart-uma)' },
+          { label: 'Win11 OS 基线', val: HW_CONSTANTS.osFloorGiB, color: 'var(--chart-os)' },
+          { label: '35B 主引擎热集', val: mem.mainGiB, color: 'var(--silicon-gpu)' },
+          { label: 'XDNA 2 NPU Q4NX', val: mem.npuGiB, color: 'var(--silicon-npu)' },
+          { label: '空闲可用物理内存', val: mem.freeUsableGiB, color: 'var(--chart-free)' }
+        ];
+        const total = segs.reduce(function (a, b) { return a + b.val; }, 0) || 32.0;
+        const r = 46;
+        const c = 2 * Math.PI * r;
+        let offset = 0;
+        const arcs = segs.map(function (s) {
+          const dash = (s.val / total) * c;
+          const el = `<circle cx="64" cy="64" r="${r}" fill="none" stroke="${s.color}" stroke-width="18" stroke-dasharray="${dash.toFixed(2)} ${(c - dash).toFixed(2)}" stroke-dashoffset="${(-offset).toFixed(2)}" transform="rotate(-90 64 64)" />`;
+          offset += dash;
+          return el;
+        }).join('');
+
+        const legend = segs.map(function (s) {
+          return `
+            <div class="justify-between" style="font-size: 0.75rem;">
+              <span class="row-gap-sm">
+                <span style="width: 0.625rem; height: 0.625rem; border-radius: 0.125rem; background-color: ${s.color}; display: inline-block;"></span>
+                <span>${escapeHtml(s.label)}</span>
+              </span>
+              <span class="mono" style="font-weight: 600;">${s.val.toFixed(2)} GiB</span>
+            </div>
+          `;
+        }).join('');
+
+        memWrap.innerHTML = `
+          <div style="display: grid; grid-template-columns: 8.5rem 1fr; gap: 1rem; align-items: center;">
+            <svg width="128" height="128" viewBox="0 0 128 128" role="img" aria-label="32GB 统一内存分布环图">
+              ${arcs}
+              <text x="64" y="61" text-anchor="middle" fill="var(--ink-primary)" font-size="14" font-weight="700" font-family="var(--font-mono)">${(mem.mainGiB + mem.npuGiB).toFixed(1)}G</text>
+              <text x="64" y="77" text-anchor="middle" fill="var(--ink-muted)" font-size="10">模型占用</text>
+            </svg>
+            <div style="display: flex; flex-direction: column; gap: 0.45rem;">${legend}</div>
+          </div>
+        `;
+      }
+
+      if (spdWrap) {
+        const bars = [
+          { label: 'Python bnb-4bit', val: 2.4, color: 'var(--chart-uma)' },
+          { label: 'Rust v1.0 FP32', val: 13.8, color: 'var(--chart-os)' },
+          { label: 'XDNA 2 (4B turbo)', val: 19.1, color: 'var(--silicon-npu)' },
+          { label: 'TriForge (W4A8+MTP6)', val: 34.2, color: 'var(--silicon-gpu)' },
+          { label: 'XDNA 2 (lfm3 <2W)', val: 40.7, color: 'var(--silicon-npu)' }
+        ];
+        const barRows = bars.map(function (b, idx) {
+          const y = 14 + idx * 34;
+          const maxBarW = 210;
+          const bw = Math.max(4, Math.min(maxBarW, (b.val / 45.0) * maxBarW));
+          return `
+            <text x="4" y="${y + 13}" fill="var(--ink-secondary)" font-size="11" font-family="var(--font-sans)">${escapeHtml(b.label)}</text>
+            <rect x="148" y="${y + 3}" width="${maxBarW}" height="12" rx="6" fill="var(--chart-free)" />
+            <rect x="148" y="${y + 3}" width="${bw.toFixed(1)}" height="12" rx="6" fill="${b.color}" />
+            <text x="366" y="${y + 13}" fill="var(--ink-primary)" font-size="11" font-weight="700" font-family="var(--font-mono)">${b.val.toFixed(1)} t/s</text>
+          `;
+        }).join('');
+        spdWrap.innerHTML = `
+          <svg viewBox="0 0 436 184" width="100%" role="img" aria-label="三硅实测吞吐对照柱状图">
+            ${barRows}
+          </svg>
+        `;
+      }
+    }
+
+    function applyModelFilters() {
+      const q = (document.getElementById('inputModelSearch').value || '').trim().toLowerCase();
+      const dev = document.getElementById('selectDeviceFilter').value;
+      const task = document.getElementById('selectTaskFilter').value;
+      const onlyCached = document.getElementById('chkCachedOnly').checked;
+      const onlyLoaded = document.getElementById('chkLoadedOnly').checked;
+      const tbody = document.getElementById('modelTableBody');
+      if (!tbody) return;
+
+      const filtered = state.models.filter(function (m) {
+        if (dev !== 'all' && m.device !== dev) return false;
+        if (task !== 'all' && m.task !== task) return false;
+        if (onlyCached && !m.cached) return false;
+        if (onlyLoaded && !m.loaded) return false;
+        if (q && !(m.id.toLowerCase().includes(q) || m.alias.toLowerCase().includes(q) || m.format.toLowerCase().includes(q))) {
+          return false;
+        }
+        return true;
+      });
+
+      if (!filtered.length) {
+        tbody.innerHTML = '<tr><td colspan="7" style="text-align: center; padding: 2rem; color: var(--ink-muted);">没有匹配当前筛选条件的模型</td></tr>';
+        return;
+      }
+
+      tbody.innerHTML = filtered.map(function (m) {
+        const adm = checkModelAdmission(m);
+        const devChip = m.device === 'npu'
+          ? '<span class="chip chip-npu mono">XDNA 2 NPU</span>'
+          : '<span class="chip chip-gpu mono">Zen5 + 880M</span>';
+        const isThisLoading = state.loadingModelId === m.id
+          || (m.device === 'npu' && (state.flmSidecarStarting || state.npuActionBusy) && (m.id === state.activeNpuModel || m.id === 'qwen3.5:4b'));
+        const isActuallyLoaded = m.device === 'npu'
+          ? (state.backendOnline ? (m.loaded && state.flmSidecarLive) : m.loaded)
+          : m.loaded;
+        const statusEl = isThisLoading
+          ? '<span class="chip chip-warning">FLM 加载中…</span>'
+          : (isActuallyLoaded
+              ? `<span class="chip chip-success">${m.device === 'npu' ? '已加载驻留 (FLM 在线)' : '已加载驻留'}</span>`
+              : (!adm.ok
+                  ? `<span class="chip chip-error">${escapeHtml(adm.note)}</span>`
+                  : (m.cached ? '<span class="chip">本地已缓存</span>' : '<span class="card-subtitle">未缓存</span>')));
+        const loadBtn = isThisLoading
+          ? '<button type="button" class="btn btn-sm" disabled>加载中…</button>'
+          : (isActuallyLoaded
+              ? `<button type="button" class="btn btn-sm" onclick="handleLoadToggle('${escapeHtml(m.id)}')">卸载</button>`
+              : `<button type="button" class="btn btn-sm btn-primary" ${adm.ok ? '' : 'disabled'} onclick="handleLoadToggle('${escapeHtml(m.id)}')">加载</button>`);
+        const dlBtn = !m.cached
+          ? `<button type="button" class="btn btn-sm" onclick="handleDownloadModel('${escapeHtml(m.id)}')">下载</button>`
+          : `<button type="button" class="btn btn-sm" onclick="openRemoveCacheModal('${escapeHtml(m.id)}')">清缓存</button>`;
+
+        return `
+          <tr>
+            <td>
+              <div class="mono" style="font-weight: 700;">${escapeHtml(m.alias)}</div>
+              <div class="mono truncate" style="color: var(--ink-muted); max-width: 12.5rem;">${escapeHtml(m.id)}</div>
+            </td>
+            <td>
+              ${devChip}
+              <div style="color: var(--ink-muted); margin-top: 0.25rem;">${escapeHtml(m.engineLabel)}</div>
+            </td>
+            <td>
+              <div>${escapeHtml(m.format)}</div>
+              <div class="mono" style="color: var(--ink-muted);">task=${escapeHtml(m.task)} · ctx=${escapeHtml(m.contextLen)}</div>
+            </td>
+            <td class="mono" style="text-align: right; white-space: nowrap;">${m.diskGiB.toFixed(2)} GB</td>
+            <td class="mono" style="text-align: right; white-space: nowrap; font-weight: 700;">${m.activeRamGiB.toFixed(2)} GiB</td>
+            <td>${statusEl}</td>
+            <td style="text-align: right; white-space: nowrap;">
+              <div class="row-gap-sm" style="justify-content: flex-end;">
+                ${loadBtn}
+                ${dlBtn}
+                <button type="button" class="btn btn-sm" onclick="openModelInfoModal('${escapeHtml(m.id)}')">详情</button>
+              </div>
+            </td>
+          </tr>
+        `;
+      }).join('');
+    }
+
+    function findModel(idOrAlias) {
+      const q = (idOrAlias || '').trim().toLowerCase();
+      return state.models.find(function (m) {
+        return m.id.toLowerCase() === q || m.alias.toLowerCase() === q || ('npu/' + m.id.toLowerCase()) === q;
+      });
+    }
+
+    function fillPresetNpuDir() {
+      const inp = document.getElementById('quickMountDirInput');
+      if (inp) inp.value = 'D:\\projects\\TriForge\\models\\qwen3.5-4b-npu';
+    }
+
+    async function quickMountLocalModelDir() {
+      const inp = document.getElementById('quickMountDirInput');
+      const dir = (inp ? inp.value : '').trim();
+      if (!dir) {
+        showToast('请先输入本地模型目录路径');
+        return;
+      }
+      state.primaryModelDir = dir;
+      if (!state.backendOnline) {
+        showToast(`预览模式已记录路径: ${dir}`);
+        return;
+      }
+      const btn = document.getElementById('btnQuickMount');
+      if (btn) btn.disabled = true;
+      showToast('正在识别并热挂载本地模型，请稍候...');
+      const res = await postRustAdmin('/foundry/admin/service', {
+        action: 'configure',
+        primary_model_dir: dir
+      });
+      if (btn) btn.disabled = false;
+      if (res && res.mount_note) {
+        showToast(res.mount_note);
+      } else if (res && res.ok) {
+        showToast('已完成热挂载请求');
+      } else {
+        showToast((res && res.error) ? res.error : '热挂载请求失败');
+      }
+    }
+
+    async function quickToggleNpuSidecar() {
+      if (state.npuActionBusy) return;
+      if (!state.backendOnline) {
+        state.flmSidecarLive = !state.flmSidecarLive;
+        const npuM = findModel('qwen3.5:4b');
+        if (npuM) npuM.loaded = state.flmSidecarLive;
+        renderAll();
+        showToast(state.flmSidecarLive ? '预览态：已加载 NPU 模型' : '预览态：已卸载 NPU 模型');
+        return;
+      }
+      const unloading = state.flmSidecarLive;
+      state.npuActionBusy = true;
+      state.loadingModelId = unloading ? null : 'qwen3.5:4b';
+      renderAll();
+      showToast(unloading ? '正在停止 FastFlowLM XDNA 2 NPU 旁路...' : '正在启动 FastFlowLM 并加载 qwen3.5-4b-npu（约 6–12 秒）...');
+      try {
+        const res = unloading
+          ? await postRustAdmin('/foundry/admin/models', { action: 'unload_npu' })
+          : await postRustAdmin('/foundry/admin/models', {
+              action: 'load',
+              model: 'qwen3.5:4b',
+              model_dir: state.primaryModelDir || undefined
+            });
+        if (res && res.error) showToast(res.error);
+        else if (res && res.note) showToast(res.note);
+        else showToast(unloading ? '已卸载 XDNA 2 NPU' : '已加载 XDNA 2 NPU');
+      } finally {
+        state.npuActionBusy = false;
+        state.loadingModelId = null;
+        await syncAllTelemetry();
+      }
+    }
+
+    async function handleLoadToggle(modelId) {
+      const m = findModel(modelId);
+      if (!m) return;
+      const isActuallyLoaded = m.device === 'npu' && state.backendOnline
+        ? (m.loaded && state.flmSidecarLive)
+        : m.loaded;
+      const action = isActuallyLoaded ? 'unload' : 'load';
+      if (!state.backendOnline) {
+        if (action === 'unload') {
+          m.loaded = false;
+          if (m.device === 'npu') state.flmSidecarLive = false;
+          showToast(`已卸载 ${m.alias}`);
+        } else {
+          const adm = checkModelAdmission(m);
+          if (!adm.ok) { showToast(adm.note); return; }
+          m.cached = true;
+          m.loaded = true;
+          if (m.device === 'npu') state.flmSidecarLive = true;
+          showToast(`已加载 ${m.alias}`);
+        }
+        renderAll();
+        return;
+      }
+      state.loadingModelId = m.id;
+      if (m.device === 'npu') state.npuActionBusy = true;
+      renderAll();
+      showToast(action === 'load' ? `正在加载 ${m.alias}，请稍候...` : `正在卸载 ${m.alias}...`);
+      try {
+        const res = await postRustAdmin('/foundry/admin/models', {
+          action: action,
+          model: m.id,
+          model_dir: state.primaryModelDir || undefined
+        });
+        if (res && res.error) showToast(res.error);
+        else if (res && res.note) showToast(res.note);
+        else showToast(action === 'load' ? `已加载 ${m.alias}` : `已卸载 ${m.alias}`);
+      } finally {
+        state.loadingModelId = null;
+        if (m.device === 'npu') state.npuActionBusy = false;
+        await syncAllTelemetry();
+      }
+    }
+
+    async function unloadAllModels() {
+      if (!state.backendOnline) {
+        state.models.forEach(function (m) { m.loaded = false; });
+        renderAll();
+        showToast('已卸载全部模型');
+        return;
+      }
+      await postRustAdmin('/foundry/admin/models', { action: 'unload_all' });
+      showToast('已卸载全部常驻模型');
+    }
+
+    async function handleDownloadModel(modelId) {
+      const m = findModel(modelId);
+      if (!m) return;
+      m.cached = true;
+      if (state.backendOnline) {
+        await postRustAdmin('/foundry/admin/models', { action: 'download', model: m.id });
+      }
+      renderAll();
+      showToast(`已注册缓存 ${m.alias}`);
+    }
+
+    function openModelInfoModal(modelId) {
+      const m = findModel(modelId);
+      if (!m) return;
+      const adm = checkModelAdmission(m);
+      openAppDialog(
+        `模型规格 · ${m.alias}`,
+        `
+          <div class="mono" style="padding: 0.625rem; border-radius: 0.4375rem; background-color: var(--surface-subtle);">
+            <div style="color: var(--ink-muted);">模型 ID</div>
+            <strong style="word-break: break-all;">${escapeHtml(m.id)}</strong>
+          </div>
+          <div class="form-grid mono">
+            <div><span style="color: var(--ink-muted);">硬件单元:</span><br/><strong>${escapeHtml(m.engineLabel)}</strong></div>
+            <div><span style="color: var(--ink-muted);">上下文长度:</span><br/><strong>${escapeHtml(m.contextLen)}</strong></div>
+            <div><span style="color: var(--ink-muted);">磁盘 / 工作集:</span><br/><strong>${m.diskGiB.toFixed(2)} GB / ${m.activeRamGiB.toFixed(2)} GiB</strong></div>
+            <div><span style="color: var(--ink-muted);">许可证:</span><br/><strong>${escapeHtml(m.license)}</strong></div>
+          </div>
+          <div style="padding: 0.625rem; border-radius: 0.4375rem; border: 1px solid var(--border-subtle);">
+            <div>${escapeHtml(m.speedNote)}</div>
+            <div style="margin-top: 0.25rem; font-weight: 600;">${escapeHtml(adm.note)}</div>
+          </div>
+        `,
+        '<button type="button" class="btn btn-primary btn-sm" onclick="closeAppDialog()">关闭</button>'
+      );
+    }
+
+    function openRemoveCacheModal(modelId) {
+      const m = findModel(modelId);
+      if (!m) return;
+      openAppDialog(
+        '确认清理模型缓存记录',
+        `<p>将从 <code class="inline-code">${escapeHtml(state.cacheLocation)}</code> 清理 <strong>${escapeHtml(m.id)}</strong> 的缓存注册记录（预计释放 ${m.diskGiB.toFixed(2)} GB）。</p>`,
+        `
+          <button type="button" class="btn btn-sm" onclick="closeAppDialog()">取消</button>
+          <button type="button" class="btn btn-danger btn-sm" onclick="executeRemoveCache('${escapeHtml(m.id)}')">确认清理</button>
+        `
+      );
+    }
+
+    async function executeRemoveCache(modelId) {
+      const m = findModel(modelId);
+      if (m) {
+        m.loaded = false;
+        m.cached = false;
+      }
+      closeAppDialog();
+      if (state.backendOnline) {
+        await postRustAdmin('/foundry/admin/models', { action: 'remove_cache', model: modelId });
+      }
+      renderAll();
+      showToast('已清理模型缓存记录');
+    }
+
+    function openCacheDirModal() {
+      openAppDialog(
+        '更改模型缓存目录 (cache cd)',
+        `
+          <label for="modalCachePathInput">NVMe 本地模型目录路径</label>
+          <input id="modalCachePathInput" type="text" class="control mono" value="${escapeHtml(state.cacheLocation)}" />
+        `,
+        `
+          <button type="button" class="btn btn-sm" onclick="closeAppDialog()">取消</button>
+          <button type="button" class="btn btn-primary btn-sm" onclick="saveNewCacheDir()">保存路径</button>
+        `
+      );
+    }
+
+    async function saveNewCacheDir() {
+      const inp = document.getElementById('modalCachePathInput');
+      const val = (inp ? inp.value : '').trim();
+      closeAppDialog();
+      if (!val) return;
+      state.cacheLocation = val;
+      if (state.backendOnline) {
+        await postRustAdmin('/foundry/admin/cache', { action: 'cd', path: val });
+      }
+      renderAll();
+      showToast(`缓存目录已更新为 ${val}`);
+    }
+
+    // =========================================================================
+    // 7. Service Config, Multi-Client Snippets, Logs & CLI
+    // =========================================================================
+    function markConfigDirty() {
+      state.configDirty = true;
+      document.getElementById('cfgDirtyBadge').classList.remove('hidden');
+      const rawPort = parseInt(document.getElementById('cfgPortInput').value || '8000', 10);
+      const rawIdle = parseInt(document.getElementById('cfgIdleInput').value || '0', 10);
+      document.getElementById('lblEquivalentServerCli').textContent =
+        `triforge server restart --port ${isNaN(rawPort) ? 8000 : rawPort} --idle-timeout ${isNaN(rawIdle) ? 0 : rawIdle}`;
+    }
+
+    function assignRandomPortPreset(p) {
+      document.getElementById('cfgPortInput').value = String(p);
+      markConfigDirty();
+    }
+
+    function discardConfigEdits() {
+      state.configDirty = false;
+      document.getElementById('cfgDirtyBadge').classList.add('hidden');
+      syncFormInputsFromState();
+      showToast('已还原为当前生效配置');
+    }
+
+    function syncFormInputsFromState() {
+      if (state.configDirty) return;
+      document.getElementById('cfgHostInput').value = state.host;
+      document.getElementById('cfgPortInput').value = String(state.port);
+      document.getElementById('cfgFlmPortInput').value = String(state.flmPort);
+      document.getElementById('cfgIdleInput').value = String(state.idleTimeoutMin);
+      document.getElementById('cfgNpuPolicy').value = state.npuPolicy;
+      document.getElementById('cfgMtpDepth').value = String(state.mtpDepth);
+      const fnmEl = document.getElementById('cfgFastNpuModel');
+      if (fnmEl) fnmEl.value = state.fastNpuModel || '';
+      document.getElementById('cfgModelDirInput').value = state.primaryModelDir || '';
+      const qm = document.getElementById('quickMountDirInput');
+      if (qm && !qm.value && state.primaryModelDir) qm.value = state.primaryModelDir;
+      document.getElementById('lblEquivalentServerCli').textContent =
+        `triforge server restart --port ${state.port} --idle-timeout ${state.idleTimeoutMin}`;
+    }
+
+    async function applyServerConfiguration() {
+      const prevPort = state.port;
+      const hostVal = document.getElementById('cfgHostInput').value;
+      const reqPort = parseInt(document.getElementById('cfgPortInput').value || '8000', 10);
+      const flmVal = parseInt(document.getElementById('cfgFlmPortInput').value || '52625', 10);
+      const idleVal = parseInt(document.getElementById('cfgIdleInput').value || '0', 10);
+      const polVal = document.getElementById('cfgNpuPolicy').value;
+      const mtpVal = parseInt(document.getElementById('cfgMtpDepth').value || '6', 10);
+      const fastNpuEl = document.getElementById('cfgFastNpuModel');
+      const fastNpuVal = fastNpuEl ? fastNpuEl.value : '';
+      const dirVal = (document.getElementById('cfgModelDirInput').value || '').trim();
+
+      state.configDirty = false;
+      document.getElementById('cfgDirtyBadge').classList.add('hidden');
+
+      if (!state.backendOnline) {
+        state.host = hostVal;
+        state.port = isNaN(reqPort) ? prevPort : reqPort;
+        state.flmPort = isNaN(flmVal) ? 52625 : flmVal;
+        state.idleTimeoutMin = isNaN(idleVal) ? 0 : idleVal;
+        state.npuPolicy = polVal;
+        state.mtpDepth = isNaN(mtpVal) ? 6 : mtpVal;
+        state.primaryModelDir = dirVal;
+        renderAll();
+        showToast('预览配置已更新');
+        return;
+      }
+
+      const res = await postRustAdmin('/foundry/admin/service', {
+        action: 'configure',
+        host: hostVal,
+        port: isNaN(reqPort) ? prevPort : reqPort,
+        flm_port: isNaN(flmVal) ? 52625 : flmVal,
+        idle_timeout_minutes: isNaN(idleVal) ? 0 : idleVal,
+        npu_policy: polVal,
+        mtp_draft_depth: isNaN(mtpVal) ? 6 : mtpVal,
+        fast_npu_model: fastNpuVal,
+        primary_model_dir: dirVal
+      });
+      if (res && res.mount_note) showToast(res.mount_note);
+      else if (res && res.ok) showToast(`配置已同步（端口 ${res.bound_port || state.port}）`);
+      if (res && res.new_url && res.bound_port && res.bound_port !== prevPort) {
+        setTimeout(function () { window.location.href = res.new_url; }, 650);
+      }
+    }
+
+    function selectSnippetLang(lang) {
+      state.snippetLang = lang;
+      renderIntegrationSnippet();
+    }
+
+    function renderIntegrationSnippet() {
+      const url = `http://${state.host}:${state.port}/v1`;
+      const snippets = {
+        python: [
+          'from openai import OpenAI',
+          '',
+          `client = OpenAI(base_url="${url}", api_key="EMPTY")`,
+          'stream = client.chat.completions.create(',
+          '    model="qwen3.5-4b-npu",  # 或 unsloth/Qwen4-35B-A3B-unsloth-bnb-4bit',
+          '    messages=[{"role": "user", "content": "推导 Gated DeltaNet 的空间复杂度"}],',
+          '    stream=True',
+          ')',
+          'for chunk in stream:',
+          '    print(chunk.choices[0].delta.content or "", end="")'
+        ].join('\n'),
+        curl: [
+          `curl.exe -s ${url}/chat/completions \``,
+          '  -H "Content-Type: application/json" `',
+          '  -d \'{"model":"qwen3.5-4b-npu","messages":[{"role":"user","content":"1+1=?"}]}\''
+        ].join('\n'),
+        js: [
+          `const res = await fetch("${url}/chat/completions", {`,
+          '  method: "POST",',
+          '  headers: { "Content-Type": "application/json" },',
+          '  body: JSON.stringify({',
+          '    model: "qwen3.5-4b-npu",',
+          '    messages: [{ role: "user", content: "Hello TriForge" }],',
+          '    stream: false',
+          '  })',
+          '});',
+          'console.log(await res.json());'
+        ].join('\n'),
+        ide: [
+          '# Open WebUI / Cursor / Continue 接入参数',
+          `Base URL : ${url}`,
+          'API Key  : EMPTY (本地无鉴权回环)',
+          'Models   : GET /v1/models 动态聚合主模型与 npu/* 模型',
+          'Header   : X-Silicon-Target: auto | npu | main | prepass'
+        ].join('\n')
+      };
+      const pre = document.getElementById('codeIntegrationSnippet');
+      if (pre) pre.textContent = snippets[state.snippetLang] || snippets.python;
+      document.querySelectorAll('.snippet-tab').forEach(function (btn) {
+        const active = btn.getAttribute('data-lang') === state.snippetLang;
+        btn.classList.toggle('btn-primary', active);
+      });
+    }
+
+    function copyIntegrationSnippet() {
+      const code = document.getElementById('codeIntegrationSnippet').textContent || '';
+      copyTextSafe(code, '接入示例代码');
+    }
+
+    function exportRuntimeConfigJson() {
+      const payload = {
+        runtime: 'triforge-rust-hyperengine-v2.1.2',
+        server: { host: state.host, port: state.port, idle_timeout_minutes: state.idleTimeoutMin },
+        tri_silicon: { npu_policy: state.npuPolicy, flm_port: state.flmPort, npu_pmode: state.npuPmode, mtp_draft_depth: state.mtpDepth },
+        primary_model_dir: state.primaryModelDir,
+        cache_location: state.cacheLocation
+      };
+      const blob = new Blob([JSON.stringify(payload, null, 2)], { type: 'application/json' });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = 'triforge_config.json';
+      document.body.appendChild(a);
+      a.click();
+      document.body.removeChild(a);
+      URL.revokeObjectURL(url);
+      showToast('已导出 triforge_config.json');
+    }
+
+    function setLogFilter(lvl) {
+      state.logFilter = lvl;
+      renderLogs();
+    }
+
+    function toggleLogAutoScroll() {
+      state.logAutoScroll = !state.logAutoScroll;
+      document.getElementById('btnLogAutoscroll').textContent = `自动滚动: ${state.logAutoScroll ? '开' : '关'}`;
+    }
+
+    function copyDaemonLogs() {
+      copyTextSafe(state.logs.join('\n'), '守护进程日志');
+    }
+
+    function clearDaemonLogs() {
+      state.logs = [];
+      renderLogs();
+    }
+
+    function renderLogs() {
+      const box = document.getElementById('daemonLogContainer');
+      if (!box) return;
+      document.querySelectorAll('.log-lvl-btn').forEach(function (btn) {
+        btn.classList.toggle('btn-primary', btn.getAttribute('data-lvl') === state.logFilter);
+      });
+      const q = (document.getElementById('logSearchInput').value || '').trim().toLowerCase();
+      const rows = state.logs.filter(function (ln) {
+        if (state.logFilter !== 'ALL' && !ln.includes(state.logFilter)) return false;
+        if (q && !ln.toLowerCase().includes(q)) return false;
+        return true;
+      });
+      box.innerHTML = rows.map(function (ln) {
+        const col = ln.includes('ERROR')
+          ? 'var(--status-error-ink)'
+          : (ln.includes('WARN') ? 'var(--status-warning-ink)' : 'var(--terminal-ink)');
+        return `<div style="color: ${col};">${escapeHtml(ln)}</div>`;
+      }).join('') || '<div style="color: var(--terminal-muted);">（当前过滤条件暂无日志）</div>';
+      if (state.logAutoScroll) box.scrollTop = box.scrollHeight;
+    }
+
+    // CLI Terminal
+    function runQuickCli(cmd) {
+      const inp = document.getElementById('cliCommandInput');
+      if (inp) inp.value = cmd;
+      executeCliCommand(cmd);
+    }
+
+    function clearCliTerminal() {
+      const scr = document.getElementById('cliOutputScreen');
+      if (scr) scr.textContent = '';
+    }
+
+    function handleCliKeydown(e) {
+      if (e.isComposing || e.keyCode === 229) return;
+      const inp = document.getElementById('cliCommandInput');
+      if (!inp || !state.cliHistory.length) return;
+      if (e.key === 'ArrowUp') {
+        e.preventDefault();
+        state.cliHistoryIdx = Math.max(0, state.cliHistoryIdx - 1);
+        inp.value = state.cliHistory[state.cliHistoryIdx] || '';
+      } else if (e.key === 'ArrowDown') {
+        e.preventDefault();
+        state.cliHistoryIdx = Math.min(state.cliHistory.length, state.cliHistoryIdx + 1);
+        inp.value = state.cliHistory[state.cliHistoryIdx] || '';
+      }
+    }
+
+    function handleCliSubmit(ev) {
+      ev.preventDefault();
+      const inp = document.getElementById('cliCommandInput');
+      const cmd = (inp ? inp.value : '').trim();
+      if (!cmd) return;
+      state.cliHistory.push(cmd);
+      state.cliHistoryIdx = state.cliHistory.length;
+      inp.value = '';
+      executeCliCommand(cmd);
+    }
+
+    async function executeCliCommand(rawCmd) {
+      const scr = document.getElementById('cliOutputScreen');
+      if (!scr) return;
+      const prefix = scr.textContent ? '\n\n' : '';
+      const isLoadCmd = /\b(load|start)\b/i.test(rawCmd);
+      if (state.backendOnline) {
+        let baseLen = scr.textContent.length;
+        if (isLoadCmd) {
+          scr.textContent += `${prefix}PS> ${rawCmd}\n[执行中，正在加载模型并等待就绪...]`;
+          scr.scrollTop = scr.scrollHeight;
+        }
+        try {
+          const resp = await fetch('/foundry/admin/cli', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ cmd: rawCmd })
+          });
+          const data = await resp.json().catch(function () { return null; });
+          const outText = (data && typeof data.output === 'string')
+            ? data.output
+            : ((data && data.error) ? `[ERROR] ${data.error}` : `[HTTP ${resp.status}] 命令执行无输出`);
+          if (isLoadCmd) {
+            scr.textContent = scr.textContent.slice(0, baseLen) + `${prefix}PS> ${rawCmd}\n${outText}`;
+          } else {
+            scr.textContent += `${prefix}PS> ${rawCmd}\n${outText}`;
+          }
+          scr.scrollTop = scr.scrollHeight;
+          syncAllTelemetry();
+          return;
+        } catch (err) {
+          const errOut = `[请求守护进程异常] ${String(err)}`;
+          if (isLoadCmd) {
+            scr.textContent = scr.textContent.slice(0, baseLen) + `${prefix}PS> ${rawCmd}\n${errOut}`;
+          } else {
+            scr.textContent += `${prefix}PS> ${rawCmd}\n${errOut}`;
+          }
+          scr.scrollTop = scr.scrollHeight;
+          return;
+        }
+      }
+      scr.textContent += `${prefix}PS> ${rawCmd}\n[离线预览] 未连接本地 Rust 守护进程，启动 triforge.exe 后可执行真实系统命令。`;
+      scr.scrollTop = scr.scrollHeight;
+    }
+
+    // =========================================================================
+    // 8. Daemon Telemetry Bridge & Render Orchestration
+    // =========================================================================
+    function toggleBatteryMode() {
+      if (state.backendOnline) {
+        showToast('实机供电状态由 Win32 GetSystemPowerStatus 自动实时同步');
+        return;
+      }
+      state.onBattery = !state.onBattery;
+      state.npuPmode = state.onBattery ? 'performance' : 'turbo';
+      renderAll();
+    }
+
+    async function toggleDaemonService() {
+      if (state.backendOnline && state.daemonRunning) {
+        await postRustAdmin('/foundry/admin/service', { action: 'stop' });
+        state.daemonRunning = false;
+        renderAll();
+        showToast('已向守护进程发送优雅停止指令');
+      } else {
+        state.daemonRunning = !state.daemonRunning;
+        renderAll();
+      }
+    }
+
+    async function restartDaemonService() {
+      await applyServerConfiguration();
+    }
+
+    async function postRustAdmin(endpoint, payload) {
+      try {
+        const resp = await fetch(endpoint, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(payload)
+        });
+        const data = await resp.json();
+        await syncAllTelemetry();
+        return data;
+      } catch (err) {
+        return { ok: false, error: String(err) };
+      }
+    }
+
+    function renderAll() {
+      const mem = computeMemoryBreakdown();
+      const baseUrl = `http://${state.host}:${state.port}/v1`;
+
+      // Header Status
+      const badge = document.getElementById('daemonBadge');
+      const badgeText = document.getElementById('daemonBadgeText');
+      const stopBtn = document.getElementById('btnStopStartDaemon');
+      if (state.daemonRunning) {
+        badge.className = 'chip chip-success mono';
+        badgeText.textContent = `RUNNING · ${state.host}:${state.port}`;
+        stopBtn.className = 'btn btn-sm btn-danger';
+        stopBtn.textContent = '停止服务';
+      } else {
+        badge.className = 'chip chip-warning mono';
+        badgeText.textContent = `STOPPED · ${state.host}:${state.port}`;
+        stopBtn.className = 'btn btn-sm btn-primary';
+        stopBtn.textContent = '启动服务';
+      }
+
+      document.getElementById('hdrRamCap').textContent = `${HW_CONSTANTS.win11UsableGiB.toFixed(1)} GiB`;
+      document.getElementById('chipCpu').textContent = state.avx512Bf16 ? 'Zen 5: AVX-512 BF16' : 'CPU: AVX2';
+      document.getElementById('chipGpu').textContent = state.rocmActive ? '880M: gfx1150 ROCm' : '880M: 待激活';
+      document.getElementById('chipGpu').className = state.rocmActive ? 'chip chip-gpu mono' : 'chip mono';
+      const npuBusy = state.flmSidecarStarting || state.npuActionBusy;
+      const npuChip = document.getElementById('chipNpu');
+      const npuBtn = document.getElementById('btnQuickNpuToggle');
+      if (npuBusy) {
+        npuChip.textContent = 'XDNA 2: 加载中…';
+        npuChip.className = 'chip chip-warning mono';
+        if (npuBtn) {
+          npuBtn.disabled = true;
+          npuBtn.className = 'btn btn-sm';
+          npuBtn.textContent = '加载中…';
+        }
+      } else if (state.flmSidecarLive) {
+        npuChip.textContent = `XDNA 2: ${state.npuPmode} · live`;
+        npuChip.className = 'chip chip-npu mono';
+        if (npuBtn) {
+          npuBtn.disabled = false;
+          npuBtn.className = 'btn btn-sm';
+          npuBtn.textContent = '卸载 NPU';
+        }
+      } else {
+        npuChip.textContent = `XDNA 2: ${state.npuPmode} · 待命`;
+        npuChip.className = 'chip chip-warning mono';
+        if (npuBtn) {
+          npuBtn.disabled = !state.daemonRunning;
+          npuBtn.className = 'btn btn-sm btn-primary';
+          npuBtn.textContent = '加载 NPU';
+        }
+      }
+      const chatStandbyBanner = document.getElementById('chatNpuStandbyBanner');
+      const chatLoadBtn = document.getElementById('btnChatQuickLoadNpu');
+      if (chatStandbyBanner) {
+        const showStandby = state.backendOnline && !state.flmSidecarLive && !state.safetensorsMounted;
+        chatStandbyBanner.classList.toggle('hidden', !showStandby);
+      }
+      if (chatLoadBtn) {
+        chatLoadBtn.disabled = npuBusy;
+        chatLoadBtn.textContent = npuBusy ? 'NPU 加载中…' : '一键加载 qwen3.5-4b-npu';
+      }
+      document.getElementById('btnPowerToggle').textContent = state.onBattery ? `电池 ${state.batteryPercent}%` : 'AC 供电';
+
+      // Left Rail Summary
+      const pOs = Math.min(100, (HW_CONSTANTS.osFloorGiB / HW_CONSTANTS.win11UsableGiB) * 100);
+      const pMain = Math.min(100 - pOs, (mem.mainGiB / HW_CONSTANTS.win11UsableGiB) * 100);
+      const pNpu = Math.min(100 - pOs - pMain, (mem.npuGiB / HW_CONSTANTS.win11UsableGiB) * 100);
+      document.getElementById('railRamText').textContent = `${mem.usedUsableGiB.toFixed(1)} / ${HW_CONSTANTS.win11UsableGiB.toFixed(1)}G`;
+      document.getElementById('railBarOs').style.width = `${pOs.toFixed(1)}%`;
+      document.getElementById('railBarMain').style.width = `${pMain.toFixed(1)}%`;
+      document.getElementById('railBarNpu').style.width = `${pNpu.toFixed(1)}%`;
+      document.getElementById('railMainState').textContent = state.safetensorsMounted ? '已挂载' : '未挂载';
+      document.getElementById('railNpuState').textContent = state.flmSidecarLive ? `在线 (${state.npuPmode})` : '未运行';
+      document.getElementById('railVitState').textContent = state.visionMounted ? '27层已挂载' : '省内存休眠';
+
+      // Connection banner
+      document.getElementById('connBanner').classList.toggle('hidden', state.backendOnline);
+
+      // Chat hints
+      document.getElementById('chatEndpointHint').textContent = `${baseUrl}/chat/completions`;
+
+      // Models & Memory KPIs
+      document.getElementById('kpiPidLabel').textContent = state.pid ? `PID ${state.pid}` : 'PREVIEW';
+      document.getElementById('kpiEndpointUrl').textContent = baseUrl;
+      document.getElementById('kpiIdleLabel').textContent = state.idleTimeoutMin === 0 ? '空闲超时: 永不休眠 (0m)' : `空闲超时: ${state.idleTimeoutMin}m`;
+      document.getElementById('kpiRamNumbers').textContent = `${mem.usedUsableGiB.toFixed(2)} / ${HW_CONSTANTS.win11UsableGiB.toFixed(2)} GiB`;
+      document.getElementById('lblMainRam').textContent = `${mem.mainGiB.toFixed(2)}G`;
+      document.getElementById('lblNpuRam').textContent = `${mem.npuGiB.toFixed(2)}G`;
+      document.getElementById('barOsFloor').style.width = `${pOs.toFixed(1)}%`;
+      document.getElementById('barMainEngine').style.width = `${pMain.toFixed(1)}%`;
+      document.getElementById('barNpuEngine').style.width = `${pNpu.toFixed(1)}%`;
+
+      const loadedCnt = state.models.filter(function (m) { return m.loaded; }).length;
+      document.getElementById('kpiLoadedCount').textContent = `${loadedCnt} 已加载`;
+      document.getElementById('kpiEngineMountStatus').textContent = `${state.safetensorsMounted ? '35B已挂' : '35B未挂'} · ${state.flmSidecarLive ? 'FLM在线' : 'FLM待机'}`;
+      document.getElementById('kpiVisionStatus').textContent = state.visionMounted ? 'ViT 编码器: 27层已流式挂载' : 'ViT 编码器: 按需休眠 (--no-vision)';
+      document.getElementById('kpiThroughput').textContent = state.mtpDepth >= 6 ? '34.2 tok/s' : '25.4 tok/s';
+
+      document.getElementById('lblCacheLocation').textContent = state.cacheLocation;
+      const diskSum = state.models.reduce(function (acc, m) { return acc + (m.cached ? m.diskGiB : 0); }, 0);
+      document.getElementById('lblCacheDiskTotal').textContent = `${diskSum.toFixed(2)} GB`;
+
+      // Diagnostics Cards
+      document.getElementById('diagCpuVal').textContent = state.avx512Bf16 ? 'AVX-512F+BF16' : 'AVX2+FMA';
+      document.getElementById('diagGpuVal').textContent = state.rocmActive ? 'amdhip64 已直连' : '驱动未绑定';
+      document.getElementById('diagNpuVal').textContent = state.flmSidecarLive ? `FLM 在线 (:${state.flmPort})` : (state.flmBinaryDetected ? 'flm.exe 待拉起' : '未检出 flm.exe');
+      document.getElementById('diagNpuMeta').textContent = `policy=${state.npuPolicy} · pmode=${state.npuPmode}`;
+      document.getElementById('diagMemVal').textContent = `${HW_CONSTANTS.win11UsableGiB.toFixed(2)} GiB`;
+      document.getElementById('diagPwrMeta').textContent = `${state.onBattery ? '电池' : 'AC 供电'} (${state.batteryPercent}%) · 可用 ${HW_CONSTANTS.availableGiB.toFixed(2)} GiB`;
+
+      syncFormInputsFromState();
+      applyModelFilters();
+      renderIntegrationSnippet();
+      renderLogs();
+      if (state.activeTab === 'models') renderInlineSvgCharts();
+    }
+
+    async function syncAllTelemetry() {
+      if (!window.location || !window.location.protocol.startsWith('http')) {
+        state.backendOnline = false;
+        renderAll();
+        return;
+      }
+      try {
+        const pair = await Promise.all([
+          fetch('/foundry/admin/state', { cache: 'no-store' }),
+          fetch('/health', { cache: 'no-store' })
+        ]);
+        if (!pair[0].ok) {
+          state.backendOnline = false;
+          renderAll();
+          return;
+        }
+        const st = await pair[0].json();
+        const hl = pair[1].ok ? await pair[1].json() : {};
+        state.backendOnline = true;
+        state.daemonRunning = Boolean(st.running);
+        state.pid = st.pid || 0;
+        if (st.host) state.host = st.host;
+        if (typeof st.port === 'number') state.port = st.port;
+        if (typeof st.flm_port === 'number') state.flmPort = st.flm_port;
+        if (typeof st.idle_timeout_minutes === 'number') state.idleTimeoutMin = st.idle_timeout_minutes;
+        if (st.npu_policy) state.npuPolicy = st.npu_policy;
+        if (st.npu_pmode) state.npuPmode = st.npu_pmode;
+        if (typeof st.mtp_draft_depth === 'number') state.mtpDepth = st.mtp_draft_depth;
+        state.fastNpuModel = typeof st.fast_npu_model === 'string' ? st.fast_npu_model : '';
+        if (typeof st.on_battery === 'boolean') state.onBattery = st.on_battery;
+        if (typeof st.battery_percent === 'number') state.batteryPercent = st.battery_percent;
+        if (typeof st.usable_ram_gib === 'number' && st.usable_ram_gib > 4) HW_CONSTANTS.win11UsableGiB = st.usable_ram_gib;
+        if (typeof st.available_ram_gib === 'number') HW_CONSTANTS.availableGiB = st.available_ram_gib;
+        if (st.cache_location) state.cacheLocation = st.cache_location;
+        if (typeof st.primary_model_dir === 'string') state.primaryModelDir = st.primary_model_dir;
+        state.flmBinaryDetected = Boolean(st.flm_binary_detected);
+        state.flmSidecarLive = Boolean(st.flm_sidecar_live || hl.xdna2_flm_sidecar_live);
+        state.flmSidecarStarting = Boolean(st.flm_sidecar_starting);
+        if (typeof st.active_npu_model === 'string' && st.active_npu_model) {
+          state.activeNpuModel = st.active_npu_model;
+        }
+        state.safetensorsMounted = Boolean(st.safetensors_mounted || hl.safetensors_loaded);
+        state.visionMounted = Boolean(st.vision_encoder_mounted);
+        state.rocmActive = Boolean(hl.rocm_gfx1150_active);
+        if (typeof hl.avx512_bf16 === 'boolean') state.avx512Bf16 = hl.avx512_bf16;
+
+        if (Array.isArray(st.loaded_models)) {
+          const lSet = new Set(st.loaded_models.map(function (x) { return String(x).toLowerCase(); }));
+          state.models.forEach(function (m) {
+            if (m.device === 'npu') {
+              m.loaded = state.flmSidecarLive && (lSet.has(m.id.toLowerCase()) || lSet.has(m.alias.toLowerCase()));
+            } else {
+              m.loaded = lSet.has(m.id.toLowerCase()) || lSet.has(m.alias.toLowerCase());
+            }
+          });
+        }
+        if (Array.isArray(st.cached_models)) {
+          const cSet = new Set(st.cached_models.map(function (x) { return String(x).toLowerCase(); }));
+          state.models.forEach(function (m) {
+            if (cSet.has(m.id.toLowerCase()) || cSet.has(m.alias.toLowerCase())) m.cached = true;
+          });
+        }
+        if (Array.isArray(st.recent_logs)) {
+          state.logs = st.recent_logs;
+        }
+        renderAll();
+      } catch (_err) {
+        state.backendOnline = false;
+        renderAll();
+      }
+    }
+
+    // Global Keyboard Shortcuts & Dialog Backdrop Light-Dismiss Fallback
+    document.addEventListener('keydown', function (e) {
+      if (e.isComposing || e.keyCode === 229) return;
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') {
+        e.preventDefault();
+        openCmdPalette();
+        return;
+      }
+      const tag = (e.target && e.target.tagName) ? e.target.tagName.toLowerCase() : '';
+      const editing = tag === 'input' || tag === 'textarea' || tag === 'select';
+      if (editing) return;
+      if (e.key === '1') switchTab('chat');
+      else if (e.key === '2') switchTab('models');
+      else if (e.key === '3') switchTab('service');
+      else if (e.key === '4') switchTab('cli');
+      else if (e.key === '/') {
+        e.preventDefault();
+        switchTab('models');
+        setTimeout(function () { document.getElementById('inputModelSearch').focus(); }, 20);
+      }
+    });
+
+    ['appDialog', 'cmdPaletteDialog'].forEach(function (id) {
+      const d = document.getElementById(id);
+      if (d) {
+        d.addEventListener('click', function (ev) {
+          if (ev.target === d) d.close();
+        });
+      }
+    });
+
+    window.addEventListener('DOMContentLoaded', async function () {
+      initTheme();
+      renderChatMessages();
+      renderAll();
+      await syncAllTelemetry();
+      await executeCliCommand('triforge status');
+      setInterval(syncAllTelemetry, 5000);
+    });
+  </script>
+</body>
+</html>

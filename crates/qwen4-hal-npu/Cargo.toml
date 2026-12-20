@@ -1,0 +1,10 @@
+[package]
+name = "qwen4-hal-npu"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "AMD Ryzen AI XDNA 2 NPU sidecar driver probe, 32GB Q4NX memory admission guard, FastFlowLM (flm.exe) daemon supervisor, and zero-copy TCP_NODELAY SSE proxy"
+
+[dependencies]
+qwen4-json = { path = "../qwen4-json" }
+qwen4-hal-win32 = { path = "../qwen4-hal-win32" }

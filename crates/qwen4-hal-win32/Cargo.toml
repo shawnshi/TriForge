@@ -1,0 +1,6 @@
+[package]
+name = "qwen4-hal-win32"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Zero-dependency Win32 kernel32.dll bare-metal HAL: IOCP unbuffered NVMe DMA, VirtualLock, zero-copy Safetensors mmap, and Zen 5 core affinity"
