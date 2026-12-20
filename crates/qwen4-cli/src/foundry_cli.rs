@@ -2148,7 +2148,7 @@ pub fn handle_status_or_report(ctx: &CliContext, force_json: bool, args: &[Strin
 
         if as_json {
             let rep = json!({
-                "version": "2.1.2",
+                "version": "2.1.3",
                 "config_path": config_file_path().to_string_lossy().into_owned(),
                 "daemon": daemon,
                 "live_loaded_models": live_loaded,
@@ -2183,7 +2183,7 @@ pub fn handle_status_or_report(ctx: &CliContext, force_json: bool, args: &[Strin
             print!("\x1b[2J\x1b[H");
         }
         ctx.print_section(
-            "TriForge HyperEngine v2.1.2 · 三硅实时控制面",
+            "TriForge HyperEngine v2.1.3 · 三硅实时控制面",
             Some(if watch { "WATCH 1.0s (Ctrl+C 退出)" } else { "Foundry Local CLI" }),
         );
         print_server_status(ctx, &cfg);

@@ -373,8 +373,8 @@ pub fn q4_0_batched_gemm_view(
 
     let num_panels = (mat.rows + 3) / 4;
     let y_addr = y_batch.as_mut_ptr() as usize;
-    let chunk_panels = ((65536 / mat.panel_bytes.max(1)).max(16) + 15) & !15;
-    if num_panels >= chunk_panels * 4 && pool.num_threads() > 1 {
+    let chunk_panels = ((65536 / mat.panel_bytes.max(1)).max(4) + 3) & !3;
+    if num_panels >= chunk_panels * 2 && pool.num_threads() > 1 {
         let next_panel = AtomicUsize::new(0);
         pool.parallel_for_workers(|_, _| {
             let y_ptr = y_addr as *mut f32;
@@ -528,7 +528,6 @@ unsafe fn q4_4rows_k_tile<const K: usize>(
 
     let lut = _mm512_load_si512(K_Q4_U8_LUT64.0.as_ptr() as *const __m512i);
     let mask0f = _mm256_set1_epi8(0x0f);
-    let u8_128 = _mm512_set1_epi8(-128i8);
     let zero_i32 = _mm512_setzero_si512();
     let nblk = mat.cols / 64;
 
@@ -548,6 +547,10 @@ unsafe fn q4_4rows_k_tile<const K: usize>(
     let mut acc1 = [_mm512_setzero_ps(); K];
     let mut acc2 = [_mm512_setzero_ps(); K];
     let mut acc3 = [_mm512_setzero_ps(); K];
+    let mut bias0 = [0.0f32; K];
+    let mut bias1 = [0.0f32; K];
+    let mut bias2 = [0.0f32; K];
+    let mut bias3 = [0.0f32; K];
 
     for b in 0..nblk {
         if b + 4 < nblk {
@@ -557,22 +560,20 @@ unsafe fn q4_4rows_k_tile<const K: usize>(
         }
 
         let mut x_i8 = [_mm512_setzero_si512(); K];
-        let mut neg_x_bias = [_mm512_setzero_si512(); K];
         let mut x_sc = [0.0f32; K];
+        let mut x_bias = [0.0f32; K];
         for kt in 0..K {
             let ab = qx_batch.get_unchecked((t_base + kt) * nblk + b);
-            let xi = _mm512_load_si512(ab.q_i8.as_ptr() as *const __m512i);
-            x_i8[kt] = xi;
-            neg_x_bias[kt] =
-                _mm512_sub_epi32(zero_i32, _mm512_dpbusd_epi32(zero_i32, u8_128, xi));
+            x_i8[kt] = _mm512_loadu_si512(ab.q_i8.as_ptr() as *const __m512i);
             x_sc[kt] = ab.scale;
+            x_bias[kt] = ab.neg128_sum_scale;
         }
 
         let sb = sp.add(b * 4);
         let pb = pp.add(b * 128);
 
         macro_rules! eval_panel_row {
-            ($r_in:expr, $acc:expr) => {{
+            ($r_in:expr, $acc:expr, $bias:expr) => {{
                 let raw32 = _mm256_loadu_si256(pb.add($r_in * 32) as *const __m256i);
                 let idx64 = _mm512_inserti64x4(
                     _mm512_castsi256_si512(_mm256_and_si256(_mm256_srli_epi16(raw32, 4), mask0f)),
@@ -582,29 +583,36 @@ unsafe fn q4_4rows_k_tile<const K: usize>(
                 let w_u8 = _mm512_permutexvar_epi8(idx64, lut);
                 let ws = bf16_to_f32(*sb.add($r_in));
                 for kt in 0..K {
-                    let centered = _mm512_dpbusd_epi32(neg_x_bias[kt], w_u8, x_i8[kt]);
+                    let dp = _mm512_dpbusd_epi32(zero_i32, w_u8, x_i8[kt]);
                     let cs = _mm512_set1_ps(ws * x_sc[kt]);
-                    $acc[kt] = _mm512_fmadd_ps(_mm512_cvtepi32_ps(centered), cs, $acc[kt]);
+                    $acc[kt] = _mm512_fmadd_ps(_mm512_cvtepi32_ps(dp), cs, $acc[kt]);
+                    $bias[kt] = ws.mul_add(x_bias[kt], $bias[kt]);
                 }
             }};
         }
 
-        eval_panel_row!(0, acc0);
-        eval_panel_row!(1, acc1);
-        eval_panel_row!(2, acc2);
-        eval_panel_row!(3, acc3);
+        eval_panel_row!(0, acc0, bias0);
+        eval_panel_row!(1, acc1, bias1);
+        eval_panel_row!(2, acc2, bias2);
+        eval_panel_row!(3, acc3, bias3);
     }
 
     let row = p_idx * 4;
     if row + 4 <= mat.rows {
         for kt in 0..K {
-            let sum4 = crate::simd_ops::hsum4_avx512(acc0[kt], acc1[kt], acc2[kt], acc3[kt]);
+            let sum4 = _mm_add_ps(
+                crate::simd_ops::hsum4_avx512(acc0[kt], acc1[kt], acc2[kt], acc3[kt]),
+                _mm_set_ps(bias3[kt], bias2[kt], bias1[kt], bias0[kt]),
+            );
             _mm_storeu_ps(y_ptr.add((t_base + kt) * mat.rows + row), sum4);
         }
     } else {
         let rem = mat.rows - row;
         for kt in 0..K {
-            let sum4 = crate::simd_ops::hsum4_avx512(acc0[kt], acc1[kt], acc2[kt], acc3[kt]);
+            let sum4 = _mm_add_ps(
+                crate::simd_ops::hsum4_avx512(acc0[kt], acc1[kt], acc2[kt], acc3[kt]),
+                _mm_set_ps(bias3[kt], bias2[kt], bias1[kt], bias0[kt]),
+            );
             let mut tmp = [0.0f32; 4];
             _mm_storeu_ps(tmp.as_mut_ptr(), sum4);
             let dst = y_ptr.add((t_base + kt) * mat.rows + row);
@@ -625,32 +633,39 @@ unsafe fn q4_rows_batched_vbmi_vnni(
     p_end: usize,
     y_ptr: *mut f32,
 ) {
-    let mut t_base = 0usize;
-    while t_base < batch_size {
-        let k_tile = (batch_size - t_base).min(4);
-        match k_tile {
-            1 => {
-                for p_idx in p_start..p_end {
-                    q4_4rows_k_tile::<1>(mat, qx_batch, t_base, p_idx, p_end, y_ptr);
+    // 外层按 L2 常驻面板块分块（32 panels = 128 行 ≈ 136-272 KiB），内层扫全 batch（杜绝 8x 权重重读）
+    const PANEL_BLK: usize = 32;
+    let mut pb_start = p_start;
+    while pb_start < p_end {
+        let pb_end = (pb_start + PANEL_BLK).min(p_end);
+        let mut t_base = 0usize;
+        while t_base < batch_size {
+            let k_tile = (batch_size - t_base).min(4);
+            match k_tile {
+                1 => {
+                    for p_idx in pb_start..pb_end {
+                        q4_4rows_k_tile::<1>(mat, qx_batch, t_base, p_idx, pb_end, y_ptr);
+                    }
+                }
+                2 => {
+                    for p_idx in pb_start..pb_end {
+                        q4_4rows_k_tile::<2>(mat, qx_batch, t_base, p_idx, pb_end, y_ptr);
+                    }
+                }
+                3 => {
+                    for p_idx in pb_start..pb_end {
+                        q4_4rows_k_tile::<3>(mat, qx_batch, t_base, p_idx, pb_end, y_ptr);
+                    }
+                }
+                _ => {
+                    for p_idx in pb_start..pb_end {
+                        q4_4rows_k_tile::<4>(mat, qx_batch, t_base, p_idx, pb_end, y_ptr);
+                    }
                 }
             }
-            2 => {
-                for p_idx in p_start..p_end {
-                    q4_4rows_k_tile::<2>(mat, qx_batch, t_base, p_idx, p_end, y_ptr);
-                }
-            }
-            3 => {
-                for p_idx in p_start..p_end {
-                    q4_4rows_k_tile::<3>(mat, qx_batch, t_base, p_idx, p_end, y_ptr);
-                }
-            }
-            _ => {
-                for p_idx in p_start..p_end {
-                    q4_4rows_k_tile::<4>(mat, qx_batch, t_base, p_idx, p_end, y_ptr);
-                }
-            }
+            t_base += k_tile;
         }
-        t_base += k_tile;
+        pb_start = pb_end;
     }
 }
 
@@ -667,19 +682,8 @@ unsafe fn q4_rows_gemv_4x_vbmi_vnni(
 
     let lut = _mm512_load_si512(K_Q4_U8_LUT64.0.as_ptr() as *const __m512i);
     let mask0f = _mm256_set1_epi8(0x0f);
-    let u8_128 = _mm512_set1_epi8(-128i8);
     let zero_i32 = _mm512_setzero_si512();
     let nblk = mat.cols / 64;
-
-    let mut neg_x_biases = [_mm512_setzero_si512(); 128];
-    if nblk <= 128 {
-        for b in 0..nblk {
-            let ab = qx_batch.get_unchecked(b);
-            let x_i8 = _mm512_load_si512(ab.q_i8.as_ptr() as *const __m512i);
-            neg_x_biases[b] =
-                _mm512_sub_epi32(zero_i32, _mm512_dpbusd_epi32(zero_i32, u8_128, x_i8));
-        }
-    }
 
     for p_idx in p_start..p_end {
         let panel = mat.panel_data.as_ptr().add(p_idx * mat.panel_bytes);
@@ -698,6 +702,10 @@ unsafe fn q4_rows_gemv_4x_vbmi_vnni(
         let mut acc1 = _mm512_setzero_ps();
         let mut acc2 = _mm512_setzero_ps();
         let mut acc3 = _mm512_setzero_ps();
+        let mut bias0 = 0.0f32;
+        let mut bias1 = 0.0f32;
+        let mut bias2 = 0.0f32;
+        let mut bias3 = 0.0f32;
 
         for b in 0..nblk {
             if b + 4 < nblk {
@@ -707,38 +715,39 @@ unsafe fn q4_rows_gemv_4x_vbmi_vnni(
             }
 
             let ab = qx_batch.get_unchecked(b);
-            let x_i8 = _mm512_load_si512(ab.q_i8.as_ptr() as *const __m512i);
-            let neg_x_bias = if nblk <= 128 {
-                *neg_x_biases.get_unchecked(b)
-            } else {
-                _mm512_sub_epi32(zero_i32, _mm512_dpbusd_epi32(zero_i32, u8_128, x_i8))
-            };
+            let x_i8 = _mm512_loadu_si512(ab.q_i8.as_ptr() as *const __m512i);
             let act_sc = ab.scale;
+            let act_bias = ab.neg128_sum_scale;
             let sb = sp.add(b * 4);
             let pb = pp.add(b * 128);
 
             macro_rules! eval_row_q4 {
-                ($r_in:expr, $acc:expr) => {{
+                ($r_in:expr, $acc:expr, $bias:expr) => {{
                     let raw32 = _mm256_loadu_si256(pb.add($r_in * 32) as *const __m256i);
                     let hi_even32 = _mm256_and_si256(_mm256_srli_epi16(raw32, 4), mask0f);
                     let lo_odd32 = _mm256_and_si256(raw32, mask0f);
                     let idx64 =
                         _mm512_inserti64x4(_mm512_castsi256_si512(hi_even32), lo_odd32, 1);
                     let w_u8 = _mm512_permutexvar_epi8(idx64, lut);
-                    let centered = _mm512_dpbusd_epi32(neg_x_bias, w_u8, x_i8);
-                    let cs = _mm512_set1_ps(bf16_to_f32(*sb.add($r_in)) * act_sc);
-                    $acc = _mm512_fmadd_ps(_mm512_cvtepi32_ps(centered), cs, $acc);
+                    let dp = _mm512_dpbusd_epi32(zero_i32, w_u8, x_i8);
+                    let ws = bf16_to_f32(*sb.add($r_in));
+                    let cs = _mm512_set1_ps(ws * act_sc);
+                    $acc = _mm512_fmadd_ps(_mm512_cvtepi32_ps(dp), cs, $acc);
+                    $bias = ws.mul_add(act_bias, $bias);
                 }};
             }
 
-            eval_row_q4!(0, acc0);
-            eval_row_q4!(1, acc1);
-            eval_row_q4!(2, acc2);
-            eval_row_q4!(3, acc3);
+            eval_row_q4!(0, acc0, bias0);
+            eval_row_q4!(1, acc1, bias1);
+            eval_row_q4!(2, acc2, bias2);
+            eval_row_q4!(3, acc3, bias3);
         }
 
         let row = p_idx * 4;
-        let sum4 = crate::simd_ops::hsum4_avx512(acc0, acc1, acc2, acc3);
+        let sum4 = _mm_add_ps(
+            crate::simd_ops::hsum4_avx512(acc0, acc1, acc2, acc3),
+            _mm_set_ps(bias3, bias2, bias1, bias0),
+        );
         if row + 4 <= mat.rows {
             _mm_storeu_ps(y_ptr.add(row), sum4);
         } else {
@@ -779,8 +788,8 @@ pub fn q8_0_batched_gemm(
 
     let y_addr = y_batch.as_mut_ptr() as usize;
     let row_bytes = mat.cols.max(1);
-    let chunk_rows = ((65536 / row_bytes).max(64) + 63) & !63;
-    if mat.rows >= chunk_rows * 4 && pool.num_threads() > 1 {
+    let chunk_rows = ((65536 / row_bytes).max(16) + 15) & !15;
+    if mat.rows >= chunk_rows * 2 && pool.num_threads() > 1 {
         let next_row = AtomicUsize::new(0);
         pool.parallel_for_workers(|_, _| {
             let y_ptr = y_addr as *mut f32;
@@ -913,7 +922,6 @@ unsafe fn q8_2rows_k_tile<const K: usize>(
 ) {
     use std::arch::x86_64::*;
 
-    let u8_128 = _mm512_set1_epi8(-128i8);
     let zero_i32 = _mm512_setzero_si512();
     let nblk = mat.cols / 64;
 
@@ -937,6 +945,8 @@ unsafe fn q8_2rows_k_tile<const K: usize>(
 
     let mut acc0 = [_mm512_setzero_ps(); K];
     let mut acc1 = [_mm512_setzero_ps(); K];
+    let mut bias0 = [0.0f32; K];
+    let mut bias1 = [0.0f32; K];
 
     for b in 0..nblk {
         if b + 4 < nblk {
@@ -946,37 +956,37 @@ unsafe fn q8_2rows_k_tile<const K: usize>(
         }
 
         let mut x_i8 = [_mm512_setzero_si512(); K];
-        let mut neg_x_bias = [_mm512_setzero_si512(); K];
         let mut x_sc = [0.0f32; K];
+        let mut x_bias = [0.0f32; K];
         for kt in 0..K {
             let ab = qx_batch.get_unchecked((t_base + kt) * nblk + b);
-            let xi = _mm512_load_si512(ab.q_i8.as_ptr() as *const __m512i);
-            x_i8[kt] = xi;
-            neg_x_bias[kt] =
-                _mm512_sub_epi32(zero_i32, _mm512_dpbusd_epi32(zero_i32, u8_128, xi));
+            x_i8[kt] = _mm512_loadu_si512(ab.q_i8.as_ptr() as *const __m512i);
             x_sc[kt] = ab.scale;
+            x_bias[kt] = ab.neg128_sum_scale;
         }
 
         let w0 = _mm512_loadu_si512(q0.add(b * 64) as *const __m512i);
         let ws0 = *s0.add(b);
         for kt in 0..K {
-            let centered = _mm512_dpbusd_epi32(neg_x_bias[kt], w0, x_i8[kt]);
+            let dp = _mm512_dpbusd_epi32(zero_i32, w0, x_i8[kt]);
             let cs = _mm512_set1_ps(ws0 * x_sc[kt]);
-            acc0[kt] = _mm512_fmadd_ps(_mm512_cvtepi32_ps(centered), cs, acc0[kt]);
+            acc0[kt] = _mm512_fmadd_ps(_mm512_cvtepi32_ps(dp), cs, acc0[kt]);
+            bias0[kt] = ws0.mul_add(x_bias[kt], bias0[kt]);
         }
 
         let w1 = _mm512_loadu_si512(q1.add(b * 64) as *const __m512i);
         let ws1 = *s1.add(b);
         for kt in 0..K {
-            let centered = _mm512_dpbusd_epi32(neg_x_bias[kt], w1, x_i8[kt]);
+            let dp = _mm512_dpbusd_epi32(zero_i32, w1, x_i8[kt]);
             let cs = _mm512_set1_ps(ws1 * x_sc[kt]);
-            acc1[kt] = _mm512_fmadd_ps(_mm512_cvtepi32_ps(centered), cs, acc1[kt]);
+            acc1[kt] = _mm512_fmadd_ps(_mm512_cvtepi32_ps(dp), cs, acc1[kt]);
+            bias1[kt] = ws1.mul_add(x_bias[kt], bias1[kt]);
         }
     }
 
     for kt in 0..K {
-        *y_ptr.add((t_base + kt) * mat.rows + r0) = _mm512_reduce_add_ps(acc0[kt]);
-        *y_ptr.add((t_base + kt) * mat.rows + r0 + 1) = _mm512_reduce_add_ps(acc1[kt]);
+        *y_ptr.add((t_base + kt) * mat.rows + r0) = _mm512_reduce_add_ps(acc0[kt]) + bias0[kt];
+        *y_ptr.add((t_base + kt) * mat.rows + r0 + 1) = _mm512_reduce_add_ps(acc1[kt]) + bias1[kt];
     }
 }
 
@@ -992,62 +1002,71 @@ unsafe fn q8_rows_batched_vnni(
 ) {
     use std::arch::x86_64::*;
 
-    let u8_128 = _mm512_set1_epi8(-128i8);
     let zero_i32 = _mm512_setzero_si512();
     let nblk = mat.cols / 64;
 
-    let mut t_base = 0usize;
-    while t_base < batch_size {
-        let k_tile = (batch_size - t_base).min(8);
-
-        let mut row = r_start;
-        if k_tile == 2 {
-            while row + 2 <= r_end {
-                q8_2rows_k_tile::<2>(mat, qx_batch, t_base, row, y_ptr);
-                row += 2;
-            }
-        } else if k_tile == 3 {
-            while row + 2 <= r_end {
-                q8_2rows_k_tile::<3>(mat, qx_batch, t_base, row, y_ptr);
-                row += 2;
-            }
-        } else if k_tile == 4 {
-            while row + 2 <= r_end {
-                q8_2rows_k_tile::<4>(mat, qx_batch, t_base, row, y_ptr);
-                row += 2;
-            }
-        }
-
-        while row < r_end {
-            let s_row = mat.scales64.as_ptr().add(row * nblk);
-            let q_row = mat.quants_eo64.as_ptr().add(row * mat.cols);
-            let mut v_acc = [_mm512_setzero_ps(); 8];
-
-            for b in 0..nblk {
-                if b + 4 < nblk {
-                    _mm_prefetch(q_row.add((b + 4) * 64) as *const i8, _MM_HINT_T0);
+    const ROW_BLK: usize = 64;
+    let mut r_blk = r_start;
+    while r_blk < r_end {
+        let blk_end = (r_blk + ROW_BLK).min(r_end);
+        let mut t_base = 0usize;
+        while t_base < batch_size {
+            let k_tile = (batch_size - t_base).min(4);
+            let mut row = r_blk;
+            match k_tile {
+                2 => {
+                    while row + 2 <= blk_end {
+                        q8_2rows_k_tile::<2>(mat, qx_batch, t_base, row, y_ptr);
+                        row += 2;
+                    }
                 }
-                let w_u8 = _mm512_loadu_si512(q_row.add(b * 64) as *const __m512i);
-                let ws = *s_row.add(b);
+                3 => {
+                    while row + 2 <= blk_end {
+                        q8_2rows_k_tile::<3>(mat, qx_batch, t_base, row, y_ptr);
+                        row += 2;
+                    }
+                }
+                4 => {
+                    while row + 2 <= blk_end {
+                        q8_2rows_k_tile::<4>(mat, qx_batch, t_base, row, y_ptr);
+                        row += 2;
+                    }
+                }
+                _ => {}
+            }
+
+            while row < blk_end {
+                let s_row = mat.scales64.as_ptr().add(row * nblk);
+                let q_row = mat.quants_eo64.as_ptr().add(row * mat.cols);
+                let mut v_acc = [_mm512_setzero_ps(); 4];
+                let mut v_bias = [0.0f32; 4];
+
+                for b in 0..nblk {
+                    if b + 4 < nblk {
+                        _mm_prefetch(q_row.add((b + 4) * 64) as *const i8, _MM_HINT_T0);
+                    }
+                    let w_u8 = _mm512_loadu_si512(q_row.add(b * 64) as *const __m512i);
+                    let ws = *s_row.add(b);
+
+                    for kt in 0..k_tile {
+                        let ab = qx_batch.get_unchecked((t_base + kt) * nblk + b);
+                        let x_i8 = _mm512_loadu_si512(ab.q_i8.as_ptr() as *const __m512i);
+                        let dp = _mm512_dpbusd_epi32(zero_i32, w_u8, x_i8);
+                        let cs = _mm512_set1_ps(ws * ab.scale);
+                        v_acc[kt] = _mm512_fmadd_ps(_mm512_cvtepi32_ps(dp), cs, v_acc[kt]);
+                        v_bias[kt] = ws.mul_add(ab.neg128_sum_scale, v_bias[kt]);
+                    }
+                }
 
                 for kt in 0..k_tile {
-                    let ab = qx_batch.get_unchecked((t_base + kt) * nblk + b);
-                    let x_i8 = _mm512_load_si512(ab.q_i8.as_ptr() as *const __m512i);
-                    let neg_x_bias =
-                        _mm512_sub_epi32(zero_i32, _mm512_dpbusd_epi32(zero_i32, u8_128, x_i8));
-                    let centered = _mm512_dpbusd_epi32(neg_x_bias, w_u8, x_i8);
-                    let cs = _mm512_set1_ps(ws * ab.scale);
-                    v_acc[kt] = _mm512_fmadd_ps(_mm512_cvtepi32_ps(centered), cs, v_acc[kt]);
+                    *y_ptr.add((t_base + kt) * mat.rows + row) =
+                        _mm512_reduce_add_ps(v_acc[kt]) + v_bias[kt];
                 }
+                row += 1;
             }
-
-            for kt in 0..k_tile {
-                *y_ptr.add((t_base + kt) * mat.rows + row) = _mm512_reduce_add_ps(v_acc[kt]);
-            }
-            row += 1;
+            t_base += k_tile;
         }
-
-        t_base += k_tile;
+        r_blk = blk_end;
     }
 }
 
@@ -1062,20 +1081,10 @@ unsafe fn q8_rows_gemv_4x_vnni(
 ) {
     use std::arch::x86_64::*;
 
-    let u8_128 = _mm512_set1_epi8(-128i8);
     let zero_i32 = _mm512_setzero_si512();
     let nblk = mat.cols / 64;
 
     let pref_end = mat.cols.min(256);
-    let mut neg_x_biases = [_mm512_setzero_si512(); 128];
-    if nblk <= 128 {
-        for b in 0..nblk {
-            let ab = qx_batch.get_unchecked(b);
-            let x_i8 = _mm512_load_si512(ab.q_i8.as_ptr() as *const __m512i);
-            neg_x_biases[b] =
-                _mm512_sub_epi32(zero_i32, _mm512_dpbusd_epi32(zero_i32, u8_128, x_i8));
-        }
-    }
     let mut row = r_start;
     while row + 4 <= r_end {
         let s0 = mat.scales64.as_ptr().add(row * nblk);
@@ -1108,6 +1117,10 @@ unsafe fn q8_rows_gemv_4x_vnni(
         let mut acc1 = _mm512_setzero_ps();
         let mut acc2 = _mm512_setzero_ps();
         let mut acc3 = _mm512_setzero_ps();
+        let mut bias0 = 0.0f32;
+        let mut bias1 = 0.0f32;
+        let mut bias2 = 0.0f32;
+        let mut bias3 = 0.0f32;
 
         for b in 0..nblk {
             if b + 4 < nblk {
@@ -1119,30 +1132,31 @@ unsafe fn q8_rows_gemv_4x_vnni(
             }
 
             let ab = qx_batch.get_unchecked(b);
-            let x_i8 = _mm512_load_si512(ab.q_i8.as_ptr() as *const __m512i);
-            let neg_x_bias = if nblk <= 128 {
-                *neg_x_biases.get_unchecked(b)
-            } else {
-                _mm512_sub_epi32(zero_i32, _mm512_dpbusd_epi32(zero_i32, u8_128, x_i8))
-            };
+            let x_i8 = _mm512_loadu_si512(ab.q_i8.as_ptr() as *const __m512i);
             let act_sc = ab.scale;
+            let act_bias = ab.neg128_sum_scale;
 
             macro_rules! eval_row_q8 {
-                ($q:expr, $s:expr, $acc:expr) => {{
+                ($q:expr, $s:expr, $acc:expr, $bias:expr) => {{
                     let w_u8 = _mm512_loadu_si512($q.add(b * 64) as *const __m512i);
-                    let centered = _mm512_dpbusd_epi32(neg_x_bias, w_u8, x_i8);
-                    let cs = _mm512_set1_ps(*$s.add(b) * act_sc);
-                    $acc = _mm512_fmadd_ps(_mm512_cvtepi32_ps(centered), cs, $acc);
+                    let dp = _mm512_dpbusd_epi32(zero_i32, w_u8, x_i8);
+                    let ws = *$s.add(b);
+                    let cs = _mm512_set1_ps(ws * act_sc);
+                    $acc = _mm512_fmadd_ps(_mm512_cvtepi32_ps(dp), cs, $acc);
+                    $bias = ws.mul_add(act_bias, $bias);
                 }};
             }
 
-            eval_row_q8!(q0, s0, acc0);
-            eval_row_q8!(q1, s1, acc1);
-            eval_row_q8!(q2, s2, acc2);
-            eval_row_q8!(q3, s3, acc3);
+            eval_row_q8!(q0, s0, acc0, bias0);
+            eval_row_q8!(q1, s1, acc1, bias1);
+            eval_row_q8!(q2, s2, acc2, bias2);
+            eval_row_q8!(q3, s3, acc3, bias3);
         }
 
-        let sum4 = crate::simd_ops::hsum4_avx512(acc0, acc1, acc2, acc3);
+        let sum4 = _mm_add_ps(
+            crate::simd_ops::hsum4_avx512(acc0, acc1, acc2, acc3),
+            _mm_set_ps(bias3, bias2, bias1, bias0),
+        );
         _mm_storeu_ps(y_ptr.add(row), sum4);
         row += 4;
     }

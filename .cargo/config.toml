@@ -6,3 +6,9 @@ rustflags = [
     "-C", "target-feature=+avx2,+fma,+f16c",
     "-C", "link-arg=/STACK:16777216",
 ]
+
+[target.x86_64-pc-windows-gnu]
+rustflags = [
+    "-C", "target-feature=+avx2,+fma,+f16c",
+    "-C", "link-arg=-Wl,--stack,16777216",
+]

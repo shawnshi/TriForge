@@ -171,7 +171,8 @@ impl Q4nxModelProfile {
             Self {
                 flm_tag: tag.to_string(),
                 approx_params_b: 4.5,
-                weights_gib: 3.15,
+                // Verified on disk: Qwen3.5-4B-NPU2 (2.56 GiB) + DFlash2 (0.55 GiB) + prefix cache (0.50 GiB)
+                weights_gib: 3.11,
                 kv_gib_per_8k_fp16: 0.42,
                 xclbin_overlay_gib: 0.65,
                 supports_vision: true,
@@ -182,7 +183,8 @@ impl Q4nxModelProfile {
             Self {
                 flm_tag: tag.to_string(),
                 approx_params_b: 4.0,
-                weights_gib: 2.56,
+                // Conservative baseline covering both NPU2 4B (2.56 GiB) and local 4B q4nx (3.75 GiB)
+                weights_gib: 3.75,
                 kv_gib_per_8k_fp16: 0.42,
                 xclbin_overlay_gib: 0.55,
                 supports_vision: lower.contains("vl") || lower.contains("gemma3") || lower.contains("qwen3.5"),
@@ -204,11 +206,16 @@ impl Q4nxModelProfile {
         }
     }
 
-    /// 计算在对齐后的 2 的幂次上下文与 KV 量化位宽 (8 或 16) 下的精确 NPU 共享物理内存需求 (GiB)
+    /// 计算在对齐后的 2 的幂次上下文与 KV 量化位宽 (8 或 16) 下的精确 NPU 共享物理内存需求 (GiB)，
+    /// 计入 FLM 启动参数 `--prefix-cache-mb 512` (0.50 GiB) 固定开销。
     pub fn required_npu_memory_gib(&self, requested_ctx: usize, kv_bits: u8) -> (usize, f64) {
         let aligned_ctx = align_flm_context_len(requested_ctx);
         let kv_scale = (aligned_ctx as f64 / 8192.0) * (if kv_bits == 8 { 0.52 } else { 1.0 });
-        let total = self.weights_gib + self.kv_gib_per_8k_fp16 * kv_scale + self.xclbin_overlay_gib;
+        let prefix_cache_gib = 0.50;
+        let total = self.weights_gib
+            + self.kv_gib_per_8k_fp16 * kv_scale
+            + self.xclbin_overlay_gib
+            + prefix_cache_gib;
         (aligned_ctx, (total * 100.0).round() / 100.0)
     }
 }
@@ -256,11 +263,17 @@ impl Q4nxMemoryAdmissionGuard {
         // 约束 1: Windows 11 默认 50% NPU 共享设备内存上限
         let win11_shared_cap = (usable_os_ram_gib * 0.50 * 100.0).round() / 100.0;
 
-        // 约束 2: 32 GB 统一物理内存三硅共存上限 (预留 4.2 GiB 给 Windows 内核/桌面/DMA 缓冲)
+        // 约束 2: 统一物理内存三硅共存上限。
+        // 注意：`usable_os_ram_gib` 已扣除 BIOS UMA 切分（例如 32 GB 机器上为 27.79 GiB），
+        // 严禁再从 `total_physical_ram_gib` (32.0) 中减 OS 底线，避免重复计入 4.21 GiB UMA！
         let os_floor_gib = 4.2;
+        let base_ram_gib = if usable_os_ram_gib > 0.0 {
+            usable_os_ram_gib
+        } else {
+            total_physical_ram_gib
+        };
         let remaining_unified =
-            ((total_physical_ram_gib - os_floor_gib - main_35b_resident_gib).max(0.0) * 100.0).round()
-                / 100.0;
+            ((base_ram_gib - os_floor_gib - main_35b_resident_gib).max(0.0) * 100.0).round() / 100.0;
 
         if est_npu_gib > win11_shared_cap {
             return AdmissionVerdict {
@@ -354,7 +367,24 @@ pub fn parse_four_part_version(ver: &str) -> Option<[u32; 4]> {
 }
 
 pub fn version_at_least(ver: [u32; 4], min: [u32; 4]) -> bool {
-    ver >= min
+    // AMD Windows NPU 驱动存在两条非单调第 3 段分支：
+    // - 3 位独立 Ryzen AI MCDM 分支：如 32.0.203.311
+    // - 5 位统一 Adrenalin/OEM 分支：如 32.0.20102.4480（编码分支 201.02）
+    if ver[0] != min[0] {
+        return ver[0] > min[0];
+    }
+    if ver[1] != min[1] {
+        return ver[1] > min[1];
+    }
+    if ver[2] >= 10_000 && min[2] < 10_000 {
+        // 仅当 5 位 Adrenalin NPU 分支 >= 20100 时认定达到 203.311 同代能力，
+        // 避免更老的 5 位分支 (如 20001) 被按整数错误放行。
+        return ver[2] >= 20_100;
+    }
+    if ver[2] < 10_000 && min[2] >= 10_000 {
+        return false;
+    }
+    (ver[2], ver[3]) >= (min[2], min[3])
 }
 
 pub fn list_local_flm_models_fast() -> Vec<String> {
@@ -738,19 +768,24 @@ pub fn prepare_text_only_model_dir_into(src_dir: &Path, dst_dir: &Path) -> Resul
             continue;
         }
         let dst_path = dst_dir.join(fname);
-        let same_size = src_path
+        let same_size_and_mtime = src_path
             .metadata()
             .ok()
             .zip(dst_path.metadata().ok())
-            .map(|(s, d)| s.len() == d.len())
+            .map(|(s, d)| s.len() == d.len() && s.modified().ok() == d.modified().ok())
             .unwrap_or(false);
-        if same_size {
+        if same_size_and_mtime {
             continue;
         }
         if dst_path.exists() {
             let _ = std::fs::remove_file(&dst_path);
         }
         if std::fs::hard_link(&src_path, &dst_path).is_err() {
+            eprintln!(
+                "[TriForge WARN] 无法建立 NTFS 硬链接 ({} -> {})，退回文件复制；建议将 staging 置于源模型同卷",
+                src_path.display(),
+                dst_path.display()
+            );
             std::fs::copy(&src_path, &dst_path).map_err(|e| {
                 format!(
                     "复制 {} -> {} 失败: {e}",
@@ -786,15 +821,20 @@ pub fn prepare_text_only_model_dir(src_dir: &Path) -> Result<PathBuf, String> {
         .file_name()
         .and_then(|s| s.to_str())
         .unwrap_or("npu_model");
-    let root = env::var("USERPROFILE")
-        .or_else(|_| env::var("HOME"))
-        .map(|h| {
-            PathBuf::from(h)
-                .join(".qwen4_foundry")
-                .join("text_only_staging")
-        })
-        .unwrap_or_else(|_| env::temp_dir().join("triforge_text_only_staging"));
-    let dst_dir = root.join(dir_name);
+    // 将 staging 目录置于与源模型相同的卷/父目录，确保 NTFS 硬链接 0 额外磁盘复制成功
+    let dst_dir = if let Some(parent) = src_dir.parent() {
+        parent.join(".triforge_text_only_staging").join(dir_name)
+    } else {
+        env::var("USERPROFILE")
+            .or_else(|_| env::var("HOME"))
+            .map(|h| {
+                PathBuf::from(h)
+                    .join(".qwen4_foundry")
+                    .join("text_only_staging")
+            })
+            .unwrap_or_else(|_| env::temp_dir().join("triforge_text_only_staging"))
+            .join(dir_name)
+    };
     prepare_text_only_model_dir_into(src_dir, &dst_dir)?;
     Ok(dst_dir)
 }
@@ -908,6 +948,17 @@ impl FlmSidecarSupervisor {
         if !verdict.admitted {
             return Err(verdict.reason);
         }
+        // 实测实时可用物理内存护栏（避免在 OS/压缩压力已高时硬拉 FLM 导致抖动或 XRT OOM）
+        let live_avail = mem.available_gib();
+        if live_avail < verdict.estimated_npu_gib + 1.0 {
+            return Err(format!(
+                "实时可用物理内存不足: 当前仅余 {:.2} GiB，不足以安全装入 {} (预计 {:.2} GiB + 1.0 GiB 安全垫)",
+                live_avail, self.cfg.model_tag, verdict.estimated_npu_gib
+            ));
+        }
+        // 将准入器推荐的 KV 压缩位宽与对齐上下文回写至实际启动参数
+        self.cfg.kv_cache_bits = verdict.recommended_kv_bits;
+        self.cfg.ctx_len = verdict.aligned_ctx_len;
 
         // 若已持有仍在运行/预热中的子进程句柄，直接复用，避免重复拉起抢占 52625 端口与 XDNA 2 硬件上下文
         if let Some(ref mut existing) = self.child {
@@ -1209,9 +1260,14 @@ impl FlmNpuClient {
             return Ok(Some(resp_body));
         }
 
-        let mut sock = TcpStream::connect(format!("{}:{}", self.host, self.port))
+        let addr: SocketAddr = format!("{}:{}", self.host, self.port)
+            .parse()
+            .map_err(|e| format!("解析 FastFlowLM 地址 {}:{} 失败: {e}", self.host, self.port))?;
+        let mut sock = TcpStream::connect_timeout(&addr, Duration::from_secs(5))
             .map_err(|e| format!("连接 FastFlowLM NPU 端口 {}:{} 失败: {e}", self.host, self.port))?;
         let _ = sock.set_nodelay(true);
+        let _ = sock.set_read_timeout(Some(Duration::from_secs(120)));
+        let _ = sock.set_write_timeout(Some(Duration::from_secs(15)));
 
         let header = format!(
             "POST /v1/chat/completions HTTP/1.1\r\nHost: {}:{}\r\nAuthorization: Bearer flm\r\nContent-Type: application/json\r\nAccept: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
@@ -1230,27 +1286,83 @@ impl FlmNpuClient {
             return Err(format!("FastFlowLM NPU 返回非 200 状态: {}", status_line.trim()));
         }
 
-        // 跳过响应头
+        // 解析响应头并识别 chunked 编码
+        let mut is_chunked = false;
         loop {
             let mut h = String::new();
             let n = reader.read_line(&mut h).map_err(|e| e.to_string())?;
             if n == 0 || h == "\r\n" || h == "\n" {
                 break;
             }
+            if let Some((k, v)) = h.split_once(':') {
+                if k.trim().eq_ignore_ascii_case("transfer-encoding")
+                    && v.to_ascii_lowercase().contains("chunked")
+                {
+                    is_chunked = true;
+                }
+            }
         }
 
-        // 逐行读取 SSE 帧（自动过滤 HTTP chunked 十六进制长度行，仅提取 `data: ` 载荷）
-        loop {
-            let mut line = String::new();
-            let n = reader.read_line(&mut line).map_err(|e| e.to_string())?;
-            if n == 0 {
-                break;
-            }
+        let mut emit_line = |line: &str| -> Result<bool, String> {
             let trimmed = line.trim();
             if let Some(payload) = trimmed.strip_prefix("data:") {
                 let clean = payload.trim();
                 on_sse_data_line(clean)?;
                 if clean == "[DONE]" {
+                    return Ok(true);
+                }
+            }
+            Ok(false)
+        };
+
+        if is_chunked {
+            // 严格按 HTTP chunked 帧解包后再按换行切分，避免跨 chunk 边界截断 JSON SSE 帧
+            let mut line_buf: Vec<u8> = Vec::with_capacity(512);
+            let mut chunk_buf: Vec<u8> = Vec::with_capacity(1024);
+            let mut size_line = String::new();
+            loop {
+                size_line.clear();
+                if reader.read_line(&mut size_line).map_err(|e| e.to_string())? == 0 {
+                    break;
+                }
+                let hex_part = size_line.trim().split(';').next().unwrap_or("0");
+                let chunk_len = usize::from_str_radix(hex_part, 16).unwrap_or(0);
+                if chunk_len == 0 {
+                    break;
+                }
+                chunk_buf.resize(chunk_len, 0);
+                reader
+                    .read_exact(&mut chunk_buf)
+                    .map_err(|e| e.to_string())?;
+                let mut crlf = [0u8; 2];
+                let _ = reader.read_exact(&mut crlf);
+
+                for &b in &chunk_buf {
+                    if b == b'\n' {
+                        let s = String::from_utf8_lossy(&line_buf);
+                        let done = emit_line(&s)?;
+                        line_buf.clear();
+                        if done {
+                            return Ok(None);
+                        }
+                    } else if b != b'\r' {
+                        line_buf.push(b);
+                    }
+                }
+            }
+            if !line_buf.is_empty() {
+                let s = String::from_utf8_lossy(&line_buf);
+                let _ = emit_line(&s)?;
+            }
+        } else {
+            let mut line = String::with_capacity(512);
+            loop {
+                line.clear();
+                let n = reader.read_line(&mut line).map_err(|e| e.to_string())?;
+                if n == 0 {
+                    break;
+                }
+                if emit_line(&line)? {
                     break;
                 }
             }
@@ -1259,7 +1371,13 @@ impl FlmNpuClient {
     }
 
     fn raw_http_json(&self, method: &str, path: &str, body: Option<&[u8]>) -> Result<String, String> {
-        self.raw_http_json_with_timeout(method, path, body, Duration::from_millis(1500), None)
+        self.raw_http_json_with_timeout(
+            method,
+            path,
+            body,
+            Duration::from_secs(5),
+            Some(Duration::from_secs(120)),
+        )
     }
 
     fn raw_http_json_with_timeout(
@@ -1276,6 +1394,7 @@ impl FlmNpuClient {
         let mut sock = TcpStream::connect_timeout(&addr, connect_timeout)
             .map_err(|e| format!("连接 FastFlowLM {}:{} 失败: {e}", self.host, self.port))?;
         let _ = sock.set_nodelay(true);
+        let _ = sock.set_write_timeout(Some(Duration::from_secs(15)));
         if let Some(rt) = read_timeout {
             let _ = sock.set_read_timeout(Some(rt));
         }
@@ -1417,6 +1536,9 @@ mod tests {
         let real_drv = parse_four_part_version("32.0.20102.4480").unwrap();
         assert!(version_at_least(real_drv, MIN_WIN11_XDNA2_DRIVER));
 
+        let old_oem_branch = parse_four_part_version("32.0.20001.1000").unwrap();
+        assert!(!version_at_least(old_oem_branch, MIN_WIN11_XDNA2_DRIVER));
+
         let false_pos_input = parse_four_part_version("10.0.29728.1002").unwrap();
         assert!(!version_at_least(false_pos_input, MIN_WIN11_XDNA2_DRIVER));
     }
@@ -1451,13 +1573,15 @@ mod tests {
         let v_df = Q4nxMemoryAdmissionGuard::evaluate("qwen3.5-dflash2:4b", 4096, 8, 10.05, 27.79, 32.0);
         assert!(v_df.admitted, "{}", v_df.reason);
         assert!(v_df.estimated_npu_gib < 5.0);
+        // Redline 2 must use usable_os_ram_gib (27.79 - 4.2 - 10.05 = 13.54), NOT 32.0 - 4.2 - 10.05!
+        assert!((v_df.remaining_unified_headroom_gib - 13.54).abs() < 0.05, "headroom={}", v_df.remaining_unified_headroom_gib);
 
         let v_08 = Q4nxMemoryAdmissionGuard::evaluate("qwen3.5:0.8b", 4096, 8, 10.05, 27.79, 32.0);
         assert!(v_08.admitted, "{}", v_08.reason);
-        assert!(v_08.estimated_npu_gib < 1.5);
+        assert!(v_08.estimated_npu_gib < 2.2);
 
         let v_ds = Q4nxMemoryAdmissionGuard::evaluate("lfm3-dspark:1.7b", 4096, 8, 10.05, 27.79, 32.0);
         assert!(v_ds.admitted, "{}", v_ds.reason);
-        assert!(v_ds.estimated_npu_gib < 2.2);
+        assert!(v_ds.estimated_npu_gib < 2.8);
     }
 }

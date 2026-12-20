@@ -29,7 +29,7 @@ if (-not $HipccPath) {
 }
 if ($HipccPath) {
     Write-Host "检测到 hipcc: $HipccPath，正在生成 gfx1150 原生 HSACO 机器码..." -ForegroundColor Green
-    & $HipccPath --genco --offload-arch=gfx1150 -O3 -ffast-math `
+    & $HipccPath --genco --offload-arch=gfx1150 -O3 `
         ".\kernels\gfx1150_qwen4.hip" `
         -o ".\kernels\gfx1150_qwen4.hsaco"
     if ($LASTEXITCODE -ne 0) {
@@ -45,6 +45,12 @@ if ($HipccPath) {
 }
 
 Write-Host "=== [3/3] 零外部依赖离线编译 Zen 5 (target-cpu=znver5, LTO=fat) Release 可执行文件 ===" -ForegroundColor Cyan
+$RustHost = (rustc -vV | Select-String '^host:').Line
+if ($RustHost -match 'windows-gnu') {
+    $env:RUSTFLAGS = "-C target-cpu=znver5 -C link-arg=-Wl,--stack,16777216"
+} else {
+    $env:RUSTFLAGS = "-C target-cpu=znver5 -C link-arg=/STACK:16777216"
+}
 & cargo build --release --offline --bins
 if ($LASTEXITCODE -ne 0) {
     Write-Error "cargo build 编译失败 (退出码: $LASTEXITCODE)，已中止后续自检步骤。"

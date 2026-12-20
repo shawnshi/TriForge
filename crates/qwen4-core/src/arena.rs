@@ -17,7 +17,7 @@ use std::sync::Arc;
 
 use qwen4_kernels_zen5::{QuantActBlock64, Zen5SpinPool};
 
-pub const MAX_SPAN_BATCH: usize = 32;
+pub const MAX_SPAN_BATCH: usize = 128;
 
 pub struct AlignedExecutionWorkspace {
     pub hidden_batch: Vec<f32>,         // [MAX_SPAN_BATCH * hidden]
@@ -255,14 +255,25 @@ impl Int4QsaKvCache {
         let v_pack_ref = &self.v_packed_i4;
         let v_sc_ref = &self.v_scales32;
         let cr = self.compress_ratio;
+        let max_scores = sel_ref.len() * cr + cr;
 
+        // 栈固定零堆分配缓冲（覆盖常规 <= 2080 条被选中 KV），避免 11 层 x 8 线程 = 88 次/tok HeapAlloc 争抢
+        const STACK_SCORE_CAP: usize = 2080;
         pool.parallel_for(16, move |qh_start, qh_end| {
             let out_base = out_addr as *mut f32;
-            let mut scores = Vec::with_capacity(sel_ref.len() * cr + cr);
+            let mut stack_scores = [(0usize, 0.0f32); STACK_SCORE_CAP];
+            let mut heap_scores: Vec<(usize, f32)> = Vec::new();
+            let use_stack = max_scores <= STACK_SCORE_CAP;
+            if !use_stack {
+                heap_scores.reserve(max_scores);
+            }
             for qh in qh_start..qh_end {
                 let kvh = qh / 8;
                 let q_vec = &q_4096[qh * 256..(qh + 1) * 256];
-                scores.clear();
+                let mut n_scores = 0usize;
+                if !use_stack {
+                    heap_scores.clear();
+                }
 
                 let score_tok = |t: usize| -> (usize, f32) {
                     let k_p = &k_pack_ref[t * 256 + kvh * 128..t * 256 + (kvh + 1) * 128];
@@ -284,19 +295,37 @@ impl Int4QsaKvCache {
                     let t_start = b * cr;
                     let t_end = (t_start + cr).min(tail_start);
                     for t in t_start..t_end {
-                        scores.push(score_tok(t));
+                        let s = score_tok(t);
+                        if use_stack {
+                            stack_scores[n_scores] = s;
+                            n_scores += 1;
+                        } else {
+                            heap_scores.push(s);
+                        }
                     }
                 }
                 for t in tail_start..seq_len {
-                    scores.push(score_tok(t));
+                    let s = score_tok(t);
+                    if use_stack {
+                        stack_scores[n_scores] = s;
+                        n_scores += 1;
+                    } else {
+                        heap_scores.push(s);
+                    }
                 }
+
+                let scores: &mut [(usize, f32)] = if use_stack {
+                    &mut stack_scores[..n_scores]
+                } else {
+                    &mut heap_scores[..]
+                };
 
                 let max_s = scores
                     .iter()
                     .map(|x| x.1)
                     .fold(f32::NEG_INFINITY, f32::max);
                 let mut exp_sum = 0.0f32;
-                for item in &mut scores {
+                for item in scores.iter_mut() {
                     item.1 = (item.1 - max_s).exp();
                     exp_sum += item.1;
                 }
@@ -304,7 +333,7 @@ impl Int4QsaKvCache {
 
                 let o_vec = unsafe { std::slice::from_raw_parts_mut(out_base.add(qh * 256), 256) };
                 o_vec.fill(0.0);
-                for &(t, w_unnorm) in &scores {
+                for &(t, w_unnorm) in scores.iter() {
                     let w = w_unnorm * inv_sum;
                     let v_p = &v_pack_ref[t * 256 + kvh * 128..t * 256 + (kvh + 1) * 128];
                     let v_s = &v_sc_ref[t * 16 + kvh * 8..t * 16 + (kvh + 1) * 8];
@@ -415,7 +444,7 @@ unsafe fn dot_q_f32_with_int4_kv_avx512(q_256: &[f32], packed_128: &[u8], scales
     let eight_i32 = _mm512_set1_epi32(8);
     let qp = q_256.as_ptr();
     let pp = packed_128.as_ptr();
-    let mut total = 0.0f32;
+    let mut total_v = _mm512_setzero_ps();
 
     for g in 0..8 {
         let pb = _mm_loadu_si128(pp.add(g * 16) as *const __m128i);
@@ -430,9 +459,9 @@ unsafe fn dot_q_f32_with_int4_kv_avx512(q_256: &[f32], packed_128: &[u8], scales
         let q_lo = _mm512_loadu_ps(qp.add(g * 32));
         let q_hi = _mm512_loadu_ps(qp.add(g * 32 + 16));
         let prod = _mm512_fmadd_ps(v_hi_f, q_hi, _mm512_mul_ps(v_lo_f, q_lo));
-        total = scales_8[g].mul_add(_mm512_reduce_add_ps(prod), total);
+        total_v = _mm512_fmadd_ps(_mm512_set1_ps(scales_8[g]), prod, total_v);
     }
-    total
+    _mm512_reduce_add_ps(total_v)
 }
 
 #[inline]
@@ -497,6 +526,8 @@ pub struct PrefixSnapshot {
 
 pub struct RadixPrefixCache {
     entries: HashMap<u64, PrefixSnapshot>,
+    last_used: HashMap<u64, u64>,
+    access_tick: u64,
     max_entries: usize,
     pub hits: u64,
     pub saved_prefill_tokens: u64,
@@ -506,7 +537,9 @@ impl RadixPrefixCache {
     pub fn new(max_entries: usize) -> Self {
         Self {
             entries: HashMap::new(),
-            max_entries: max_entries.max(4),
+            last_used: HashMap::new(),
+            access_tick: 0,
+            max_entries: max_entries.max(2),
             hits: 0,
             saved_prefill_tokens: 0,
         }
@@ -521,7 +554,7 @@ impl RadixPrefixCache {
         h
     }
 
-    /// 查找最长已缓存的 32-Token 对齐前缀快照
+    /// 查找最长已缓存的 32-Token 对齐前缀快照（LRU 刷新）
     pub fn find_longest_match(&mut self, prompt: &[u32]) -> Option<(usize, &PrefixSnapshot)> {
         let max_aligned = (prompt.len().saturating_sub(1) / 32) * 32;
         let mut len = max_aligned;
@@ -530,6 +563,8 @@ impl RadixPrefixCache {
             if self.entries.get(&key).map(|s| s.prefix_tokens == prompt[..len]).unwrap_or(false) {
                 self.hits += 1;
                 self.saved_prefill_tokens += len as u64;
+                self.access_tick += 1;
+                self.last_used.insert(key, self.access_tick);
                 return self.entries.get(&key).map(|s| (len, s));
             }
             len -= 32;
@@ -541,12 +576,18 @@ impl RadixPrefixCache {
         if snap.prefix_tokens.len() < 32 {
             return;
         }
-        if self.entries.len() >= self.max_entries {
-            if let Some(&first_k) = self.entries.keys().next() {
+        let key = Self::hash_prefix(&snap.prefix_tokens);
+        if !self.entries.contains_key(&key) && self.entries.len() >= self.max_entries {
+            if let Some((&lru_key, _)) = self.last_used.iter().min_by_key(|&(_, tick)| *tick) {
+                self.entries.remove(&lru_key);
+                self.last_used.remove(&lru_key);
+            } else if let Some(&first_k) = self.entries.keys().next() {
                 self.entries.remove(&first_k);
+                self.last_used.remove(&first_k);
             }
         }
-        let key = Self::hash_prefix(&snap.prefix_tokens);
+        self.access_tick += 1;
+        self.last_used.insert(key, self.access_tick);
         self.entries.insert(key, snap);
     }
 }

@@ -141,7 +141,7 @@ pub fn run_cli_with_exit_code(args: &[String]) -> i32 {
             if ctx.json {
                 let mut obj = qwen4_json::Map::new();
                 obj.insert("name".into(), qwen4_json::Value::String("triforge".into()));
-                obj.insert("version".into(), qwen4_json::Value::String("2.1.2".into()));
+                obj.insert("version".into(), qwen4_json::Value::String("2.1.3".into()));
                 obj.insert(
                     "architecture".into(),
                     qwen4_json::Value::String("HyperEngine 10x+ / Foundry Local CLI".into()),
@@ -150,7 +150,7 @@ pub fn run_cli_with_exit_code(args: &[String]) -> i32 {
             } else {
                 println!(
                     "{} {}",
-                    ctx.bold("triforge 2.1.2"),
+                    ctx.bold("triforge 2.1.3"),
                     ctx.dim("(HyperEngine 10x+ / Zero-Dependency Foundry Local CLI)")
                 );
             }
@@ -767,6 +767,10 @@ fn run_doctor(ctx: &cli_ux::CliContext, hsaco_path: &Path, flm_port: u16) -> i32
                                 "gdn_step".into(),
                                 qwen4_json::Value::Bool(rctx.is_gdn_kernel_ready()),
                             );
+                            gpu_obj.insert(
+                                "wmma_prefill".into(),
+                                qwen4_json::Value::Bool(rctx.is_wmma_prefill_ready()),
+                            );
                         }
                         Err(e) => {
                             gpu_obj.insert("hsaco_loaded".into(), qwen4_json::Value::Bool(false));
@@ -836,11 +840,12 @@ fn run_doctor(ctx: &cli_ux::CliContext, hsaco_path: &Path, flm_port: u16) -> i32
             if hsaco_path.exists() {
                 match rctx.load_hsaco_kernels(hsaco_path) {
                     Ok(()) => println!(
-                        "      HSACO 已加载 ({}) -> nf4_gemv={}, nf4_batched_lds={}, gdn_step={}",
+                        "      HSACO 已加载 ({}) -> nf4_gemv={}, nf4_batched_lds={}, gdn_step={}, wmma_prefill={}",
                         hsaco_path.display(),
                         rctx.is_nf4_kernel_ready(),
                         rctx.is_nf4_batched_kernel_ready(),
-                        rctx.is_gdn_kernel_ready()
+                        rctx.is_gdn_kernel_ready(),
+                        rctx.is_wmma_prefill_ready()
                     ),
                     Err(e) => println!("      HSACO 加载失败 ({}): {e}", hsaco_path.display()),
                 }
@@ -1196,8 +1201,9 @@ fn run_verify_silicon(hsaco_path: &Path, model_dir: &Path, flm_port: u16, thread
     };
     use qwen4_hal_npu::FlmNpuClient;
     use qwen4_kernels_zen5::{
-        nf4_double_dequant_gemv, nf4_w4a8_batched_gemm, quantize_activations_even_odd_w4a8,
-        Nf4QuantStateView, QuantActBlock64, Zen5SpinPool,
+        nf4_double_dequant_gemv, nf4_w4a8_batched_gemm, q4_0_batched_gemm,
+        quantize_activations_even_odd_w4a8, CompactQ4Matrix, Nf4QuantStateView, QuantActBlock64,
+        Zen5SpinPool,
     };
     use std::time::{Duration, Instant};
 
@@ -1220,11 +1226,12 @@ fn run_verify_silicon(hsaco_path: &Path, model_dir: &Path, flm_port: u16, thread
             match ctx.load_hsaco_kernels(hsaco_path) {
                 Ok(()) => {
                     println!(
-                        "  HSACO 已绑定 ({}) -> nf4_gemv={}, nf4_batched_lds={}, gdn_step={}",
+                        "  HSACO 已绑定 ({}) -> nf4_gemv={}, nf4_batched_lds={}, gdn_step={}, wmma_prefill={}",
                         hsaco_path.display(),
                         ctx.is_nf4_kernel_ready(),
                         ctx.is_nf4_batched_kernel_ready(),
-                        ctx.is_gdn_kernel_ready()
+                        ctx.is_gdn_kernel_ready(),
+                        ctx.is_wmma_prefill_ready()
                     );
                     let out_rows = 1024usize;
                     let in_cols = 2048usize;
@@ -1381,7 +1388,7 @@ fn run_verify_silicon(hsaco_path: &Path, model_dir: &Path, flm_port: u16, thread
                         }
                     }
 
-                    // 3) Gated DeltaNet 循环核 (32 V-heads x 128 x 128)
+                    // 3) Gated DeltaNet 循环核 (32 V-heads x 128 x 128, 2 步非零态校验修复后的 alpha * sk_dot!)
                     let mut gdn_cpu = GdnRecurrentState::new(32, 128);
                     let mut gdn_gpu_state = vec![0u16; 32 * 128 * 128];
                     let q_f32: Vec<f32> = (0..16 * 128).map(|i| ((i % 41) as f32 - 20.0) * 0.03).collect();
@@ -1392,87 +1399,202 @@ fn run_verify_silicon(hsaco_path: &Path, model_dir: &Path, flm_port: u16, thread
                     let gate_f32: Vec<f32> = (0..32 * 128).map(|i| ((i % 29) as f32 - 14.0) * 0.05).collect();
 
                     let mut out_cpu = vec![0.0f32; 32 * 128];
+                    gdn_cpu.step_zen5(&q_f32, &k_f32, &v_f32, &alpha_f32, &beta_f32, &gate_f32, None, 1e-6, false, &mut out_cpu, &pool);
                     let t_gc = Instant::now();
                     gdn_cpu.step_zen5(&q_f32, &k_f32, &v_f32, &alpha_f32, &beta_f32, &gate_f32, None, 1e-6, false, &mut out_cpu, &pool);
                     let gdn_cpu_ms = t_gc.elapsed().as_secs_f64() * 1000.0;
 
                     let mut out_gpu = vec![0.0f32; 32 * 128];
+                    let _ = ctx.execute_gdn_recurrent_step_f32(
+                        &mut gdn_gpu_state, &q_f32, &k_f32, &v_f32, &alpha_f32, &beta_f32, &gate_f32, &mut out_gpu,
+                    );
                     let t_gg = Instant::now();
                     let gg_res = ctx.execute_gdn_recurrent_step_f32(
-                        &mut gdn_gpu_state,
-                        &q_f32,
-                        &k_f32,
-                        &v_f32,
-                        &alpha_f32,
-                        &beta_f32,
-                        &gate_f32,
-                        &mut out_gpu,
+                        &mut gdn_gpu_state, &q_f32, &k_f32, &v_f32, &alpha_f32, &beta_f32, &gate_f32, &mut out_gpu,
                     );
                     let gdn_gpu_ms = t_gg.elapsed().as_secs_f64() * 1000.0;
                     match gg_res {
                         Ok(()) => {
                             let (cos_g, err_g) = cosine_and_max_err(&out_gpu, &out_cpu);
                             println!(
-                                "  3) gdn_recurrent_step [32x128x128]: cosine={:.6}, max_abs_err={:.4}, GPU={:.3} ms vs Zen5={:.3} ms",
+                                "  3) gdn_recurrent_step [32x128x128, 2-step nonzero BF16]: cosine={:.6}, max_abs_err={:.4}, GPU={:.3} ms vs Zen5={:.3} ms",
                                 cos_g, err_g, gdn_gpu_ms, gdn_cpu_ms
                             );
                         }
                         Err(e) => println!("  3) gdn_recurrent_step 执行失败: {e}"),
                     }
 
-                    // 4) P2: 持久化 UMA 权重常驻 + 8-Launch 异步流合批验证（消除单次 memcpy + sync 墙）
-                    match ctx.upload_persistent_nf4_weights(
-                        &packed_nf4,
-                        &q_abs,
-                        &nested_code,
-                        &nested_abs,
-                        nested_off,
-                        out_rows,
-                        in_cols,
-                        nested_bs,
-                    ) {
-                        Ok(pers) => {
-                            let batch_a = 16usize;
-                            let x_a: Vec<f32> = (0..batch_a * in_cols)
-                                .map(|i| ((i % 71) as f32 - 35.0) * 0.02)
-                                .collect();
-                            let mut y_a = vec![0.0f32; batch_a * out_rows];
-                            let _ = ctx.enqueue_nf4_batched_gemm_persistent_async(
-                                &mut staging, &pers, &x_a, batch_a, true,
-                            );
-                            let _ = ctx.synchronize();
+                    // 4) 原生 RDNA 3.5 v_wmma_i32_16x16x16_iu8 + hipHostRegister 零拷贝长 Prefill (B=16, 32, 64, 128)
+                    if ctx.is_wmma_prefill_ready() {
+                        println!("\n  [4. RDNA 3.5 WMMA INT8 Prefill + hipHostRegister 零拷贝实测]");
+                        let mut p_arena = ctx.alloc_prefill_arena(128, 2048, 8 * 1024 * 1024).expect("alloc prefill arena");
+                        let zc_pk = ctx.register_zero_copy_view(&packed_nf4);
+                        let zc_qa = ctx.register_zero_copy_view(&q_abs);
+                        let zc_nc = ctx.register_zero_copy_view(unsafe {
+                            std::slice::from_raw_parts(nested_code.as_ptr() as *const u8, 256 * 4)
+                        });
+                        let zc_na = ctx.register_zero_copy_view(unsafe {
+                            std::slice::from_raw_parts(nested_abs.as_ptr() as *const u8, nested_abs.len() * 4)
+                        });
+                        match (zc_pk, zc_qa, zc_nc, zc_na) {
+                            (Ok(dpk), Ok(dqa), Ok(dnc), Ok(dna)) => {
+                                println!("    hipHostRegister(NF4) 成功: 零权重拷贝!");
+                                for &batch in &[16usize, 32, 64, 128] {
+                                    let x_b: Vec<f32> = (0..batch * in_cols).map(|i| (((i * 7 + 3) % 113) as f32 - 56.0) * 0.02).collect();
+                                    let mut qx = vec![QuantActBlock64::default(); batch * h_blks];
+                                    for t in 0..batch {
+                                        quantize_activations_even_odd_w4a8(&x_b[t * in_cols..(t + 1) * in_cols], &mut qx[t * h_blks..(t + 1) * h_blks]);
+                                    }
+                                    let mut y_cpu = vec![0.0f32; batch * out_rows];
+                                    nf4_w4a8_batched_gemm(&view, &qx, batch, &mut y_cpu, &pool);
+                                    let tc = Instant::now();
+                                    nf4_w4a8_batched_gemm(&view, &qx, batch, &mut y_cpu, &pool);
+                                    let cpu_ms = tc.elapsed().as_secs_f64() * 1000.0;
 
-                            let t_async = Instant::now();
-                            let mut ok_async = true;
-                            for k in 0..8 {
-                                if ctx
-                                    .enqueue_nf4_batched_gemm_persistent_async(
-                                        &mut staging,
-                                        &pers,
-                                        &x_a,
-                                        batch_a,
-                                        k == 0,
-                                    )
-                                    .is_err()
-                                {
-                                    ok_async = false;
-                                    break;
+                                    let mut y_gpu = vec![0.0f32; batch * out_rows];
+                                    let _ = ctx.stage_wmma_activations(&mut p_arena, &x_b, batch, in_cols);
+                                    unsafe {
+                                        let _ = ctx.launch_nf4_wmma_prefill_async(
+                                            dpk.dev_ptr, dqa.dev_ptr, dnc.dev_ptr, dna.dev_ptr, nested_off,
+                                            &p_arena, 0, out_rows as u32, in_cols as u32, nested_bs.trailing_zeros(), batch as u32,
+                                        );
+                                    }
+                                    let _ = ctx.synchronize();
+                                    let tg = Instant::now();
+                                    let _ = ctx.stage_wmma_activations(&mut p_arena, &x_b, batch, in_cols);
+                                    unsafe {
+                                        let _ = ctx.launch_nf4_wmma_prefill_async(
+                                            dpk.dev_ptr, dqa.dev_ptr, dnc.dev_ptr, dna.dev_ptr, nested_off,
+                                            &p_arena, 0, out_rows as u32, in_cols as u32, nested_bs.trailing_zeros(), batch as u32,
+                                        );
+                                    }
+                                    let _ = ctx.synchronize();
+                                    let _ = p_arena.read_y_slot(0, &mut y_gpu);
+                                    let gpu_ms = tg.elapsed().as_secs_f64() * 1000.0;
+                                    let (cos_w, err_w) = cosine_and_max_err(&y_gpu, &y_cpu);
+                                    println!(
+                                        "    4A) nf4_wmma_prefill [1024x2048, B={batch:>2}]: cosine={cos_w:.6}, max_err={err_w:.4}, GPU={gpu_ms:.3} ms vs Zen5={cpu_ms:.3} ms ({:.2}x)",
+                                        cpu_ms / gpu_ms.max(1e-6)
+                                    );
                                 }
                             }
-                            if ok_async
-                                && ctx.synchronize().is_ok()
-                                && ctx
-                                    .read_nf4_batched_staging_y(&staging, batch_a, out_rows, &mut y_a)
-                                    .is_ok()
-                            {
-                                let total_ms = t_async.elapsed().as_secs_f64() * 1000.0;
-                                println!(
-                                    "  4) persistent_async_stream (batch={batch_a}, 8-launch/1-sync): total={total_ms:.3} ms ({:.3} ms/launch, 零每轮权重拷贝)",
-                                    total_ms / 8.0
-                                );
+                            (r0, r1, r2, r3) => println!(
+                                "    hipHostRegister(NF4) 失败: {:?}/{:?}/{:?}/{:?}",
+                                r0.err(), r1.err(), r2.err(), r3.err()
+                            ),
+                        }
+
+                        // 4B) CompactQ4Matrix WMMA [8192x2048] & [12288x2048] zero-copy vs Zen 5
+                        for &(q_rows, label) in &[(8192usize, "QSA q_proj"), (12288usize, "GDN qkv_z")] {
+                            let mut raw_bf16 = vec![0u8; q_rows * in_cols * 2];
+                            for i in 0..(q_rows * in_cols) {
+                                let v = (((i * 13 + 7) % 97) as f32 - 48.0) * 0.015;
+                                let b = (v.to_bits() >> 16) as u16;
+                                raw_bf16[i * 2] = (b & 0xff) as u8;
+                                raw_bf16[i * 2 + 1] = (b >> 8) as u8;
+                            }
+                            let q4 = CompactQ4Matrix::from_bf16_le_bytes_par(&raw_bf16, q_rows, in_cols, &pool);
+                            let zc_q4 = ctx.register_zero_copy_view(&q4.panel_data);
+                            let pers_q4 = if zc_q4.is_err() {
+                                ctx.alloc_zero_copy_buffer(q4.panel_data.len()).ok().map(|(hp, dp)| {
+                                    unsafe { std::ptr::copy_nonoverlapping(q4.panel_data.as_ptr(), hp, q4.panel_data.len()); }
+                                    (hp, dp)
+                                })
+                            } else {
+                                None
+                            };
+                            let dev_panel_opt = zc_q4.as_ref().ok().map(|v| v.dev_ptr).or_else(|| pers_q4.as_ref().map(|x| x.1));
+                            let mode = if zc_q4.is_ok() { "hipHostRegister" } else { "hipHostMalloc" };
+                            if let Some(dev_panel) = dev_panel_opt {
+                                for &batch in &[16usize, 32, 64, 128] {
+                                    let x_b: Vec<f32> = (0..batch * in_cols).map(|i| (((i * 11 + 5) % 89) as f32 - 44.0) * 0.02).collect();
+                                    let mut qx = vec![QuantActBlock64::default(); batch * h_blks];
+                                    for t in 0..batch {
+                                        quantize_activations_even_odd_w4a8(&x_b[t * in_cols..(t + 1) * in_cols], &mut qx[t * h_blks..(t + 1) * h_blks]);
+                                    }
+                                    let mut y_cpu = vec![0.0f32; batch * q_rows];
+                                    q4_0_batched_gemm(&q4, &qx, batch, &mut y_cpu, &pool);
+                                    let tc = Instant::now();
+                                    q4_0_batched_gemm(&q4, &qx, batch, &mut y_cpu, &pool);
+                                    let cpu_ms = tc.elapsed().as_secs_f64() * 1000.0;
+
+                                    let mut y_gpu = vec![0.0f32; batch * q_rows];
+                                    let _ = ctx.stage_wmma_activations(&mut p_arena, &x_b, batch, in_cols);
+                                    unsafe {
+                                        let _ = ctx.launch_q4_dense_wmma_prefill_async(
+                                            dev_panel, &p_arena, 0, q_rows as u32, in_cols as u32,
+                                            q4.panel_bytes as u32, q4.scales_bytes as u32, batch as u32,
+                                        );
+                                    }
+                                    let _ = ctx.synchronize();
+                                    let tg_e2e = Instant::now();
+                                    let _ = ctx.stage_wmma_activations(&mut p_arena, &x_b, batch, in_cols);
+                                    let tg_kern = Instant::now();
+                                    unsafe {
+                                        let _ = ctx.launch_q4_dense_wmma_prefill_async(
+                                            dev_panel, &p_arena, 0, q_rows as u32, in_cols as u32,
+                                            q4.panel_bytes as u32, q4.scales_bytes as u32, batch as u32,
+                                        );
+                                    }
+                                    let _ = ctx.synchronize();
+                                    let kern_ms = tg_kern.elapsed().as_secs_f64() * 1000.0;
+                                    let _ = p_arena.read_y_slot(0, &mut y_gpu);
+                                    let gpu_ms = tg_e2e.elapsed().as_secs_f64() * 1000.0;
+                                    let (cos_w, err_w) = cosine_and_max_err(&y_gpu, &y_cpu);
+                                    println!(
+                                        "    4B) q4_wmma [{label} {q_rows}x{in_cols}, B={batch:>2}, {mode}]: cosine={cos_w:.6}, max_err={err_w:.4}, GPU_kern={kern_ms:.3} ms, GPU_e2e={gpu_ms:.3} ms vs Zen5={cpu_ms:.3} ms (kern {:.2}x / e2e {:.2}x)",
+                                        cpu_ms / kern_ms.max(1e-6),
+                                        cpu_ms / gpu_ms.max(1e-6)
+                                    );
+                                    if q_rows == 8192 && batch == 64 && p_arena.y_cap >= 4 * batch * q_rows * 4 {
+                                        let slot_b = batch * q_rows * 4;
+                                        let ta = Instant::now();
+                                        for k in 0..4usize {
+                                            unsafe {
+                                                let _ = ctx.launch_q4_dense_wmma_prefill_async(
+                                                    dev_panel, &p_arena, k * slot_b, q_rows as u32, in_cols as u32,
+                                                    q4.panel_bytes as u32, q4.scales_bytes as u32, batch as u32,
+                                                );
+                                            }
+                                        }
+                                        let _ = ctx.synchronize();
+                                        let ms4 = ta.elapsed().as_secs_f64() * 1000.0;
+                                        println!(
+                                            "    4B+) q4_wmma_async_4x [8192x2048, B=64, 4-launch/1-sync]: total={ms4:.3} ms ({:.3} ms/launch)",
+                                            ms4 / 4.0
+                                        );
+                                    }
+                                }
+                            }
+                            if let Some((hp, _)) = pers_q4 {
+                                ctx.free_zero_copy_buffer(hp);
                             }
                         }
-                        Err(e) => println!("  4) persistent_async_stream 初始化失败: {e}"),
+
+                        // 4C) 异步多发射单同步测试 (4x launch into distinct y_slots, 1 hipStreamSynchronize)
+                        if let (Ok(dpk), Ok(dqa), Ok(dnc), Ok(dna)) = (
+                            ctx.register_zero_copy_view(&packed_nf4),
+                            ctx.register_zero_copy_view(&q_abs),
+                            ctx.register_zero_copy_view(unsafe { std::slice::from_raw_parts(nested_code.as_ptr() as *const u8, 256 * 4) }),
+                            ctx.register_zero_copy_view(unsafe { std::slice::from_raw_parts(nested_abs.as_ptr() as *const u8, nested_abs.len() * 4) }),
+                        ) {
+                            let batch = 32usize;
+                            let x_b: Vec<f32> = (0..batch * in_cols).map(|i| (((i * 7 + 3) % 113) as f32 - 56.0) * 0.02).collect();
+                            let _ = ctx.stage_wmma_activations(&mut p_arena, &x_b, batch, in_cols);
+                            let slot_bytes = batch * out_rows * 4;
+                            let tg = Instant::now();
+                            for k in 0..4usize {
+                                unsafe {
+                                    let _ = ctx.launch_nf4_wmma_prefill_async(
+                                        dpk.dev_ptr, dqa.dev_ptr, dnc.dev_ptr, dna.dev_ptr, nested_off,
+                                        &p_arena, k * slot_bytes, out_rows as u32, in_cols as u32, nested_bs.trailing_zeros(), batch as u32,
+                                    );
+                                }
+                            }
+                            let _ = ctx.synchronize();
+                            let total_ms = tg.elapsed().as_secs_f64() * 1000.0;
+                            println!("    4C) wmma_async_multi_slot (B=32, 4-launch/1-sync): total={total_ms:.3} ms ({:.3} ms/launch)", total_ms / 4.0);
+                        }
                     }
                 }
                 Err(e) => println!("  HSACO 加载失败: {e}"),

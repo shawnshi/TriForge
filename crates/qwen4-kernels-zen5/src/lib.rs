@@ -6,9 +6,9 @@ pub mod spinpool;
 
 pub use gdn::gdn_recurrent_step_zen5;
 pub use nf4::{
-    nf4_double_dequant_gemv, nf4_w4a8_batched_gemm, nf4_w4a8_batched_gemm_st,
-    nf4_w4a8_gemv_rows_st, quantize_activations_even_odd_w4a8, Nf4QuantStateView, QuantActBlock64,
-    K_NF4_CODEBOOK, K_NF4_I8_LUT64,
+    nf4_double_dequant_gemv, nf4_w4a8_batched_gemm, nf4_w4a8_batched_gemm_rows_st,
+    nf4_w4a8_batched_gemm_st, nf4_w4a8_gemv_rows_st, quantize_activations_even_odd_w4a8,
+    Nf4QuantStateView, QuantActBlock64, K_NF4_CODEBOOK, K_NF4_I8_LUT64,
 };
 pub use q8_dense::{
     bf16_to_f32, f32_to_bf16, fp8_e4m3_to_f32, q4_0_batched_gemm, q4_0_batched_gemm_st,

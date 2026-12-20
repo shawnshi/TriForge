@@ -19,6 +19,7 @@ pub type HipFunction = *mut c_void;
 
 pub const HIP_SUCCESS: HipError = 0;
 pub const HIP_HOST_MALLOC_MAPPED: c_uint = 0x02;
+pub const HIP_HOST_MALLOC_COHERENT: c_uint = 0x04;
 pub const HIP_HOST_REGISTER_MAPPED: c_uint = 0x02;
 pub const HIP_STREAM_NON_BLOCKING: c_uint = 0x01;
 
@@ -62,6 +63,7 @@ type FnHipStreamSynchronize = unsafe extern "C" fn(stream: HipStream) -> HipErro
 type FnHipStreamDestroy = unsafe extern "C" fn(stream: HipStream) -> HipError;
 type FnHipModuleLoad = unsafe extern "C" fn(module: *mut HipModule, fname: *const c_char) -> HipError;
 type FnHipModuleLoadData = unsafe extern "C" fn(module: *mut HipModule, image: *const c_void) -> HipError;
+type FnHipModuleUnload = unsafe extern "C" fn(module: HipModule) -> HipError;
 type FnHipModuleGetFunction =
     unsafe extern "C" fn(func: *mut HipFunction, module: HipModule, kname: *const c_char) -> HipError;
 type FnHipModuleLaunchKernel = unsafe extern "C" fn(
@@ -80,11 +82,15 @@ type FnHipModuleLaunchKernel = unsafe extern "C" fn(
 
 pub struct RocmDriverContext {
     pub identity: RocmDeviceIdentity,
+    #[cfg(target_os = "windows")]
+    dll_handle: qwen4_hal_win32::HMODULE,
     stream: HipStream,
     module: HipModule,
     pub fn_nf4_gemv: Option<HipFunction>,
     pub fn_nf4_batched_gemm: Option<HipFunction>,
     pub fn_gdn_step: Option<HipFunction>,
+    pub fn_nf4_wmma_prefill: Option<HipFunction>,
+    pub fn_q4_dense_wmma_prefill: Option<HipFunction>,
     hip_host_malloc: FnHipHostMalloc,
     hip_host_free: FnHipHostFree,
     hip_host_register: FnHipHostRegister,
@@ -94,6 +100,7 @@ pub struct RocmDriverContext {
     hip_stream_destroy: FnHipStreamDestroy,
     hip_module_load: FnHipModuleLoad,
     hip_module_load_data: FnHipModuleLoadData,
+    hip_module_unload: Option<FnHipModuleUnload>,
     hip_module_get_function: FnHipModuleGetFunction,
     hip_launch_kernel: FnHipModuleLaunchKernel,
 }
@@ -115,48 +122,72 @@ impl RocmDriverContext {
             "amdhip64.dll",
         ];
 
-        let mut candidate_paths: Vec<PathBuf> = Vec::new();
+        // 搜索优先级：1) TRIFORGE_HIP_DLL 显式指定；2) System32 最新驱动 DLL；3) 内置 runtime/rocm 便携回退
+        let mut loaded_mod: HMODULE = ptr::null_mut();
+        let mut dll_name = String::new();
         if let Ok(explicit) = std::env::var("TRIFORGE_HIP_DLL") {
             let p = PathBuf::from(explicit.trim());
-            if !p.as_os_str().is_empty() {
-                candidate_paths.push(p);
+            if p.is_file() {
+                let wide = to_wide_null(&p);
+                let h = unsafe { LoadLibraryW(wide.as_ptr()) };
+                if !h.is_null() {
+                    loaded_mod = h;
+                    dll_name = p.to_string_lossy().into_owned();
+                }
             }
         }
-        if let Ok(exe) = std::env::current_exe() {
-            if let Some(exe_dir) = exe.parent() {
-                for dll in DLL_NAMES {
-                    candidate_paths.push(exe_dir.join("runtime").join("rocm").join(dll));
-                    candidate_paths.push(exe_dir.join(dll));
-                }
-                for anc in exe_dir.ancestors().skip(1).take(4) {
-                    for dll in DLL_NAMES {
-                        candidate_paths.push(anc.join("runtime").join("rocm").join(dll));
+        if loaded_mod.is_null() {
+            let sys_dir = std::env::var("SystemRoot")
+                .map(|r| PathBuf::from(r).join("System32"))
+                .unwrap_or_else(|_| PathBuf::from(r"C:\Windows\System32"));
+            for dll in DLL_NAMES {
+                let sys_cand = sys_dir.join(dll);
+                if sys_cand.is_file() {
+                    let wide = to_wide_null(&sys_cand);
+                    let h = unsafe { LoadLibraryW(wide.as_ptr()) };
+                    if !h.is_null() {
+                        loaded_mod = h;
+                        dll_name = sys_cand.to_string_lossy().into_owned();
+                        break;
                     }
                 }
             }
         }
-        if let Ok(cwd) = std::env::current_dir() {
-            for dll in DLL_NAMES {
-                candidate_paths.push(cwd.join("runtime").join("rocm").join(dll));
+        if loaded_mod.is_null() {
+            let mut candidate_paths: Vec<PathBuf> = Vec::new();
+            if let Ok(exe) = std::env::current_exe() {
+                if let Some(exe_dir) = exe.parent() {
+                    for dll in DLL_NAMES {
+                        candidate_paths.push(exe_dir.join("runtime").join("rocm").join(dll));
+                        candidate_paths.push(exe_dir.join(dll));
+                    }
+                    for anc in exe_dir.ancestors().skip(1).take(4) {
+                        for dll in DLL_NAMES {
+                            candidate_paths.push(anc.join("runtime").join("rocm").join(dll));
+                        }
+                    }
+                }
             }
-        }
-
-        let mut loaded_mod: HMODULE = ptr::null_mut();
-        let mut dll_name = String::new();
-        for cand in candidate_paths {
-            if !cand.is_file() {
-                continue;
+            if let Ok(cwd) = std::env::current_dir() {
+                for dll in DLL_NAMES {
+                    candidate_paths.push(cwd.join("runtime").join("rocm").join(dll));
+                }
             }
-            let wide = to_wide_null(&cand);
-            let h = unsafe { LoadLibraryW(wide.as_ptr()) };
-            if !h.is_null() {
-                loaded_mod = h;
-                dll_name = cand.to_string_lossy().into_owned();
-                break;
+            for cand in candidate_paths {
+                if !cand.is_file() {
+                    continue;
+                }
+                let wide = to_wide_null(&cand);
+                let h = unsafe { LoadLibraryW(wide.as_ptr()) };
+                if !h.is_null() {
+                    loaded_mod = h;
+                    dll_name = cand.to_string_lossy().into_owned();
+                    break;
+                }
             }
         }
         if loaded_mod.is_null() {
-            for cand in &["amdhip64_10.dll", "amdhip64_7.dll", "amdhip64_6.dll", "amdhip64.dll"] {
+            for cand in DLL_NAMES {
                 let wide = to_wide_null(Path::new(cand));
                 let h = unsafe { LoadLibraryW(wide.as_ptr()) };
                 if !h.is_null() {
@@ -201,6 +232,8 @@ impl RocmDriverContext {
             let hip_stream_destroy: FnHipStreamDestroy = sym(loaded_mod, b"hipStreamDestroy\0")?;
             let hip_module_load: FnHipModuleLoad = sym(loaded_mod, b"hipModuleLoad\0")?;
             let hip_module_load_data: FnHipModuleLoadData = sym(loaded_mod, b"hipModuleLoadData\0")?;
+            let hip_module_unload: Option<FnHipModuleUnload> =
+                sym(loaded_mod, b"hipModuleUnload\0").ok();
             let hip_module_get_function: FnHipModuleGetFunction = sym(loaded_mod, b"hipModuleGetFunction\0")?;
             let hip_launch_kernel: FnHipModuleLaunchKernel = sym(loaded_mod, b"hipModuleLaunchKernel\0")?;
 
@@ -230,8 +263,12 @@ impl RocmDriverContext {
             let mut warp: c_int = 32;
             let _ = hip_get_attr(&mut warp, HIP_DEVICE_ATTRIBUTE_WARP_SIZE, device_index);
 
-            let gcn_arch_name = if name.contains("880M") || name.contains("890M") || warp == 32 {
+            let gcn_arch_name = if name.contains("880M") || name.contains("890M") {
                 "gfx1150".to_string()
+            } else if name.contains("8060S") || name.contains("8050S") {
+                "gfx1151".to_string()
+            } else if warp == 32 {
+                "gfx11xx".to_string()
             } else {
                 "gfx_rdna".to_string()
             };
@@ -252,11 +289,14 @@ impl RocmDriverContext {
                     warp_size: warp,
                     dll_loaded: dll_name,
                 },
+                dll_handle: loaded_mod,
                 stream,
                 module: ptr::null_mut(),
                 fn_nf4_gemv: None,
                 fn_nf4_batched_gemm: None,
                 fn_gdn_step: None,
+                fn_nf4_wmma_prefill: None,
+                fn_q4_dense_wmma_prefill: None,
                 hip_host_malloc,
                 hip_host_free,
                 hip_host_register,
@@ -266,6 +306,7 @@ impl RocmDriverContext {
                 hip_stream_destroy,
                 hip_module_load,
                 hip_module_load_data,
+                hip_module_unload,
                 hip_module_get_function,
                 hip_launch_kernel,
             })
@@ -291,6 +332,12 @@ impl RocmDriverContext {
                 if rc2 != HIP_SUCCESS {
                     return Err(format!("hipModuleLoadData/hipModuleLoad 失败 (rc={rc}/{rc2})"));
                 }
+            }
+            if !self.module.is_null() {
+                if let Some(unload) = self.hip_module_unload {
+                    let _ = unload(self.module);
+                }
+                self.module = ptr::null_mut();
             }
             self.module = module;
 
@@ -323,6 +370,238 @@ impl RocmDriverContext {
             {
                 self.fn_gdn_step = Some(f_gdn);
             }
+
+            let mut f_nf4_wmma: HipFunction = ptr::null_mut();
+            if (self.hip_module_get_function)(
+                &mut f_nf4_wmma,
+                module,
+                b"qwen4_nf4_wmma_prefill_gfx1150\0".as_ptr() as *const c_char,
+            ) == HIP_SUCCESS
+            {
+                self.fn_nf4_wmma_prefill = Some(f_nf4_wmma);
+            }
+
+            let mut f_q4_wmma: HipFunction = ptr::null_mut();
+            if (self.hip_module_get_function)(
+                &mut f_q4_wmma,
+                module,
+                b"qwen4_q4_dense_wmma_prefill_gfx1150\0".as_ptr() as *const c_char,
+            ) == HIP_SUCCESS
+            {
+                self.fn_q4_dense_wmma_prefill = Some(f_q4_wmma);
+            }
+        }
+        Ok(())
+    }
+
+    pub fn is_wmma_prefill_ready(&self) -> bool {
+        self.fn_nf4_wmma_prefill.is_some() && self.fn_q4_dense_wmma_prefill.is_some()
+    }
+
+    /// 零拷贝注册既有主机内存页（自动 4 KiB 页对齐）并返回 RAII 视图与精确设备偏移指针
+    pub fn register_zero_copy_view(&self, slice: &[u8]) -> Result<RocmZeroCopyView, String> {
+        if slice.is_empty() {
+            return Err("empty slice cannot be registered".into());
+        }
+        let orig_addr = slice.as_ptr() as usize;
+        let orig_end = orig_addr + slice.len();
+        let aligned_start = orig_addr & !4095usize;
+        let aligned_end = (orig_end + 4095usize) & !4095usize;
+        let aligned_len = aligned_end - aligned_start;
+        let offset = orig_addr - aligned_start;
+
+        let dev_aligned = self.register_zero_copy_region(aligned_start as *const u8, aligned_len)?;
+        let dev_ptr = unsafe { (dev_aligned as *mut u8).add(offset) as *mut c_void };
+        Ok(RocmZeroCopyView {
+            aligned_host_ptr: aligned_start as *mut c_void,
+            dev_ptr,
+            len: slice.len(),
+            hip_host_unregister: self.hip_host_unregister,
+        })
+    }
+
+    /// 预分配供 WMMA Prefill 异步多算子合批使用的零拷贝相干 UMA 工作区（含多槽独立输出区，单次 sync 收割整组发射）
+    pub fn alloc_prefill_arena(
+        &self,
+        max_batch: usize,
+        max_in_cols: usize,
+        y_arena_bytes: usize,
+    ) -> Result<RocmPrefillArena, String> {
+        let b = max_batch.max(32);
+        let x_i8_cap = align_up(b * max_in_cols, 256);
+        let x_sc_cap = align_up(b * ((max_in_cols / 64) + 1) * 4, 256);
+        let y_cap = align_up(y_arena_bytes.max(4 * 1024 * 1024), 256);
+
+        let x_i8_off = 0usize;
+        let x_sc_off = x_i8_off + x_i8_cap;
+        let y_off = x_sc_off + x_sc_cap;
+        let total = y_off + y_cap;
+
+        let (host_base, dev_base) = self.alloc_zero_copy_buffer(total)?;
+        Ok(RocmPrefillArena {
+            host_base,
+            dev_base,
+            x_i8_off,
+            x_i8_cap,
+            x_sc_off,
+            x_sc_cap,
+            y_off,
+            y_cap,
+            hip_host_free: self.hip_host_free,
+        })
+    }
+
+    /// 将 `batch * in_cols` FP32 激活按 64 维分块量化为有符号 `i8` 并直接写入 `RocmPrefillArena`
+    pub fn stage_wmma_activations(
+        &self,
+        arena: &mut RocmPrefillArena,
+        x_f32_batch: &[f32],
+        batch_size: usize,
+        in_cols: usize,
+    ) -> Result<(), String> {
+        let nblk = in_cols / 64;
+        let xi_bytes = batch_size * in_cols;
+        let sc_floats = batch_size * nblk;
+        if xi_bytes > arena.x_i8_cap || sc_floats * 4 > arena.x_sc_cap {
+            return Err("WMMA 激活尺寸超出 RocmPrefillArena 容量".into());
+        }
+        unsafe {
+            let x_dst = std::slice::from_raw_parts_mut(arena.host_base.add(arena.x_i8_off) as *mut i8, xi_bytes);
+            let s_dst = std::slice::from_raw_parts_mut(arena.host_base.add(arena.x_sc_off) as *mut f32, sc_floats);
+            quantize_batch_f32_to_i8_block64(&x_f32_batch[..xi_bytes], x_dst, s_dst);
+        }
+        Ok(())
+    }
+
+    /// 异步发射 RDNA 3.5 原生 WMMA NF4 Prefill 内核（零权重拷贝，写入 `arena` 指定 `y_slot_off` 字节偏移）
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn launch_nf4_wmma_prefill_async(
+        &self,
+        dev_packed_nf4: *mut c_void,
+        dev_q_absmax: *mut c_void,
+        dev_nested_code: *mut c_void,
+        dev_nested_absmax: *mut c_void,
+        nested_offset: f32,
+        arena: &RocmPrefillArena,
+        y_slot_off: usize,
+        out_rows: u32,
+        in_cols: u32,
+        nested_shift: u32,
+        batch_size: u32,
+    ) -> Result<(), String> {
+        let func = self
+            .fn_nf4_wmma_prefill
+            .ok_or("qwen4_nf4_wmma_prefill_gfx1150 kernel 未加载")?;
+        let y_bytes = (batch_size as usize) * (out_rows as usize) * 4;
+        if y_slot_off + y_bytes > arena.y_cap {
+            return Err("WMMA 输出槽位超出 RocmPrefillArena 容量".into());
+        }
+        let mut p0 = dev_packed_nf4;
+        let mut p1 = dev_q_absmax;
+        let mut p2 = dev_nested_code;
+        let mut p3 = dev_nested_absmax;
+        let mut p4 = nested_offset;
+        let mut p5 = (arena.dev_base as *mut u8).add(arena.x_i8_off) as *mut c_void;
+        let mut p6 = (arena.dev_base as *mut u8).add(arena.x_sc_off) as *mut c_void;
+        let mut p7 = (arena.dev_base as *mut u8).add(arena.y_off + y_slot_off) as *mut c_void;
+        let mut p8 = out_rows;
+        let mut p9 = in_cols;
+        let mut p10 = nested_shift;
+        let mut p11 = batch_size;
+
+        let mut params: [*mut c_void; 12] = [
+            (&mut p0 as *mut *mut c_void) as *mut c_void,
+            (&mut p1 as *mut *mut c_void) as *mut c_void,
+            (&mut p2 as *mut *mut c_void) as *mut c_void,
+            (&mut p3 as *mut *mut c_void) as *mut c_void,
+            (&mut p4 as *mut f32) as *mut c_void,
+            (&mut p5 as *mut *mut c_void) as *mut c_void,
+            (&mut p6 as *mut *mut c_void) as *mut c_void,
+            (&mut p7 as *mut *mut c_void) as *mut c_void,
+            (&mut p8 as *mut u32) as *mut c_void,
+            (&mut p9 as *mut u32) as *mut c_void,
+            (&mut p10 as *mut u32) as *mut c_void,
+            (&mut p11 as *mut u32) as *mut c_void,
+        ];
+        let grid_x = (out_rows + 63) / 64;
+        let grid_y = (batch_size + 63) / 64;
+        let rc = (self.hip_launch_kernel)(
+            func,
+            grid_x,
+            grid_y,
+            1,
+            128,
+            1,
+            1,
+            0,
+            self.stream,
+            params.as_mut_ptr(),
+            ptr::null_mut(),
+        );
+        if rc != HIP_SUCCESS {
+            return Err(format!("hipModuleLaunchKernel(nf4_wmma_prefill) 失败 (code={rc})"));
+        }
+        Ok(())
+    }
+
+    /// 异步发射 RDNA 3.5 原生 WMMA CompactQ4Matrix 稠密 Prefill 内核（零拷贝直读 4-row panel_data）
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn launch_q4_dense_wmma_prefill_async(
+        &self,
+        dev_panel_data: *mut c_void,
+        arena: &RocmPrefillArena,
+        y_slot_off: usize,
+        out_rows: u32,
+        in_cols: u32,
+        panel_bytes: u32,
+        scales_bytes: u32,
+        batch_size: u32,
+    ) -> Result<(), String> {
+        let func = self
+            .fn_q4_dense_wmma_prefill
+            .ok_or("qwen4_q4_dense_wmma_prefill_gfx1150 kernel 未加载")?;
+        let y_bytes = (batch_size as usize) * (out_rows as usize) * 4;
+        if y_slot_off + y_bytes > arena.y_cap {
+            return Err("Q4 WMMA 输出槽位超出 RocmPrefillArena 容量".into());
+        }
+        let mut p0 = dev_panel_data;
+        let mut p1 = (arena.dev_base as *mut u8).add(arena.x_i8_off) as *mut c_void;
+        let mut p2 = (arena.dev_base as *mut u8).add(arena.x_sc_off) as *mut c_void;
+        let mut p3 = (arena.dev_base as *mut u8).add(arena.y_off + y_slot_off) as *mut c_void;
+        let mut p4 = out_rows;
+        let mut p5 = in_cols;
+        let mut p6 = panel_bytes;
+        let mut p7 = scales_bytes;
+        let mut p8 = batch_size;
+
+        let mut params: [*mut c_void; 9] = [
+            (&mut p0 as *mut *mut c_void) as *mut c_void,
+            (&mut p1 as *mut *mut c_void) as *mut c_void,
+            (&mut p2 as *mut *mut c_void) as *mut c_void,
+            (&mut p3 as *mut *mut c_void) as *mut c_void,
+            (&mut p4 as *mut u32) as *mut c_void,
+            (&mut p5 as *mut u32) as *mut c_void,
+            (&mut p6 as *mut u32) as *mut c_void,
+            (&mut p7 as *mut u32) as *mut c_void,
+            (&mut p8 as *mut u32) as *mut c_void,
+        ];
+        let grid_x = (out_rows + 63) / 64;
+        let grid_y = (batch_size + 63) / 64;
+        let rc = (self.hip_launch_kernel)(
+            func,
+            grid_x,
+            grid_y,
+            1,
+            128,
+            1,
+            1,
+            0,
+            self.stream,
+            params.as_mut_ptr(),
+            ptr::null_mut(),
+        );
+        if rc != HIP_SUCCESS {
+            return Err(format!("hipModuleLaunchKernel(q4_dense_wmma_prefill) 失败 (code={rc})"));
         }
         Ok(())
     }
@@ -348,7 +627,11 @@ impl RocmDriverContext {
     pub fn alloc_zero_copy_buffer(&self, size_bytes: usize) -> Result<(*mut u8, *mut c_void), String> {
         unsafe {
             let mut host_ptr: *mut c_void = ptr::null_mut();
-            let rc = (self.hip_host_malloc)(&mut host_ptr, size_bytes, HIP_HOST_MALLOC_MAPPED);
+            let rc = (self.hip_host_malloc)(
+                &mut host_ptr,
+                size_bytes,
+                HIP_HOST_MALLOC_MAPPED | HIP_HOST_MALLOC_COHERENT,
+            );
             if rc != HIP_SUCCESS || host_ptr.is_null() {
                 return Err(format!("hipHostMalloc 失败 (code={rc})"));
             }
@@ -1139,11 +1422,166 @@ fn bf16_to_f32(b: u16) -> f32 {
     f32::from_bits((b as u32) << 16)
 }
 
+/// RAII 零拷贝主机内存注册视图（基于 `hipHostRegister(MAPPED)`，无拷贝直通 Radeon 880M）
+pub struct RocmZeroCopyView {
+    aligned_host_ptr: *mut c_void,
+    pub dev_ptr: *mut c_void,
+    pub len: usize,
+    hip_host_unregister: FnHipHostUnregister,
+}
+
+unsafe impl Send for RocmZeroCopyView {}
+unsafe impl Sync for RocmZeroCopyView {}
+
+impl Drop for RocmZeroCopyView {
+    fn drop(&mut self) {
+        if !self.aligned_host_ptr.is_null() {
+            unsafe {
+                let _ = (self.hip_host_unregister)(self.aligned_host_ptr);
+            }
+        }
+    }
+}
+
+/// 供长文本 Prefill 异步多算子合批使用的零拷贝相干 UMA 工作区
+pub struct RocmPrefillArena {
+    host_base: *mut u8,
+    dev_base: *mut c_void,
+    x_i8_off: usize,
+    x_i8_cap: usize,
+    x_sc_off: usize,
+    x_sc_cap: usize,
+    y_off: usize,
+    pub y_cap: usize,
+    hip_host_free: FnHipHostFree,
+}
+
+impl RocmPrefillArena {
+    /// 读取 `y_slot_off` 处 `len` 个 FP32 输出
+    pub fn read_y_slot(&self, y_slot_off: usize, out: &mut [f32]) -> Result<(), String> {
+        let bytes = out.len() * 4;
+        if y_slot_off + bytes > self.y_cap {
+            return Err("read_y_slot 越界".into());
+        }
+        unsafe {
+            ptr::copy_nonoverlapping(
+                self.host_base.add(self.y_off + y_slot_off) as *const f32,
+                out.as_mut_ptr(),
+                out.len(),
+            );
+        }
+        Ok(())
+    }
+}
+
+unsafe impl Send for RocmPrefillArena {}
+unsafe impl Sync for RocmPrefillArena {}
+
+impl Drop for RocmPrefillArena {
+    fn drop(&mut self) {
+        if !self.host_base.is_null() {
+            unsafe {
+                let _ = (self.hip_host_free)(self.host_base as *mut c_void);
+            }
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,avx512bw,avx512vl")]
+unsafe fn quantize_batch_f32_to_i8_block64_avx512(
+    x_f32: &[f32],
+    out_i8: &mut [i8],
+    out_scales: &mut [f32],
+) {
+    use std::arch::x86_64::*;
+    let abs_mask = _mm512_set1_epi32(0x7fff_ffff);
+    let vmin = _mm512_set1_ps(-127.0);
+    let vmax = _mm512_set1_ps(127.0);
+    let nblk = (x_f32.len() / 64).min(out_i8.len() / 64).min(out_scales.len());
+    for b in 0..nblk {
+        let sp = x_f32.as_ptr().add(b * 64);
+        let dp = out_i8.as_mut_ptr().add(b * 64);
+        let v0 = _mm512_loadu_ps(sp);
+        let v1 = _mm512_loadu_ps(sp.add(16));
+        let v2 = _mm512_loadu_ps(sp.add(32));
+        let v3 = _mm512_loadu_ps(sp.add(48));
+
+        let a0 = _mm512_castsi512_ps(_mm512_and_si512(_mm512_castps_si512(v0), abs_mask));
+        let a1 = _mm512_castsi512_ps(_mm512_and_si512(_mm512_castps_si512(v1), abs_mask));
+        let a2 = _mm512_castsi512_ps(_mm512_and_si512(_mm512_castps_si512(v2), abs_mask));
+        let a3 = _mm512_castsi512_ps(_mm512_and_si512(_mm512_castps_si512(v3), abs_mask));
+        let m01 = _mm512_max_ps(a0, a1);
+        let m23 = _mm512_max_ps(a2, a3);
+        let amax = _mm512_reduce_max_ps(_mm512_max_ps(m01, m23));
+        if amax > 1e-12 {
+            *out_scales.get_unchecked_mut(b) = amax * (1.0 / 127.0);
+            let inv = _mm512_set1_ps(127.0 / amax);
+            let q0 = _mm512_cvtps_epi32(_mm512_max_ps(_mm512_min_ps(_mm512_mul_ps(v0, inv), vmax), vmin));
+            let q1 = _mm512_cvtps_epi32(_mm512_max_ps(_mm512_min_ps(_mm512_mul_ps(v1, inv), vmax), vmin));
+            let q2 = _mm512_cvtps_epi32(_mm512_max_ps(_mm512_min_ps(_mm512_mul_ps(v2, inv), vmax), vmin));
+            let q3 = _mm512_cvtps_epi32(_mm512_max_ps(_mm512_min_ps(_mm512_mul_ps(v3, inv), vmax), vmin));
+            _mm_storeu_si128(dp as *mut __m128i, _mm512_cvtepi32_epi8(q0));
+            _mm_storeu_si128(dp.add(16) as *mut __m128i, _mm512_cvtepi32_epi8(q1));
+            _mm_storeu_si128(dp.add(32) as *mut __m128i, _mm512_cvtepi32_epi8(q2));
+            _mm_storeu_si128(dp.add(48) as *mut __m128i, _mm512_cvtepi32_epi8(q3));
+        } else {
+            *out_scales.get_unchecked_mut(b) = 0.0;
+            ptr::write_bytes(dp, 0, 64);
+        }
+    }
+}
+
+/// 将 `batch * in_cols` FP32 激活按 64 维分块量化为有符号 `i8`（匹配 RDNA 3.5 WMMA A 片段布局）
+pub fn quantize_batch_f32_to_i8_block64(x_f32: &[f32], out_i8: &mut [i8], out_scales: &mut [f32]) {
+    #[cfg(target_arch = "x86_64")]
+    if std::is_x86_feature_detected!("avx512f")
+        && std::is_x86_feature_detected!("avx512bw")
+        && std::is_x86_feature_detected!("avx512vl")
+    {
+        unsafe {
+            quantize_batch_f32_to_i8_block64_avx512(x_f32, out_i8, out_scales);
+        }
+        return;
+    }
+    for (blk_idx, (src, dst)) in x_f32
+        .chunks_exact(64)
+        .zip(out_i8.chunks_exact_mut(64))
+        .enumerate()
+    {
+        let mut amax = 0.0f32;
+        for &v in src {
+            let av = v.abs();
+            if av > amax {
+                amax = av;
+            }
+        }
+        let scale = if amax > 1e-12 { amax / 127.0 } else { 0.0 };
+        let inv = if amax > 1e-12 { 127.0 / amax } else { 0.0 };
+        out_scales[blk_idx] = scale;
+        for i in 0..64 {
+            dst[i] = (src[i] * inv).round().clamp(-127.0, 127.0) as i8;
+        }
+    }
+}
+
 impl Drop for RocmDriverContext {
     fn drop(&mut self) {
-        if !self.stream.is_null() {
-            unsafe {
+        unsafe {
+            if !self.stream.is_null() {
                 let _ = (self.hip_stream_destroy)(self.stream);
+                self.stream = ptr::null_mut();
+            }
+            if !self.module.is_null() {
+                if let Some(unload) = self.hip_module_unload {
+                    let _ = unload(self.module);
+                }
+                self.module = ptr::null_mut();
+            }
+            #[cfg(target_os = "windows")]
+            if !self.dll_handle.is_null() {
+                let _ = qwen4_hal_win32::FreeLibrary(self.dll_handle);
+                self.dll_handle = ptr::null_mut();
             }
         }
     }

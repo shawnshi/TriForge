@@ -135,9 +135,11 @@ mod imp {
     const FILE_MAP_READ: u32 = 0x0004;
     const ERROR_IO_PENDING: u32 = 997;
     const HIGH_PRIORITY_CLASS: u32 = 0x0000_0080;
-    const THREAD_PRIORITY_HIGHEST: i32 = 2;
+    const THREAD_PRIORITY_ABOVE_NORMAL: i32 = 1;
     const THREAD_PRIORITY_BELOW_NORMAL: i32 = -1;
     const QUOTA_LIMITS_HARDWS_MIN_ENABLE: u32 = 0x0000_0001;
+    const STATUS_END_OF_FILE: usize = 0xC000_0011;
+    const RELATION_PROCESSOR_CORE: u32 = 0;
 
     #[repr(C)]
     struct MEMORYSTATUSEX {
@@ -279,6 +281,12 @@ mod imp {
             dw_milliseconds: u32,
             f_alertable: i32,
         ) -> i32;
+        fn CancelIoEx(h_file: HANDLE, lp_overlapped: *mut OVERLAPPED) -> i32;
+        fn GetLogicalProcessorInformationEx(
+            relationship_type: u32,
+            buffer: *mut u8,
+            returned_length: *mut u32,
+        ) -> i32;
         fn CloseHandle(h_object: HANDLE) -> i32;
         fn GetLastError() -> u32;
         pub fn LoadLibraryW(lp_lib_file_name: *const u16) -> HMODULE;
@@ -393,13 +401,52 @@ mod imp {
         }
     }
 
-    /// 将当前计算工作线程硬绑定到指定逻辑核位掩码（例如 Ryzen AI 9 H 365 前 8 个逻辑线程 = 4 颗原生 Zen 5 P-Core）
+    /// 将当前计算工作线程绑定到指定逻辑核位掩码，并使用 ABOVE_NORMAL 避免 Priority 15 饥饿宿主 I/O 与 NPU 进程
     pub fn pin_current_thread_to_mask(affinity_mask: usize) -> bool {
         unsafe {
             let th = GetCurrentThread();
-            let _ = SetThreadPriority(th, THREAD_PRIORITY_HIGHEST);
+            let _ = SetThreadPriority(th, THREAD_PRIORITY_ABOVE_NORMAL);
             SetThreadAffinityMask(th, affinity_mask) != 0
         }
+    }
+
+    /// 通过 `GetLogicalProcessorInformationEx(RelationProcessorCore)` 探测物理核心拓扑，
+    /// 返回 `(efficiency_class, affinity_mask)`，按 `efficiency_class` 降序（Zen 5 大核优先、Zen 5c 次之）排列。
+    pub fn query_physical_core_masks() -> Vec<(u8, usize)> {
+        let mut len: u32 = 0;
+        unsafe {
+            let _ = GetLogicalProcessorInformationEx(RELATION_PROCESSOR_CORE, ptr::null_mut(), &mut len);
+        }
+        if len == 0 {
+            return Vec::new();
+        }
+        let mut buf = vec![0u8; len as usize];
+        let ok = unsafe {
+            GetLogicalProcessorInformationEx(RELATION_PROCESSOR_CORE, buf.as_mut_ptr(), &mut len)
+        };
+        if ok == 0 {
+            return Vec::new();
+        }
+        let mut cores = Vec::new();
+        let mut off = 0usize;
+        let total = (len as usize).min(buf.len());
+        while off + 40 <= total {
+            let rel = u32::from_ne_bytes(buf[off..off + 4].try_into().unwrap());
+            let size = u32::from_ne_bytes(buf[off + 4..off + 8].try_into().unwrap()) as usize;
+            if size == 0 || off + size > total {
+                break;
+            }
+            if rel == RELATION_PROCESSOR_CORE {
+                let eff_class = buf[off + 9];
+                let mask = usize::from_ne_bytes(buf[off + 32..off + 40].try_into().unwrap());
+                if mask != 0 {
+                    cores.push((eff_class, mask));
+                }
+            }
+            off += size;
+        }
+        cores.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+        cores
     }
 
     pub fn set_current_thread_below_normal_priority() -> bool {
@@ -582,10 +629,47 @@ mod imp {
     unsafe impl Send for DirectNvmeIocpReader {}
     unsafe impl Sync for DirectNvmeIocpReader {}
 
-    /// 已投递到 IOCP 队列但尚未收割的异步读批次（堆固定 OVERLAPPED 块，确保收割前内存地址不变）
+    /// 已投递到 IOCP 队列但尚未收割的异步读批次（堆固定 OVERLAPPED 块 + Drop 自动撤销排空，确保无 UAF）
     pub struct PendingIocpBatch {
         _overlapped: Box<[OVERLAPPED]>,
         pending: u32,
+        iocp: HANDLE,
+        files: Vec<HANDLE>,
+    }
+
+    impl Drop for PendingIocpBatch {
+        fn drop(&mut self) {
+            if self.pending > 0 && !self.iocp.is_null() {
+                unsafe {
+                    for &fh in &self.files {
+                        let _ = CancelIoEx(fh, ptr::null_mut());
+                    }
+                    let mut entry = OVERLAPPED_ENTRY {
+                        lp_completion_key: 0,
+                        lp_overlapped: ptr::null_mut(),
+                        internal: 0,
+                        dw_number_of_bytes_transferred: 0,
+                    };
+                    let mut drained = 0u32;
+                    while drained < self.pending {
+                        let mut got = 0u32;
+                        let ok = GetQueuedCompletionStatusEx(
+                            self.iocp,
+                            &mut entry,
+                            1,
+                            &mut got,
+                            2000,
+                            0,
+                        );
+                        if ok == 0 || got == 0 {
+                            break;
+                        }
+                        drained += got;
+                    }
+                }
+                self.pending = 0;
+            }
+        }
     }
 
     /// 可复用的零堆分配 IOCP 散列读工作区（`overlapped` 与 `entries` 仅在扩容时分配一次，
@@ -688,7 +772,17 @@ mod imp {
                 return Ok(PendingIocpBatch {
                     _overlapped: Vec::new().into_boxed_slice(),
                     pending: 0,
+                    iocp: ptr::null_mut(),
+                    files: Vec::new(),
                 });
+            }
+            for &(shard_idx, _) in requests {
+                if shard_idx >= self.files.len() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        format!("shard_idx {shard_idx} out of range ({})", self.files.len()),
+                    ));
+                }
             }
             assert!(
                 scratch.len() >= requests.len() * 4096,
@@ -722,11 +816,13 @@ mod imp {
                         if err == ERROR_IO_PENDING {
                             pending += 1;
                         } else {
-                            // 若中途失败，先收割已投递的 I/O 防止 OVERLAPPED 释放引发悬垂写
+                            // 若中途失败，先取消并排空已投递的 I/O 防止 OVERLAPPED 释放引发悬垂写
                             if pending > 0 {
                                 let _ = self.harvest_scatter_read(PendingIocpBatch {
                                     _overlapped: overlapped,
                                     pending,
+                                    iocp: self.iocp,
+                                    files: self.files.clone(),
                                 });
                             }
                             return Err(io::Error::from_raw_os_error(err as i32));
@@ -737,6 +833,8 @@ mod imp {
             Ok(PendingIocpBatch {
                 _overlapped: overlapped,
                 pending,
+                iocp: self.iocp,
+                files: self.files.clone(),
             })
         }
 
@@ -749,6 +847,14 @@ mod imp {
         ) -> io::Result<u32> {
             if requests.is_empty() {
                 return Ok(0);
+            }
+            for &(shard_idx, _) in requests {
+                if shard_idx >= self.files.len() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        format!("shard_idx {shard_idx} out of range ({})", self.files.len()),
+                    ));
+                }
             }
             assert!(
                 scratch.len() >= requests.len() * 4096,
@@ -803,7 +909,32 @@ mod imp {
             Ok(pending)
         }
 
-        /// 零堆分配异步阶段 2：复用 `IocpScatterWorkspace` 收割已投递的 IOCP 完成包
+        fn cancel_and_drain(&self, remaining: u32, entries: &mut [OVERLAPPED_ENTRY]) {
+            unsafe {
+                for &fh in &self.files {
+                    let _ = CancelIoEx(fh, ptr::null_mut());
+                }
+                let mut drained = 0u32;
+                while drained < remaining {
+                    let mut got = 0u32;
+                    let want = (remaining - drained).min(entries.len().max(1) as u32);
+                    let ok = GetQueuedCompletionStatusEx(
+                        self.iocp,
+                        entries.as_mut_ptr(),
+                        want,
+                        &mut got,
+                        2000,
+                        0,
+                    );
+                    if ok == 0 || got == 0 {
+                        break;
+                    }
+                    drained += got;
+                }
+            }
+        }
+
+        /// 零堆分配异步阶段 2：复用 `IocpScatterWorkspace` 收割并逐包校验 `NTSTATUS` 与传输字节数
         pub fn harvest_scatter_read_with_ws(
             &self,
             pending: u32,
@@ -822,6 +953,7 @@ mod imp {
             }
 
             let mut harvested = 0u32;
+            let mut first_err: Option<io::Error> = None;
             unsafe {
                 while harvested < pending {
                     let mut got = 0u32;
@@ -834,20 +966,45 @@ mod imp {
                         0,
                     );
                     if ok == 0 {
-                        return Err(io::Error::last_os_error());
+                        let err = io::Error::last_os_error();
+                        self.cancel_and_drain(pending - harvested, &mut ws.entries);
+                        return Err(err);
+                    }
+                    for e in &ws.entries[..got as usize] {
+                        let status = e.internal;
+                        let bytes = e.dw_number_of_bytes_transferred;
+                        if status == 0 && bytes > 0 {
+                            continue;
+                        }
+                        if status == STATUS_END_OF_FILE && bytes > 0 {
+                            // 分片末尾不足 4KiB 的尾扇区允许部分读取
+                            continue;
+                        }
+                        if first_err.is_none() {
+                            first_err = Some(io::Error::new(
+                                io::ErrorKind::Other,
+                                format!(
+                                    "IOCP async NVMe read failed: NTSTATUS=0x{status:08X}, bytes={bytes}"
+                                ),
+                            ));
+                        }
                     }
                     harvested += got;
                 }
             }
+            if let Some(e) = first_err {
+                return Err(e);
+            }
             Ok(())
         }
 
-        /// 异步阶段 2：在数据消费点（如 Layer-2 之前）收割已投递的 IOCP 完成包
-        pub fn harvest_scatter_read(&self, batch: PendingIocpBatch) -> io::Result<()> {
-            if batch.pending == 0 {
+        /// 异步阶段 2：在数据消费点（如 Layer-2 之前）收割并逐包校验 `NTSTATUS` 与传输字节数
+        pub fn harvest_scatter_read(&self, mut batch: PendingIocpBatch) -> io::Result<()> {
+            let pending = batch.pending;
+            if pending == 0 {
                 return Ok(());
             }
-            let mut entries: Vec<OVERLAPPED_ENTRY> = (0..batch.pending as usize)
+            let mut entries: Vec<OVERLAPPED_ENTRY> = (0..pending as usize)
                 .map(|_| OVERLAPPED_ENTRY {
                     lp_completion_key: 0,
                     lp_overlapped: ptr::null_mut(),
@@ -857,24 +1014,47 @@ mod imp {
                 .collect();
 
             let mut harvested = 0u32;
+            let mut first_err: Option<io::Error> = None;
             unsafe {
-                while harvested < batch.pending {
+                while harvested < pending {
                     let mut got = 0u32;
                     let ok = GetQueuedCompletionStatusEx(
                         self.iocp,
                         entries.as_mut_ptr(),
-                        batch.pending - harvested,
+                        pending - harvested,
                         &mut got,
                         5000,
                         0,
                     );
                     if ok == 0 {
-                        return Err(io::Error::last_os_error());
+                        let err = io::Error::last_os_error();
+                        self.cancel_and_drain(pending - harvested, &mut entries);
+                        batch.pending = 0;
+                        return Err(err);
+                    }
+                    for e in &entries[..got as usize] {
+                        let status = e.internal;
+                        let bytes = e.dw_number_of_bytes_transferred;
+                        if (status == 0 || status == STATUS_END_OF_FILE) && bytes > 0 {
+                            continue;
+                        }
+                        if first_err.is_none() {
+                            first_err = Some(io::Error::new(
+                                io::ErrorKind::Other,
+                                format!(
+                                    "IOCP async NVMe read failed: NTSTATUS=0x{status:08X}, bytes={bytes}"
+                                ),
+                            ));
+                        }
                     }
                     harvested += got;
                 }
             }
+            batch.pending = 0;
             drop(batch);
+            if let Some(e) = first_err {
+                return Err(e);
+            }
             Ok(())
         }
     }
@@ -946,6 +1126,10 @@ mod imp {
 
     pub fn pin_current_thread_to_mask(_affinity_mask: usize) -> bool {
         true
+    }
+
+    pub fn query_physical_core_masks() -> Vec<(u8, usize)> {
+        Vec::new()
     }
 
     pub fn set_current_thread_below_normal_priority() -> bool {
@@ -1067,10 +1251,39 @@ mod imp {
 pub use imp::{
     elevate_process_and_lock_working_set, init_console_capabilities, lock_memory_region,
     pin_current_thread_to_mask, prefetch_memory_ranges, query_memory_telemetry,
-    query_power_supply_telemetry, set_current_thread_below_normal_priority,
-    trim_process_working_set, unlock_memory_region, DirectNvmeIocpReader, IocpScatterWorkspace,
-    PendingIocpBatch, ReadOnlyMmap,
+    query_physical_core_masks, query_power_supply_telemetry,
+    set_current_thread_below_normal_priority, trim_process_working_set, unlock_memory_region,
+    DirectNvmeIocpReader, IocpScatterWorkspace, PendingIocpBatch, ReadOnlyMmap,
 };
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_query_physical_core_masks_sorted() {
+        let cores = query_physical_core_masks();
+        #[cfg(target_os = "windows")]
+        assert!(!cores.is_empty());
+        for w in cores.windows(2) {
+            assert!(w[0].0 >= w[1].0);
+        }
+    }
+
+    #[test]
+    fn test_iocp_shard_idx_bounds_check() {
+        let tmp = std::env::temp_dir().join(format!("triforge_iocp_ut_{}.bin", std::process::id()));
+        std::fs::write(&tmp, vec![0x42u8; 4096]).unwrap();
+        let reader = DirectNvmeIocpReader::open_shards(&[tmp.as_path()]).unwrap();
+        let mut buf = Aligned4KBuffer::new(4096).unwrap();
+        let err = reader.submit_scatter_read_4k_sectors(&[(5, 0)], &mut buf);
+        assert!(err.is_err());
+        let mut ws = IocpScatterWorkspace::new(4);
+        let err2 = reader.submit_scatter_read_4k_sectors_with_ws(&[(5, 0)], &mut buf, &mut ws);
+        assert!(err2.is_err());
+        let _ = std::fs::remove_file(&tmp);
+    }
+}
 
 #[cfg(target_os = "windows")]
 pub use imp::{FreeLibrary, GetProcAddress, LoadLibraryW, to_wide_null, HMODULE};

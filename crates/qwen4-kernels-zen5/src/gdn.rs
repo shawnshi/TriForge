@@ -238,15 +238,15 @@ unsafe fn finalize_gdn_head_output_avx512(
         let inv_v = _mm512_set1_ps(1.0f32 / ((sq_sum / 128.0f32) + rms_eps).sqrt());
         let np = nw.as_ptr();
         let mut j = 0usize;
+        let two = _mm512_set1_ps(2.0f32);
         if use_silu_gate {
             while j < 128 {
                 let r = _mm512_loadu_ps(rp.add(j));
                 let g = _mm512_loadu_ps(gp.add(j));
                 let w = _mm512_loadu_ps(np.add(j));
-                let sg = _mm512_div_ps(
-                    g,
-                    _mm512_add_ps(one, crate::simd_ops::fast_exp_avx512(_mm512_xor_ps(g, neg_zero))),
-                );
+                let d = _mm512_add_ps(one, crate::simd_ops::fast_exp_avx512(_mm512_xor_ps(g, neg_zero)));
+                let rc = _mm512_rcp14_ps(d);
+                let sg = _mm512_mul_ps(g, _mm512_mul_ps(rc, _mm512_fnmadd_ps(d, rc, two)));
                 _mm512_storeu_ps(op.add(j), _mm512_mul_ps(_mm512_mul_ps(_mm512_mul_ps(r, inv_v), w), sg));
                 j += 16;
             }
@@ -255,35 +255,34 @@ unsafe fn finalize_gdn_head_output_avx512(
                 let r = _mm512_loadu_ps(rp.add(j));
                 let g = _mm512_loadu_ps(gp.add(j));
                 let w = _mm512_loadu_ps(np.add(j));
-                let sig = _mm512_div_ps(
-                    one,
-                    _mm512_add_ps(one, crate::simd_ops::fast_exp_avx512(_mm512_xor_ps(g, neg_zero))),
-                );
+                let d = _mm512_add_ps(one, crate::simd_ops::fast_exp_avx512(_mm512_xor_ps(g, neg_zero)));
+                let rc = _mm512_rcp14_ps(d);
+                let sig = _mm512_mul_ps(rc, _mm512_fnmadd_ps(d, rc, two));
                 _mm512_storeu_ps(op.add(j), _mm512_mul_ps(_mm512_mul_ps(_mm512_mul_ps(r, inv_v), w), sig));
                 j += 16;
             }
         }
     } else if use_silu_gate {
+        let two = _mm512_set1_ps(2.0f32);
         let mut j = 0usize;
         while j < 128 {
             let r = _mm512_loadu_ps(rp.add(j));
             let g = _mm512_loadu_ps(gp.add(j));
-            let sg = _mm512_div_ps(
-                g,
-                _mm512_add_ps(one, crate::simd_ops::fast_exp_avx512(_mm512_xor_ps(g, neg_zero))),
-            );
+            let d = _mm512_add_ps(one, crate::simd_ops::fast_exp_avx512(_mm512_xor_ps(g, neg_zero)));
+            let rc = _mm512_rcp14_ps(d);
+            let sg = _mm512_mul_ps(g, _mm512_mul_ps(rc, _mm512_fnmadd_ps(d, rc, two)));
             _mm512_storeu_ps(op.add(j), _mm512_mul_ps(r, sg));
             j += 16;
         }
     } else {
+        let two = _mm512_set1_ps(2.0f32);
         let mut j = 0usize;
         while j < 128 {
             let r = _mm512_loadu_ps(rp.add(j));
             let g = _mm512_loadu_ps(gp.add(j));
-            let sig = _mm512_div_ps(
-                one,
-                _mm512_add_ps(one, crate::simd_ops::fast_exp_avx512(_mm512_xor_ps(g, neg_zero))),
-            );
+            let d = _mm512_add_ps(one, crate::simd_ops::fast_exp_avx512(_mm512_xor_ps(g, neg_zero)));
+            let rc = _mm512_rcp14_ps(d);
+            let sig = _mm512_mul_ps(rc, _mm512_fnmadd_ps(d, rc, two));
             _mm512_storeu_ps(op.add(j), _mm512_mul_ps(r, sig));
             j += 16;
         }

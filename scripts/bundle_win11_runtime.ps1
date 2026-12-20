@@ -40,7 +40,7 @@ if (-not $SkipRocm) {
     $Hipcc = Find-HipccExe
     if ($Hipcc -and ((-not (Test-Path $HsacoKernels)) -or ((Get-Item $HipSrc).LastWriteTime -gt (Get-Item $HsacoKernels).LastWriteTime))) {
         Write-Host "检测到 hipcc: $Hipcc，正在编译 gfx1150_qwen4.hsaco ..." -ForegroundColor Green
-        & $Hipcc --genco --offload-arch=gfx1150 -O3 -ffast-math $HipSrc -o $HsacoKernels
+        & $Hipcc --genco --offload-arch=gfx1150 -O3 $HipSrc -o $HsacoKernels
         if ($LASTEXITCODE -ne 0) {
             throw "hipcc 编译失败 (退出码: $LASTEXITCODE)"
         }
@@ -52,15 +52,15 @@ if (-not $SkipRocm) {
         Write-Host "  [警告] 未找到 $HsacoKernels 且未检测到 hipcc，跳过 HSACO 复制。" -ForegroundColor Yellow
     }
 
-    $HipDllCandidates = @()
-    $HipDllCandidates += Get-ChildItem "C:\Program Files\AMD\ROCm\*\bin\amdhip64_7.dll" -ErrorAction SilentlyContinue |
-        Sort-Object FullName -Descending |
-        Select-Object -ExpandProperty FullName
-    $HipDllCandidates += @(
+    $HipDllCandidates = @(
         "C:\Windows\System32\amdhip64_7.dll",
+        "C:\Windows\System32\amdhip64_10.dll",
         "C:\Windows\System32\amdhip64_6.dll",
         "C:\Windows\System32\amdhip64.dll"
     )
+    $HipDllCandidates += Get-ChildItem "C:\Program Files\AMD\ROCm\*\bin\amdhip64_7.dll" -ErrorAction SilentlyContinue |
+        Sort-Object FullName -Descending |
+        Select-Object -ExpandProperty FullName
     $HipDllSrc = $HipDllCandidates | Where-Object { $_ -and (Test-Path $_) } | Select-Object -First 1
     if ($HipDllSrc) {
         $dllName = Split-Path $HipDllSrc -Leaf

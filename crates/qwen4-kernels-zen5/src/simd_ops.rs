@@ -342,8 +342,11 @@ unsafe fn causal_conv1d_silu_soa_avx512(
         _mm512_storeu_ps(s0p.add(c), h1);
         _mm512_storeu_ps(s1p.add(c), h2);
         _mm512_storeu_ps(s2p.add(c), cur);
+        let two = _mm512_set1_ps(2.0f32);
         let denom = _mm512_add_ps(one, fast_exp_avx512(_mm512_xor_ps(acc, neg_zero)));
-        _mm512_storeu_ps(xp.add(c), _mm512_div_ps(acc, denom));
+        let r = _mm512_rcp14_ps(denom);
+        let inv_d = _mm512_mul_ps(r, _mm512_fnmadd_ps(denom, r, two));
+        _mm512_storeu_ps(xp.add(c), _mm512_mul_ps(acc, inv_d));
         c += 16;
     }
     while c < channels {
@@ -683,13 +686,16 @@ unsafe fn silu_scale_inplace_avx512(v: &mut [f32], scale: f32) {
     let vp = v.as_mut_ptr();
     let sc_v = _mm512_set1_ps(scale);
     let one = _mm512_set1_ps(1.0f32);
+    let two = _mm512_set1_ps(2.0f32);
     let neg_zero = _mm512_set1_ps(-0.0f32);
 
     let mut i = 0usize;
     while i + 16 <= n {
         let x = _mm512_mul_ps(_mm512_loadu_ps(vp.add(i)), sc_v);
         let denom = _mm512_add_ps(one, fast_exp_avx512(_mm512_xor_ps(x, neg_zero)));
-        _mm512_storeu_ps(vp.add(i), _mm512_div_ps(x, denom));
+        let r = _mm512_rcp14_ps(denom);
+        let inv_d = _mm512_mul_ps(r, _mm512_fnmadd_ps(denom, r, two));
+        _mm512_storeu_ps(vp.add(i), _mm512_mul_ps(x, inv_d));
         i += 16;
     }
     while i < n {
@@ -708,13 +714,17 @@ unsafe fn swiglu_avx512(gate: &[f32], up: &[f32], out: &mut [f32]) {
     let up_p = up.as_ptr();
     let op = out.as_mut_ptr();
     let one = _mm512_set1_ps(1.0f32);
+    let two = _mm512_set1_ps(2.0f32);
     let neg_zero = _mm512_set1_ps(-0.0f32);
 
     let mut i = 0usize;
     while i + 16 <= n {
         let gv = _mm512_loadu_ps(gp.add(i));
         let uv = _mm512_loadu_ps(up_p.add(i));
-        let sig_g = _mm512_div_ps(gv, _mm512_add_ps(one, fast_exp_avx512(_mm512_xor_ps(gv, neg_zero))));
+        let denom = _mm512_add_ps(one, fast_exp_avx512(_mm512_xor_ps(gv, neg_zero)));
+        let r = _mm512_rcp14_ps(denom);
+        let inv_d = _mm512_mul_ps(r, _mm512_fnmadd_ps(denom, r, two));
+        let sig_g = _mm512_mul_ps(gv, inv_d);
         _mm512_storeu_ps(op.add(i), _mm512_mul_ps(sig_g, uv));
         i += 16;
     }

@@ -132,6 +132,8 @@ struct HealthResponse<'a> {
     primary_model: &'a str,
     safetensors_loaded: bool,
     rocm_gfx1150_active: bool,
+    rocm_kernel_dispatches: u64,
+    silicon_route: &'a str,
     avx512_bf16: bool,
     xdna2_npu_policy: &'a str,
     xdna2_flm_sidecar_live: bool,
@@ -151,6 +153,8 @@ impl<'a> ToJson for HealthResponse<'a> {
             "primary_model": self.primary_model,
             "safetensors_loaded": self.safetensors_loaded,
             "rocm_gfx1150_active": self.rocm_gfx1150_active,
+            "rocm_kernel_dispatches": self.rocm_kernel_dispatches,
+            "silicon_route": self.silicon_route,
             "avx512_bf16": self.avx512_bf16,
             "xdna2_npu_policy": self.xdna2_npu_policy,
             "xdna2_flm_sidecar_live": self.xdna2_flm_sidecar_live,
@@ -197,7 +201,7 @@ pub fn serve_openai_http(
     );
 
     println!(
-        "[TriForge 三硅裸金属服务就绪 v2.1.2]\n  OpenAI API : http://{host}:{bound_port}/v1\n  Web 控制台 : http://{host}:{bound_port}/ui"
+        "[TriForge 三硅裸金属服务就绪 v2.1.3]\n  OpenAI API : http://{host}:{bound_port}/v1\n  Web 控制台 : http://{host}:{bound_port}/ui"
     );
     if open_ui_on_ready {
         open_browser_url(&format!("http://{host}:{bound_port}/ui"));
@@ -359,7 +363,7 @@ fn handle_connection(
             handle_admin_get_state(&mut stream, &engine, &scheduler, &ctrl)
         }
         ("POST", "/foundry/admin/models") => {
-            handle_admin_post_models(&mut stream, &body_bytes, &engine, &scheduler)
+            handle_admin_post_models(&mut stream, &body_bytes, &engine, &scheduler, &ctrl)
         }
         ("POST", "/foundry/admin/service") => {
             handle_admin_post_service(&mut stream, &body_bytes, &engine, &scheduler, &ctrl)
@@ -369,20 +373,22 @@ fn handle_connection(
             handle_admin_post_cli(&mut stream, &body_bytes, &engine, &scheduler, &ctrl)
         }
         ("GET", "/health") | ("GET", "/v1/hardware") => {
-            let (st_loaded, rocm_active, avx512_bf16, moe_warm, moe_total, moe_done) =
+            let (st_loaded, rocm_active, rocm_dispatches, silicon_route, avx512_bf16, moe_warm, moe_total, moe_done) =
                 match engine.try_lock() {
                     Ok(g) => {
                         let (w, t, d) = g.bg_moe_prefetch_stats();
                         (
                             g.safetensors.is_some(),
-                            g.rocm.is_some(),
+                            g.rocm_prefill_active,
+                            g.rocm_kernel_dispatches,
+                            g.active_silicon_route_label(),
                             g.isa.avx512bf16,
                             w,
                             t,
                             d,
                         )
                     }
-                    Err(_) => (false, false, false, 0, 0, false),
+                    Err(_) => (false, false, 0, "zen5-avx512", false, 0, 0, false),
                 };
             let (policy_str, flm_client_opt) = match scheduler.try_lock() {
                 Ok(s_guard) => (
@@ -401,11 +407,13 @@ fn handle_connection(
                 .unwrap_or(27.8);
             let payload = qwen4_json::to_string(&HealthResponse {
                 status: "ok",
-                runtime: "triforge-rust-hyperengine-v2.1.2-zero-deps",
+                runtime: "triforge-rust-hyperengine-v2.1.3-zero-deps",
                 bound_port: ctrl.bound_port,
                 primary_model: "unsloth/Qwen4-35B-A3B-unsloth-bnb-4bit",
                 safetensors_loaded: st_loaded,
                 rocm_gfx1150_active: rocm_active,
+                rocm_kernel_dispatches: rocm_dispatches,
+                silicon_route,
                 avx512_bf16,
                 xdna2_npu_policy: policy_str,
                 xdna2_flm_sidecar_live: npu_live,
@@ -419,6 +427,10 @@ fn handle_connection(
         }
         ("GET", "/v1/models") => {
             let cfg = load_config();
+            let main_owner = engine
+                .try_lock()
+                .map(|g| g.active_silicon_route_label())
+                .unwrap_or("zen5-avx512");
             let mut models: Vec<Value> = cfg
                 .loaded_models
                 .iter()
@@ -429,7 +441,7 @@ fn handle_connection(
                     {
                         "amd-xdna2-fastflowlm-q4nx"
                     } else {
-                        "zen5-avx512+gfx1150"
+                        main_owner
                     };
                     json!({
                         "id": id,
@@ -636,6 +648,7 @@ fn execute_model_load(
     explicit_model_dir: Option<&str>,
     engine: &Arc<Mutex<Qwen4BareMetalEngine>>,
     scheduler: &Arc<Mutex<TriSiliconScheduler>>,
+    ctrl: &DaemonControlShared,
 ) -> Result<Value, (u16, String)> {
     let mut cfg = load_config();
     let usable_gib = query_memory_telemetry()
@@ -821,6 +834,9 @@ fn execute_model_load(
         {
             cfg.loaded_models.push(spec.id.to_string());
         }
+        ctrl.last_npu_activity_unix_sec
+            .store(now_unix_secs(), Ordering::Relaxed);
+        ctrl.npu_auto_reclaimed.store(false, Ordering::Relaxed);
         let _ = save_config(&cfg);
         append_daemon_log(
             "INFO",
@@ -894,6 +910,9 @@ fn execute_model_load(
         {
             cfg.loaded_models.push(served_id.clone());
         }
+        ctrl.last_npu_activity_unix_sec
+            .store(now_unix_secs(), Ordering::Relaxed);
+        ctrl.npu_auto_reclaimed.store(false, Ordering::Relaxed);
         let _ = save_config(&cfg);
         append_daemon_log("INFO", "hyperengine::npu", &reason);
         return Ok(json!({
@@ -1005,6 +1024,7 @@ fn handle_admin_post_models(
     body_bytes: &[u8],
     engine: &Arc<Mutex<Qwen4BareMetalEngine>>,
     scheduler: &Arc<Mutex<TriSiliconScheduler>>,
+    ctrl: &DaemonControlShared,
 ) -> std::io::Result<()> {
     let payload: Value =
         qwen4_json::parse_slice(body_bytes).unwrap_or_else(|_| json!({}));
@@ -1020,7 +1040,7 @@ fn handle_admin_post_models(
     let mut cfg = load_config();
 
     match action {
-        "load" => match execute_model_load(model_q, model_dir_q, engine, scheduler) {
+        "load" => match execute_model_load(model_q, model_dir_q, engine, scheduler, ctrl) {
             Ok(out) => write_json(stream, 200, &out.to_string()),
             Err((code, err)) => {
                 let msg = json!({"ok": false, "error": err}).to_string();
@@ -1207,6 +1227,9 @@ fn handle_admin_post_service(
                             }
                         }
                         if let Some((client, v_reason)) = pending_npu_wait {
+                            ctrl.last_npu_activity_unix_sec
+                                .store(now_unix_secs(), Ordering::Relaxed);
+                            ctrl.npu_auto_reclaimed.store(false, Ordering::Relaxed);
                             if client.wait_until_ready(std::time::Duration::from_secs(25)) {
                                 mount_msg = Some(format!(
                                     "成功单独热挂载本地 XDNA 2 NPU Q4NX 模型 {} ({}) -> {}",
@@ -1390,7 +1413,7 @@ fn handle_admin_post_cli(
             let mut eg = engine.lock().unwrap();
             let rep = eg.run_10x_comparison_benchmark(16);
             format!(
-                "[TriForge HyperEngine v2.1.2 实机硅片压测 — PID {}]
+                "[TriForge HyperEngine v2.1.3 实机硅片压测 — PID {}]
 {}",
                 ctrl.pid,
                 qwen4_json::to_string_pretty(&rep)
@@ -1513,7 +1536,7 @@ Idle Timeout : {} minutes",
             let target = positional_target
                 .or(model_dir_flag)
                 .unwrap_or("qwen3.5-4b-npu");
-            match execute_model_load(target, model_dir_flag, engine, scheduler) {
+            match execute_model_load(target, model_dir_flag, engine, scheduler, ctrl) {
                 Ok(v) => format!(
                     "[OK] 已加载 `{}` | flm_sidecar_live={} | {}",
                     v.get_string("served_model_id", target),
@@ -1568,7 +1591,7 @@ Idle Timeout : {} minutes",
                 cfg.npu_model.as_str()
             };
             let target = positional_target.or(model_dir_flag).unwrap_or(fallback_npu);
-            match execute_model_load(target, model_dir_flag, engine, scheduler) {
+            match execute_model_load(target, model_dir_flag, engine, scheduler, ctrl) {
                 Ok(v) => format!(
                     "[OK] XDNA 2 NPU 已加载 `{}` | flm_sidecar_live={} | {}",
                     v.get_string("served_model_id", target),
@@ -1647,7 +1670,7 @@ Idle Timeout : {} minutes",
             };
             let (main_g, npu_g) = compute_loaded_memory(&cfg.loaded_models);
             format!(
-                "[TriForge v2.1.2 Live Silicon Telemetry · PID {}]
+                "[TriForge v2.1.3 Live Silicon Telemetry · PID {}]
 Win32 Memory : {:.2} GiB Usable | {:.2} GiB Available | Battery={} ({}%)
 Active Budget: Main={:.2} GiB (Safetensors Mounted={}) + NPU={:.2} GiB / {:.2} GiB Cap
 Zen 5 CPUID  : {}
@@ -1948,9 +1971,16 @@ fn handle_chat_completion(
 
     // 分支 B: NPU 辅助上下文压缩预处理 -> 35B 主引擎深度推演
     if let SiliconTarget::NpuPrepassThenMain35B { ref flm_model_tag } = decision.target {
+        ctrl.last_npu_activity_unix_sec
+            .store(now_unix_secs(), Ordering::Relaxed);
+        let prepass_model = if !served_npu_model_id.is_empty() {
+            served_npu_model_id.as_str()
+        } else {
+            flm_model_tag.as_str()
+        };
         if let Some(ref flm_cli) = flm_client_opt {
             let prepass_req = json!({
-                "model": flm_model_tag,
+                "model": prepass_model,
                 "messages": [
                     {"role": "system", "content": "提炼以下用户输入的核心约束、关键数字与待解目标，不超过150字。"},
                     {"role": "user", "content": combined_user_text}
@@ -1959,7 +1989,7 @@ fn handle_chat_completion(
                 "temperature": 0.2
             });
             if let Ok(Some(pre_resp)) =
-                flm_cli.proxy_chat_completions(prepass_req, Some(flm_model_tag), false, |_| Ok(()))
+                flm_cli.proxy_chat_completions(prepass_req, Some(prepass_model), false, |_| Ok(()))
             {
                 if let Ok(v) = qwen4_json::parse_str(&pre_resp) {
                     if let Some(summary) =
@@ -1986,8 +2016,9 @@ fn handle_chat_completion(
         .unwrap_or_else(|| "unsloth/Qwen4-35B-A3B-unsloth-bnb-4bit".to_string());
 
     let max_gen_tokens = req.max_tokens.unwrap_or(2048).clamp(1, 8192);
-    let (raw_output, prompt_tok_actual, comp_tok_actual, est_tps, tel_opt) = {
+    let (raw_output, prompt_tok_actual, comp_tok_actual, est_tps, tel_opt, active_silicon_route) = {
         let mut guard = engine.lock().unwrap();
+        let active_route = guard.active_silicon_route_label();
         if guard.bound.is_some() {
             let bpe_opt = guard.cached_bpe.clone().or_else(|| {
                 guard
@@ -2038,9 +2069,10 @@ fn handle_chat_completion(
             if req.stream {
                 let created_ts = now_unix_secs();
                 let stream_id = format!("chatcmpl-bm-{created_ts}");
-                stream.write_all(
-                    b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream; charset=utf-8\r\nAccess-Control-Allow-Origin: *\r\nCache-Control: no-cache\r\nX-Silicon-Route: zen5-avx512+gfx1150-hip\r\nConnection: close\r\n\r\n",
-                )?;
+                let sse_hdr = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream; charset=utf-8\r\nAccess-Control-Allow-Origin: *\r\nCache-Control: no-cache\r\nX-Silicon-Route: {active_route}\r\nConnection: close\r\n\r\n"
+                );
+                stream.write_all(sse_hdr.as_bytes())?;
                 stream.flush()?;
 
                 let mut parser = Qwen4ThinkingParser::new(effort);
@@ -2127,6 +2159,8 @@ fn handle_chat_completion(
                                 decode_mhc_ms: 0.0,
                                 decode_moe_ms: 0.0,
                                 decode_ple_ms: 0.0,
+                                rocm_prefill_active: guard.rocm_prefill_active,
+                                rocm_kernel_dispatches: 0,
                             },
                         )
                     });
@@ -2211,6 +2245,8 @@ fn handle_chat_completion(
                             decode_mhc_ms: 0.0,
                             decode_moe_ms: 0.0,
                             decode_ple_ms: 0.0,
+                            rocm_prefill_active: guard.rocm_prefill_active,
+                            rocm_kernel_dispatches: 0,
                         },
                     )
                 });
@@ -2225,7 +2261,7 @@ fn handle_chat_completion(
                 )
                 .into_owned()
             };
-            (decoded, p_tok, c_tok, tps, Some(tel))
+            (decoded, p_tok, c_tok, tps, Some(tel), active_route)
         } else {
             let tel = guard.run_hardware_microbenchmark(4);
             let diag_detail = if let Some(ref npu_err) = npu_unavailable_reason {
@@ -2253,7 +2289,7 @@ fn handle_chat_completion(
                 )
             };
             let est_p = formatted_prompt.len() / 4;
-            (msg, est_p, 32, tel.decode_tok_per_sec, None)
+            (msg, est_p, 32, tel.decode_tok_per_sec, None, active_route)
         }
     };
 
@@ -2298,6 +2334,8 @@ fn handle_chat_completion(
         m.insert("decode_mhc_ms".into(), r2(t.decode_mhc_ms));
         m.insert("decode_moe_ms".into(), r2(t.decode_moe_ms));
         m.insert("decode_ple_ms".into(), r2(t.decode_ple_ms));
+        m.insert("rocm_prefill_active".into(), Value::Bool(t.rocm_prefill_active));
+        m.insert("rocm_kernel_dispatches".into(), Value::Int(t.rocm_kernel_dispatches as i64));
         Value::Object(m)
     });
 
@@ -2312,7 +2350,7 @@ fn handle_chat_completion(
             "object": "chat.completion",
             "created": now_ts,
             "model": model_name,
-            "silicon_route": "zen5-avx512+gfx1150-hip",
+            "silicon_route": active_silicon_route,
             "route_rationale": decision.rationale,
             "choices": [{
                 "index": 0,
@@ -2339,14 +2377,15 @@ fn handle_chat_completion(
             stream,
             200,
             &resp.to_string(),
-            "zen5-avx512+gfx1150-hip",
+            active_silicon_route,
             &decision.rationale,
         );
     }
 
-    stream.write_all(
-        b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream; charset=utf-8\r\nAccess-Control-Allow-Origin: *\r\nCache-Control: no-cache\r\nX-Silicon-Route: zen5-avx512+gfx1150-hip\r\nConnection: close\r\n\r\n",
-    )?;
+    let sse_hdr = format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream; charset=utf-8\r\nAccess-Control-Allow-Origin: *\r\nCache-Control: no-cache\r\nX-Silicon-Route: {active_silicon_route}\r\nConnection: close\r\n\r\n"
+    );
+    stream.write_all(sse_hdr.as_bytes())?;
     if !full_reasoning.is_empty() {
         let chunk_r = json!({
             "id": format!("chatcmpl-bm-{now_ts}"),

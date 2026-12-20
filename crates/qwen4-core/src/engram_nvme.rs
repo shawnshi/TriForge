@@ -18,7 +18,7 @@ use crate::safetensors::{MultiShardSafetensors, TensorDtype};
 use crate::tokenizer::QWEN4_EOS_TOKEN_ID;
 
 const PLE_ROW_DIM: usize = 128;
-const SECTOR_DEDUP_CAP: usize = 4096; // power-of-2; holds up to 2x MAX_SPAN_BATCH * 16 * 2 sectors at <25% load
+const SECTOR_DEDUP_CAP: usize = 16384; // power-of-2; holds up to 2x MAX_SPAN_BATCH(128) * 16 * 2 sectors at <=25% load
 
 #[derive(Clone, Copy)]
 struct EngramShardDescriptor {
@@ -405,15 +405,15 @@ impl AsyncNvmeEngramEngine {
                 }
             }
 
-            let out_tok = &mut out_ple_batch[m.token_idx * h_dim..(m.token_idx + 1) * h_dim];
-            let dst = &mut out_tok[m.head * PLE_ROW_DIM..(m.head + 1) * PLE_ROW_DIM];
-            dst.copy_from_slice(&decoded);
-
-            // 读写严格使用同一个 slot_idx，确保热行缓存命中率生效（BF16 紧凑存储，容量翻倍）
+            // 读写严格使用同一个 slot_idx，且冷读与热缓存统一经 BF16 舍入输出，保证冷/热逐 bit 一致
             let mut packed_bf16 = [0u16; PLE_ROW_DIM];
             for i in 0..PLE_ROW_DIM {
                 packed_bf16[i] = f32_to_bf16(decoded[i]);
+                decoded[i] = bf16_to_f32(packed_bf16[i]);
             }
+            let out_tok = &mut out_ple_batch[m.token_idx * h_dim..(m.token_idx + 1) * h_dim];
+            let dst = &mut out_tok[m.head * PLE_ROW_DIM..(m.head + 1) * PLE_ROW_DIM];
+            dst.copy_from_slice(&decoded);
             self.cache[m.slot_idx] = CacheSlot {
                 key: m.cache_key,
                 values_bf16: packed_bf16,
@@ -649,5 +649,78 @@ mod tests {
         assert_eq!(extract_engram_shard_index(&keys[0]), Some(0));
         assert_eq!(extract_engram_shard_index(&keys[1]), Some(2));
         assert_eq!(extract_engram_shard_index(&keys[2]), Some(10));
+    }
+
+    #[test]
+    fn test_engram_cold_miss_equals_warm_cache_hit_bit_exact() {
+        let tmp = std::env::temp_dir().join(format!(
+            "triforge_engram_bf16_parity_{}.bin",
+            std::process::id()
+        ));
+        let num_rows = 8usize;
+        let mut raw = vec![0u8; num_rows * PLE_ROW_DIM];
+        // Choose non-BF16-exact FP8 values so cold FP32 vs BF16 roundtrip would differ without fix
+        for (i, b) in raw.iter_mut().enumerate() {
+            *b = match i % 5 {
+                0 => 0x3b,
+                1 => 0x41,
+                2 => 0xbf,
+                3 => 0x2d,
+                _ => 0x55,
+            };
+        }
+        std::fs::write(&tmp, &raw).expect("write temp shard");
+        let desc = EngramShardDescriptor {
+            nvme_file_idx: 0,
+            base_byte_offset: 0,
+            num_rows,
+            dtype: TensorDtype::F8E4M3,
+            row_bytes: PLE_ROW_DIM,
+        };
+        let reader = DirectNvmeIocpReader::open_shards(&[&tmp]).expect("open iocp");
+        let iocp_ws = IocpScatterWorkspace::new(64);
+        let scratch_4k = Aligned4KBuffer::new(64 * 4096).expect("alloc 4k");
+        let mut eng = AsyncNvmeEngramEngine {
+            reader,
+            shards: vec![desc],
+            rows_per_shard: num_rows,
+            total_heads: 2,
+            head_offsets: vec![0, 0],
+            head_vocab_sizes: vec![num_rows as u64, num_rows as u64],
+            layer_multipliers: vec![],
+            weight_scale: 1.0 / 3.0,
+            cache: vec![CacheSlot { key: u64::MAX, values_bf16: [0; PLE_ROW_DIM] }; 128],
+            cache_mask: 127,
+            scratch_4k,
+            iocp_ws,
+            scratch_misses: Vec::with_capacity(8),
+            scratch_sector_reqs: Vec::with_capacity(16),
+            dedup_keys: vec![0u64; SECTOR_DEDUP_CAP],
+            dedup_vals: vec![0u32; SECTOR_DEDUP_CAP],
+            dedup_gens: vec![0u32; SECTOR_DEDUP_CAP],
+            dedup_gen: 0,
+            cache_hits: 0,
+            nvme_fetches: 0,
+            dedup_saved_reads: 0,
+        };
+        let hist = [10u32, 20, 30];
+        let mut out_cold = vec![0.0f32; 2 * PLE_ROW_DIM];
+        let pend1 = eng.begin_prefetch_batch(&hist, 1, &mut out_cold).unwrap();
+        assert_eq!(eng.cache_hits, 0);
+        eng.finish_prefetch_batch(pend1, &mut out_cold).unwrap();
+
+        let mut out_warm = vec![0.0f32; 2 * PLE_ROW_DIM];
+        let pend2 = eng.begin_prefetch_batch(&hist, 1, &mut out_warm).unwrap();
+        assert_eq!(eng.cache_hits, 2);
+        eng.finish_prefetch_batch(pend2, &mut out_warm).unwrap();
+
+        for (i, (&c, &w)) in out_cold.iter().zip(&out_warm).enumerate() {
+            assert_eq!(
+                c.to_bits(),
+                w.to_bits(),
+                "PLE mismatch at idx={i}: cold={c} warm={w}"
+            );
+        }
+        let _ = std::fs::remove_file(&tmp);
     }
 }

@@ -41,13 +41,15 @@ pub(crate) const K_NF4_U8_LUT64: AlignedU8Lut64 = AlignedU8Lut64([
     1, 40, 61, 78, 92, 105, 116, 128, 138, 148, 159, 171, 184, 199, 220, 255,
 ]);
 
-/// 64 字节缓存行对齐的奇偶重排 `INT8` 量化激活块（对应 1 个 `blocksize=64` NF4/Q4/Q8 块）
-#[repr(C, align(64))]
+/// 紧凑 72 字节（原 128 字节，削减 44% 填充）的奇偶重排 `INT8` 量化激活块
+#[repr(C, align(8))]
 #[derive(Clone, Copy)]
 pub struct QuantActBlock64 {
     /// `[0..32]` 存偶数列 `clamp(round(x[2*i]/scale), -127, 127)`，`[32..64]` 存奇数列
     pub q_i8: [i8; 64],
     pub scale: f32,
+    /// 预计算标量偏置 `-128.0 * scale * sum(q_i8)`，消除内循环全部 `neg_x_bias` VNNI 重复计算
+    pub neg128_sum_scale: f32,
 }
 
 impl Default for QuantActBlock64 {
@@ -55,6 +57,7 @@ impl Default for QuantActBlock64 {
         Self {
             q_i8: [0i8; 64],
             scale: 0.0,
+            neg128_sum_scale: 0.0,
         }
     }
 }
@@ -93,12 +96,15 @@ fn quantize_activations_even_odd_scalar(
         let inv = 127.0 / amax;
         let dst = &mut out_blocks[b];
         dst.scale = scale;
+        let mut q_sum = 0i32;
         for i in 0..32 {
-            let qe = (xb[2 * i] * inv).round() as i32;
-            let qo = (xb[2 * i + 1] * inv).round() as i32;
-            dst.q_i8[i] = qe.clamp(-127, 127) as i8;
-            dst.q_i8[32 + i] = qo.clamp(-127, 127) as i8;
+            let qe = ((xb[2 * i] * inv).round() as i32).clamp(-127, 127);
+            let qo = ((xb[2 * i + 1] * inv).round() as i32).clamp(-127, 127);
+            dst.q_i8[i] = qe as i8;
+            dst.q_i8[32 + i] = qo as i8;
+            q_sum += qe + qo;
         }
+        dst.neg128_sum_scale = -128.0f32 * (q_sum as f32) * scale;
     }
 }
 
@@ -135,7 +141,8 @@ unsafe fn quantize_activations_even_odd_avx512(
         let amax = _mm512_reduce_max_ps(_mm512_max_ps(m01, m23)).max(1e-8f32);
 
         let dst = out_blocks.get_unchecked_mut(b);
-        dst.scale = amax / 127.0f32;
+        let scale = amax / 127.0f32;
+        dst.scale = scale;
         let inv_v = _mm512_set1_ps(127.0f32 / amax);
 
         let e0 = _mm512_permutex2var_ps(x0, even_idx, x1);
@@ -143,10 +150,12 @@ unsafe fn quantize_activations_even_odd_avx512(
         let o0 = _mm512_permutex2var_ps(x0, odd_idx, x1);
         let o1 = _mm512_permutex2var_ps(x2, odd_idx, x3);
 
+        let mut sum_i32 = _mm512_setzero_si512();
         macro_rules! cvt_store_16 {
             ($fv:expr, $off:expr) => {{
                 let q = _mm512_cvtps_epi32(_mm512_mul_ps($fv, inv_v));
                 let clamped = _mm512_min_epi32(_mm512_max_epi32(q, min_127), max_127);
+                sum_i32 = _mm512_add_epi32(sum_i32, clamped);
                 let packed = _mm512_cvtsepi32_epi8(clamped);
                 _mm_storeu_si128(dst.q_i8.as_mut_ptr().add($off) as *mut __m128i, packed);
             }};
@@ -156,6 +165,8 @@ unsafe fn quantize_activations_even_odd_avx512(
         cvt_store_16!(e1, 16);
         cvt_store_16!(o0, 32);
         cvt_store_16!(o1, 48);
+        let q_sum = _mm512_reduce_add_epi32(sum_i32);
+        dst.neg128_sum_scale = -128.0f32 * (q_sum as f32) * scale;
     }
 }
 
@@ -209,6 +220,7 @@ pub fn nf4_w4a8_batched_gemm(
     let use_vbmi_vnni = std::is_x86_feature_detected!("avx512vbmi")
         && std::is_x86_feature_detected!("avx512vnni")
         && std::is_x86_feature_detected!("avx512bw")
+        && std::is_x86_feature_detected!("avx512vl")
         && view.blocksize == 64;
     #[cfg(not(target_arch = "x86_64"))]
     let use_vbmi_vnni = false;
@@ -216,7 +228,8 @@ pub fn nf4_w4a8_batched_gemm(
     let out_rows = view.out_rows;
     let y_addr = y_batch.as_mut_ptr() as usize;
 
-    pool.parallel_for(out_rows, move |r_start, r_end| {
+    let min_chunk = 32usize.min(out_rows).max(1);
+    pool.parallel_for_dynamic(out_rows, min_chunk, move |r_start, r_end| {
         let y_ptr = y_addr as *mut f32;
         if use_vbmi_vnni {
             #[cfg(target_arch = "x86_64")]
@@ -251,6 +264,7 @@ pub fn nf4_w4a8_batched_gemm_st(
     let use_vbmi_vnni = std::is_x86_feature_detected!("avx512vbmi")
         && std::is_x86_feature_detected!("avx512vnni")
         && std::is_x86_feature_detected!("avx512bw")
+        && std::is_x86_feature_detected!("avx512vl")
         && view.blocksize == 64;
     #[cfg(not(target_arch = "x86_64"))]
     let use_vbmi_vnni = false;
@@ -267,6 +281,42 @@ pub fn nf4_w4a8_batched_gemm_st(
         }
     } else {
         nf4_rows_batched_scalar(view, qx_batch, batch_size, 0, view.out_rows, y_ptr);
+    }
+}
+
+/// 单线程无屏障 `W4A8` NF4 行切片批量 GEMM（写入 `y_batch` 的 `[r_start..r_end)` 行、行步长 `view.out_rows`，供 `batch=2..=4` 动态行分片窃取 MoE 使用）
+pub fn nf4_w4a8_batched_gemm_rows_st(
+    view: &Nf4QuantStateView<'_>,
+    qx_batch: &[QuantActBlock64],
+    batch_size: usize,
+    r_start: usize,
+    r_end: usize,
+    y_batch: &mut [f32],
+) {
+    if batch_size == 0 || r_start >= r_end || r_end > view.out_rows {
+        return;
+    }
+    let nblk = view.in_cols / 64;
+    debug_assert!(qx_batch.len() >= batch_size * nblk);
+    debug_assert!(y_batch.len() >= batch_size * view.out_rows);
+
+    #[cfg(target_arch = "x86_64")]
+    let use_vbmi_vnni = std::is_x86_feature_detected!("avx512vbmi")
+        && std::is_x86_feature_detected!("avx512vnni")
+        && std::is_x86_feature_detected!("avx512bw")
+        && std::is_x86_feature_detected!("avx512vl")
+        && view.blocksize == 64;
+    #[cfg(not(target_arch = "x86_64"))]
+    let use_vbmi_vnni = false;
+
+    let y_ptr = y_batch.as_mut_ptr();
+    if use_vbmi_vnni {
+        #[cfg(target_arch = "x86_64")]
+        unsafe {
+            nf4_rows_batched_vbmi_vnni(view, qx_batch, batch_size, r_start, r_end, y_ptr);
+        }
+    } else {
+        nf4_rows_batched_scalar(view, qx_batch, batch_size, r_start, r_end, y_ptr);
     }
 }
 
@@ -290,6 +340,7 @@ pub fn nf4_w4a8_gemv_rows_st(
     let use_vbmi_vnni = std::is_x86_feature_detected!("avx512vbmi")
         && std::is_x86_feature_detected!("avx512vnni")
         && std::is_x86_feature_detected!("avx512bw")
+        && std::is_x86_feature_detected!("avx512vl")
         && view.blocksize == 64;
     #[cfg(not(target_arch = "x86_64"))]
     let use_vbmi_vnni = false;
@@ -418,7 +469,6 @@ unsafe fn nf4_2rows_k_tile<const K: usize>(
 
     let lut = _mm512_load_si512(K_NF4_U8_LUT64.0.as_ptr() as *const __m512i);
     let mask0f = _mm256_set1_epi8(0x0f);
-    let u8_128 = _mm512_set1_epi8(-128i8);
     let zero_i32 = _mm512_setzero_si512();
     let inv_127 = 1.0f32 / 127.0f32;
 
@@ -437,6 +487,8 @@ unsafe fn nf4_2rows_k_tile<const K: usize>(
 
     let mut acc0 = [_mm512_setzero_ps(); K];
     let mut acc1 = [_mm512_setzero_ps(); K];
+    let mut bias0 = [0.0f32; K];
+    let mut bias1 = [0.0f32; K];
 
     let row_aligned_nested = q_abs_ptr.is_some()
         && nested_pow2
@@ -472,15 +524,13 @@ unsafe fn nf4_2rows_k_tile<const K: usize>(
             }
 
             let mut x_i8 = [_mm512_setzero_si512(); K];
-            let mut neg_x_bias = [_mm512_setzero_si512(); K];
             let mut x_sc = [0.0f32; K];
+            let mut x_bias = [0.0f32; K];
             for kt in 0..K {
                 let ab = qx_batch.get_unchecked((t_base + kt) * nblk + b);
-                let xi = _mm512_load_si512(ab.q_i8.as_ptr() as *const __m512i);
-                x_i8[kt] = xi;
-                neg_x_bias[kt] =
-                    _mm512_sub_epi32(zero_i32, _mm512_dpbusd_epi32(zero_i32, u8_128, xi));
+                x_i8[kt] = _mm512_loadu_si512(ab.q_i8.as_ptr() as *const __m512i);
                 x_sc[kt] = ab.scale;
+                x_bias[kt] = ab.neg128_sum_scale;
             }
 
             // Row 0
@@ -493,9 +543,10 @@ unsafe fn nf4_2rows_k_tile<const K: usize>(
             let w_u8_0 = _mm512_permutexvar_epi8(idx64_0, lut);
             let ws0 = view.nested_code[*qp.add(bb0 + b) as usize].mul_add(ns0, noff);
             for kt in 0..K {
-                let centered = _mm512_dpbusd_epi32(neg_x_bias[kt], w_u8_0, x_i8[kt]);
+                let dp = _mm512_dpbusd_epi32(zero_i32, w_u8_0, x_i8[kt]);
                 let cs = _mm512_set1_ps(ws0 * x_sc[kt]);
-                acc0[kt] = _mm512_fmadd_ps(_mm512_cvtepi32_ps(centered), cs, acc0[kt]);
+                acc0[kt] = _mm512_fmadd_ps(_mm512_cvtepi32_ps(dp), cs, acc0[kt]);
+                bias0[kt] = ws0.mul_add(x_bias[kt], bias0[kt]);
             }
 
             // Row 1
@@ -508,9 +559,10 @@ unsafe fn nf4_2rows_k_tile<const K: usize>(
             let w_u8_1 = _mm512_permutexvar_epi8(idx64_1, lut);
             let ws1 = view.nested_code[*qp.add(bb1 + b) as usize].mul_add(ns1, noff);
             for kt in 0..K {
-                let centered = _mm512_dpbusd_epi32(neg_x_bias[kt], w_u8_1, x_i8[kt]);
+                let dp = _mm512_dpbusd_epi32(zero_i32, w_u8_1, x_i8[kt]);
                 let cs = _mm512_set1_ps(ws1 * x_sc[kt]);
-                acc1[kt] = _mm512_fmadd_ps(_mm512_cvtepi32_ps(centered), cs, acc1[kt]);
+                acc1[kt] = _mm512_fmadd_ps(_mm512_cvtepi32_ps(dp), cs, acc1[kt]);
+                bias1[kt] = ws1.mul_add(x_bias[kt], bias1[kt]);
             }
         }
     } else {
@@ -522,15 +574,13 @@ unsafe fn nf4_2rows_k_tile<const K: usize>(
             }
 
             let mut x_i8 = [_mm512_setzero_si512(); K];
-            let mut neg_x_bias = [_mm512_setzero_si512(); K];
             let mut x_sc = [0.0f32; K];
+            let mut x_bias = [0.0f32; K];
             for kt in 0..K {
                 let ab = qx_batch.get_unchecked((t_base + kt) * nblk + b);
-                let xi = _mm512_load_si512(ab.q_i8.as_ptr() as *const __m512i);
-                x_i8[kt] = xi;
-                neg_x_bias[kt] =
-                    _mm512_sub_epi32(zero_i32, _mm512_dpbusd_epi32(zero_i32, u8_128, xi));
+                x_i8[kt] = _mm512_loadu_si512(ab.q_i8.as_ptr() as *const __m512i);
                 x_sc[kt] = ab.scale * inv_127;
+                x_bias[kt] = ab.neg128_sum_scale * inv_127;
             }
 
             // Row 0
@@ -551,9 +601,10 @@ unsafe fn nf4_2rows_k_tile<const K: usize>(
                 1.0
             };
             for kt in 0..K {
-                let centered = _mm512_dpbusd_epi32(neg_x_bias[kt], w_u8_0, x_i8[kt]);
+                let dp = _mm512_dpbusd_epi32(zero_i32, w_u8_0, x_i8[kt]);
                 let cs = _mm512_set1_ps(absmax_0 * x_sc[kt]);
-                acc0[kt] = _mm512_fmadd_ps(_mm512_cvtepi32_ps(centered), cs, acc0[kt]);
+                acc0[kt] = _mm512_fmadd_ps(_mm512_cvtepi32_ps(dp), cs, acc0[kt]);
+                bias0[kt] = absmax_0.mul_add(x_bias[kt], bias0[kt]);
             }
 
             // Row 1
@@ -574,16 +625,17 @@ unsafe fn nf4_2rows_k_tile<const K: usize>(
                 1.0
             };
             for kt in 0..K {
-                let centered = _mm512_dpbusd_epi32(neg_x_bias[kt], w_u8_1, x_i8[kt]);
+                let dp = _mm512_dpbusd_epi32(zero_i32, w_u8_1, x_i8[kt]);
                 let cs = _mm512_set1_ps(absmax_1 * x_sc[kt]);
-                acc1[kt] = _mm512_fmadd_ps(_mm512_cvtepi32_ps(centered), cs, acc1[kt]);
+                acc1[kt] = _mm512_fmadd_ps(_mm512_cvtepi32_ps(dp), cs, acc1[kt]);
+                bias1[kt] = absmax_1.mul_add(x_bias[kt], bias1[kt]);
             }
         }
     }
 
     for kt in 0..K {
-        *y_ptr.add((t_base + kt) * out_rows + r0) = _mm512_reduce_add_ps(acc0[kt]);
-        *y_ptr.add((t_base + kt) * out_rows + r0 + 1) = _mm512_reduce_add_ps(acc1[kt]);
+        *y_ptr.add((t_base + kt) * out_rows + r0) = _mm512_reduce_add_ps(acc0[kt]) + bias0[kt];
+        *y_ptr.add((t_base + kt) * out_rows + r0 + 1) = _mm512_reduce_add_ps(acc1[kt]) + bias1[kt];
     }
 }
 
@@ -601,7 +653,6 @@ unsafe fn nf4_rows_batched_vbmi_vnni(
 
     let lut = _mm512_load_si512(K_NF4_U8_LUT64.0.as_ptr() as *const __m512i);
     let mask0f = _mm256_set1_epi8(0x0f);
-    let u8_128 = _mm512_set1_epi8(-128i8);
     let zero_i32 = _mm512_setzero_si512();
     let inv_127 = 1.0f32 / 127.0f32;
 
@@ -613,78 +664,87 @@ unsafe fn nf4_rows_batched_vbmi_vnni(
     let nested_pow2 = view.nested_blocksize.is_power_of_two();
     let nested_shift = view.nested_blocksize.trailing_zeros();
 
-    let mut t_base = 0usize;
-    while t_base < batch_size {
-        let k_tile = (batch_size - t_base).min(8);
-
-        let mut row = r_start;
-        if k_tile == 2 {
-            while row + 2 <= r_end {
-                nf4_2rows_k_tile::<2>(view, qx_batch, t_base, row, y_ptr);
-                row += 2;
-            }
-        } else if k_tile == 3 {
-            while row + 2 <= r_end {
-                nf4_2rows_k_tile::<3>(view, qx_batch, t_base, row, y_ptr);
-                row += 2;
-            }
-        } else if k_tile == 4 {
-            while row + 2 <= r_end {
-                nf4_2rows_k_tile::<4>(view, qx_batch, t_base, row, y_ptr);
-                row += 2;
-            }
-        }
-
-        while row < r_end {
-            let rp = view.packed_weights.as_ptr().add(row * packed_cols);
-            let blk_base = (row * view.in_cols) >> 6;
-
-            let mut v_acc = [_mm512_setzero_ps(); 8];
-
-            for b in 0..nblk {
-                if (b & 1) == 0 && b + 8 < nblk {
-                    _mm_prefetch(rp.add((b + 8) * 32) as *const i8, _MM_HINT_T0);
+    // 外层按 L2 常驻行块分块（64 行 ≈ 64 KiB），内层扫全 batch（步长 4，消除 k_tile=5..8 慢回退与 4x-8x 权重重读）
+    const ROW_BLK: usize = 64;
+    let mut r_blk = r_start;
+    while r_blk < r_end {
+        let blk_end = (r_blk + ROW_BLK).min(r_end);
+        let mut t_base = 0usize;
+        while t_base < batch_size {
+            let k_tile = (batch_size - t_base).min(4);
+            let mut row = r_blk;
+            match k_tile {
+                2 => {
+                    while row + 2 <= blk_end {
+                        nf4_2rows_k_tile::<2>(view, qx_batch, t_base, row, y_ptr);
+                        row += 2;
+                    }
                 }
-                let raw32 = _mm256_loadu_si256(rp.add(b * 32) as *const __m256i);
-                let hi_even32 = _mm256_and_si256(_mm256_srli_epi16(raw32, 4), mask0f);
-                let lo_odd32 = _mm256_and_si256(raw32, mask0f);
-                let idx64 = _mm512_inserti64x4(_mm512_castsi256_si512(hi_even32), lo_odd32, 1);
+                3 => {
+                    while row + 2 <= blk_end {
+                        nf4_2rows_k_tile::<3>(view, qx_batch, t_base, row, y_ptr);
+                        row += 2;
+                    }
+                }
+                4 => {
+                    while row + 2 <= blk_end {
+                        nf4_2rows_k_tile::<4>(view, qx_batch, t_base, row, y_ptr);
+                        row += 2;
+                    }
+                }
+                _ => {}
+            }
 
-                let w_u8 = _mm512_permutexvar_epi8(idx64, lut);
+            while row < blk_end {
+                let rp = view.packed_weights.as_ptr().add(row * packed_cols);
+                let blk_base = (row * view.in_cols) >> 6;
+                let mut v_acc = [_mm512_setzero_ps(); 4];
+                let mut v_bias = [0.0f32; 4];
 
-                let absmax = if let Some(qp) = q_abs_ptr {
-                    let ci = *qp.add(blk_base + b) as usize;
-                    let ni = if nested_pow2 {
-                        (blk_base + b) >> nested_shift
+                for b in 0..nblk {
+                    if (b & 1) == 0 && b + 8 < nblk {
+                        _mm_prefetch(rp.add((b + 8) * 32) as *const i8, _MM_HINT_T0);
+                    }
+                    let raw32 = _mm256_loadu_si256(rp.add(b * 32) as *const __m256i);
+                    let hi_even32 = _mm256_and_si256(_mm256_srli_epi16(raw32, 4), mask0f);
+                    let lo_odd32 = _mm256_and_si256(raw32, mask0f);
+                    let idx64 = _mm512_inserti64x4(_mm512_castsi256_si512(hi_even32), lo_odd32, 1);
+                    let w_u8 = _mm512_permutexvar_epi8(idx64, lut);
+
+                    let absmax = if let Some(qp) = q_abs_ptr {
+                        let ci = *qp.add(blk_base + b) as usize;
+                        let ni = if nested_pow2 {
+                            (blk_base + b) >> nested_shift
+                        } else {
+                            (blk_base + b) / view.nested_blocksize
+                        };
+                        view.nested_code[ci].mul_add(*view.nested_absmax.get_unchecked(ni), view.nested_offset)
+                    } else if let Some(rp_raw) = raw_abs_ptr {
+                        *rp_raw.add(blk_base + b)
                     } else {
-                        (blk_base + b) / view.nested_blocksize
+                        1.0
                     };
-                    view.nested_code[ci].mul_add(*view.nested_absmax.get_unchecked(ni), view.nested_offset)
-                } else if let Some(rp_raw) = raw_abs_ptr {
-                    *rp_raw.add(blk_base + b)
-                } else {
-                    1.0
-                };
-                let w_scale = absmax * inv_127;
+                    let w_scale = absmax * inv_127;
+
+                    for kt in 0..k_tile {
+                        let ab = qx_batch.get_unchecked((t_base + kt) * nblk + b);
+                        let x_i8 = _mm512_loadu_si512(ab.q_i8.as_ptr() as *const __m512i);
+                        let dp = _mm512_dpbusd_epi32(zero_i32, w_u8, x_i8);
+                        let cs = _mm512_set1_ps(w_scale * ab.scale);
+                        v_acc[kt] = _mm512_fmadd_ps(_mm512_cvtepi32_ps(dp), cs, v_acc[kt]);
+                        v_bias[kt] = w_scale.mul_add(ab.neg128_sum_scale, v_bias[kt]);
+                    }
+                }
 
                 for kt in 0..k_tile {
-                    let ab = qx_batch.get_unchecked((t_base + kt) * nblk + b);
-                    let x_i8 = _mm512_load_si512(ab.q_i8.as_ptr() as *const __m512i);
-                    let neg_x_bias =
-                        _mm512_sub_epi32(zero_i32, _mm512_dpbusd_epi32(zero_i32, u8_128, x_i8));
-                    let centered_i32 = _mm512_dpbusd_epi32(neg_x_bias, w_u8, x_i8);
-                    let cs = _mm512_set1_ps(w_scale * ab.scale);
-                    v_acc[kt] = _mm512_fmadd_ps(_mm512_cvtepi32_ps(centered_i32), cs, v_acc[kt]);
+                    *y_ptr.add((t_base + kt) * out_rows + row) =
+                        _mm512_reduce_add_ps(v_acc[kt]) + v_bias[kt];
                 }
+                row += 1;
             }
-
-            for kt in 0..k_tile {
-                *y_ptr.add((t_base + kt) * out_rows + row) = _mm512_reduce_add_ps(v_acc[kt]);
-            }
-            row += 1;
+            t_base += k_tile;
         }
-
-        t_base += k_tile;
+        r_blk = blk_end;
     }
 }
 
@@ -701,7 +761,6 @@ unsafe fn nf4_rows_gemv_4x_vbmi_vnni(
 
     let lut = _mm512_load_si512(K_NF4_U8_LUT64.0.as_ptr() as *const __m512i);
     let mask0f = _mm256_set1_epi8(0x0f);
-    let u8_128 = _mm512_set1_epi8(-128i8);
     let zero_i32 = _mm512_setzero_si512();
     let inv_127 = 1.0f32 / 127.0f32;
 
@@ -742,16 +801,6 @@ unsafe fn nf4_rows_gemv_4x_vbmi_vnni(
         && view.nested_blocksize > 0
         && nblk <= view.nested_blocksize
         && (view.nested_blocksize % nblk == 0);
-
-    let mut neg_x_biases = [_mm512_setzero_si512(); 64];
-    if nblk <= 64 {
-        for b in 0..nblk {
-            let ab = qx_batch.get_unchecked(b);
-            let x_i8 = _mm512_load_si512(ab.q_i8.as_ptr() as *const __m512i);
-            neg_x_biases[b] =
-                _mm512_sub_epi32(zero_i32, _mm512_dpbusd_epi32(zero_i32, u8_128, x_i8));
-        }
-    }
 
     let mut row = r_start;
     if row_aligned_nested {
@@ -800,6 +849,10 @@ unsafe fn nf4_rows_gemv_4x_vbmi_vnni(
             let mut acc1 = _mm512_setzero_ps();
             let mut acc2 = _mm512_setzero_ps();
             let mut acc3 = _mm512_setzero_ps();
+            let mut bias0 = 0.0f32;
+            let mut bias1 = 0.0f32;
+            let mut bias2 = 0.0f32;
+            let mut bias3 = 0.0f32;
 
             for b in 0..nblk {
                 // 每 64B 缓存行（2 个 32B NF4 块）仅发 1 次预取，减少一半冗余 uop
@@ -812,60 +865,60 @@ unsafe fn nf4_rows_gemv_4x_vbmi_vnni(
                 }
 
                 let ab = qx_batch.get_unchecked(b);
-                let x_i8 = _mm512_load_si512(ab.q_i8.as_ptr() as *const __m512i);
-                let neg_x_bias = if nblk <= 64 {
-                    *neg_x_biases.get_unchecked(b)
-                } else {
-                    _mm512_sub_epi32(zero_i32, _mm512_dpbusd_epi32(zero_i32, u8_128, x_i8))
-                };
+                let x_i8 = _mm512_loadu_si512(ab.q_i8.as_ptr() as *const __m512i);
                 let act_sc = ab.scale;
+                let act_bias = ab.neg128_sum_scale;
 
                 if same_nested {
                     let ns_act = ns0 * act_sc;
                     let noff_act = noff * act_sc;
                     macro_rules! eval_row_nf4_shared {
-                        ($rp:expr, $bb:expr, $acc:expr) => {{
+                        ($rp:expr, $bb:expr, $acc:expr, $bias:expr) => {{
                             let raw32 = _mm256_loadu_si256($rp.add(b * 32) as *const __m256i);
                             let hi_even32 = _mm256_and_si256(_mm256_srli_epi16(raw32, 4), mask0f);
                             let lo_odd32 = _mm256_and_si256(raw32, mask0f);
                             let idx64 =
                                 _mm512_inserti64x4(_mm512_castsi256_si512(hi_even32), lo_odd32, 1);
                             let w_u8 = _mm512_permutexvar_epi8(idx64, lut);
-                            let centered = _mm512_dpbusd_epi32(neg_x_bias, w_u8, x_i8);
-                            let cs = _mm512_set1_ps(
-                                view.nested_code[*qp.add($bb + b) as usize]
-                                    .mul_add(ns_act, noff_act),
-                            );
-                            $acc = _mm512_fmadd_ps(_mm512_cvtepi32_ps(centered), cs, $acc);
+                            let dp = _mm512_dpbusd_epi32(zero_i32, w_u8, x_i8);
+                            let code_v = view.nested_code[*qp.add($bb + b) as usize];
+                            let cs = _mm512_set1_ps(code_v.mul_add(ns_act, noff_act));
+                            $acc = _mm512_fmadd_ps(_mm512_cvtepi32_ps(dp), cs, $acc);
+                            let ws = code_v.mul_add(ns0, noff);
+                            $bias = ws.mul_add(act_bias, $bias);
                         }};
                     }
-                    eval_row_nf4_shared!(rp0, bb0, acc0);
-                    eval_row_nf4_shared!(rp1, bb1, acc1);
-                    eval_row_nf4_shared!(rp2, bb2, acc2);
-                    eval_row_nf4_shared!(rp3, bb3, acc3);
+                    eval_row_nf4_shared!(rp0, bb0, acc0, bias0);
+                    eval_row_nf4_shared!(rp1, bb1, acc1, bias1);
+                    eval_row_nf4_shared!(rp2, bb2, acc2, bias2);
+                    eval_row_nf4_shared!(rp3, bb3, acc3, bias3);
                 } else {
                     macro_rules! eval_row_nf4_fast {
-                        ($rp:expr, $bb:expr, $ns:expr, $acc:expr) => {{
+                        ($rp:expr, $bb:expr, $ns:expr, $acc:expr, $bias:expr) => {{
                             let raw32 = _mm256_loadu_si256($rp.add(b * 32) as *const __m256i);
                             let hi_even32 = _mm256_and_si256(_mm256_srli_epi16(raw32, 4), mask0f);
                             let lo_odd32 = _mm256_and_si256(raw32, mask0f);
                             let idx64 =
                                 _mm512_inserti64x4(_mm512_castsi256_si512(hi_even32), lo_odd32, 1);
                             let w_u8 = _mm512_permutexvar_epi8(idx64, lut);
-                            let centered = _mm512_dpbusd_epi32(neg_x_bias, w_u8, x_i8);
+                            let dp = _mm512_dpbusd_epi32(zero_i32, w_u8, x_i8);
                             let ws = view.nested_code[*qp.add($bb + b) as usize].mul_add($ns, noff);
                             let cs = _mm512_set1_ps(ws * act_sc);
-                            $acc = _mm512_fmadd_ps(_mm512_cvtepi32_ps(centered), cs, $acc);
+                            $acc = _mm512_fmadd_ps(_mm512_cvtepi32_ps(dp), cs, $acc);
+                            $bias = ws.mul_add(act_bias, $bias);
                         }};
                     }
-                    eval_row_nf4_fast!(rp0, bb0, ns0, acc0);
-                    eval_row_nf4_fast!(rp1, bb1, ns1, acc1);
-                    eval_row_nf4_fast!(rp2, bb2, ns2, acc2);
-                    eval_row_nf4_fast!(rp3, bb3, ns3, acc3);
+                    eval_row_nf4_fast!(rp0, bb0, ns0, acc0, bias0);
+                    eval_row_nf4_fast!(rp1, bb1, ns1, acc1, bias1);
+                    eval_row_nf4_fast!(rp2, bb2, ns2, acc2, bias2);
+                    eval_row_nf4_fast!(rp3, bb3, ns3, acc3, bias3);
                 }
             }
 
-            let sum4 = crate::simd_ops::hsum4_avx512(acc0, acc1, acc2, acc3);
+            let sum4 = _mm_add_ps(
+                crate::simd_ops::hsum4_avx512(acc0, acc1, acc2, acc3),
+                _mm_set_ps(bias3, bias2, bias1, bias0),
+            );
             _mm_storeu_ps(y_tile_ptr.add(row - r_start), sum4);
             row += 4;
         }
@@ -885,6 +938,10 @@ unsafe fn nf4_rows_gemv_4x_vbmi_vnni(
             let mut acc1 = _mm512_setzero_ps();
             let mut acc2 = _mm512_setzero_ps();
             let mut acc3 = _mm512_setzero_ps();
+            let mut bias0 = 0.0f32;
+            let mut bias1 = 0.0f32;
+            let mut bias2 = 0.0f32;
+            let mut bias3 = 0.0f32;
 
             for b in 0..nblk {
                 if (b & 1) == 0 && b + 8 < nblk {
@@ -896,23 +953,19 @@ unsafe fn nf4_rows_gemv_4x_vbmi_vnni(
                 }
 
                 let ab = qx_batch.get_unchecked(b);
-                let x_i8 = _mm512_load_si512(ab.q_i8.as_ptr() as *const __m512i);
-                let neg_x_bias = if nblk <= 64 {
-                    *neg_x_biases.get_unchecked(b)
-                } else {
-                    _mm512_sub_epi32(zero_i32, _mm512_dpbusd_epi32(zero_i32, u8_128, x_i8))
-                };
+                let x_i8 = _mm512_loadu_si512(ab.q_i8.as_ptr() as *const __m512i);
                 let act_sc = ab.scale * inv_127;
+                let act_bias = ab.neg128_sum_scale * inv_127;
 
                 macro_rules! eval_row_nf4 {
-                    ($rp:expr, $bb:expr, $acc:expr) => {{
+                    ($rp:expr, $bb:expr, $acc:expr, $bias:expr) => {{
                         let raw32 = _mm256_loadu_si256($rp.add(b * 32) as *const __m256i);
                         let hi_even32 = _mm256_and_si256(_mm256_srli_epi16(raw32, 4), mask0f);
                         let lo_odd32 = _mm256_and_si256(raw32, mask0f);
                         let idx64 =
                             _mm512_inserti64x4(_mm512_castsi256_si512(hi_even32), lo_odd32, 1);
                         let w_u8 = _mm512_permutexvar_epi8(idx64, lut);
-                        let centered = _mm512_dpbusd_epi32(neg_x_bias, w_u8, x_i8);
+                        let dp = _mm512_dpbusd_epi32(zero_i32, w_u8, x_i8);
                         let absmax = decode_absmax_fast(
                             view,
                             q_abs_ptr,
@@ -922,17 +975,21 @@ unsafe fn nf4_rows_gemv_4x_vbmi_vnni(
                             $bb + b,
                         );
                         let cs = _mm512_set1_ps(absmax * act_sc);
-                        $acc = _mm512_fmadd_ps(_mm512_cvtepi32_ps(centered), cs, $acc);
+                        $acc = _mm512_fmadd_ps(_mm512_cvtepi32_ps(dp), cs, $acc);
+                        $bias = absmax.mul_add(act_bias, $bias);
                     }};
                 }
 
-                eval_row_nf4!(rp0, bb0, acc0);
-                eval_row_nf4!(rp1, bb1, acc1);
-                eval_row_nf4!(rp2, bb2, acc2);
-                eval_row_nf4!(rp3, bb3, acc3);
+                eval_row_nf4!(rp0, bb0, acc0, bias0);
+                eval_row_nf4!(rp1, bb1, acc1, bias1);
+                eval_row_nf4!(rp2, bb2, acc2, bias2);
+                eval_row_nf4!(rp3, bb3, acc3, bias3);
             }
 
-            let sum4 = crate::simd_ops::hsum4_avx512(acc0, acc1, acc2, acc3);
+            let sum4 = _mm_add_ps(
+                crate::simd_ops::hsum4_avx512(acc0, acc1, acc2, acc3),
+                _mm_set_ps(bias3, bias2, bias1, bias0),
+            );
             _mm_storeu_ps(y_tile_ptr.add(row - r_start), sum4);
             row += 4;
         }
@@ -942,23 +999,19 @@ unsafe fn nf4_rows_gemv_4x_vbmi_vnni(
         let rp = view.packed_weights.as_ptr().add(row * packed_cols);
         let blk_base = (row * view.in_cols) >> 6;
         let mut acc = _mm512_setzero_ps();
+        let mut bias = 0.0f32;
         for b in 0..nblk {
             if (b & 1) == 0 && b + 8 < nblk {
                 _mm_prefetch(rp.add((b + 8) * 32) as *const i8, _MM_HINT_T0);
             }
             let ab = qx_batch.get_unchecked(b);
-            let x_i8 = _mm512_load_si512(ab.q_i8.as_ptr() as *const __m512i);
-            let neg_x_bias = if nblk <= 64 {
-                *neg_x_biases.get_unchecked(b)
-            } else {
-                _mm512_sub_epi32(zero_i32, _mm512_dpbusd_epi32(zero_i32, u8_128, x_i8))
-            };
+            let x_i8 = _mm512_loadu_si512(ab.q_i8.as_ptr() as *const __m512i);
             let raw32 = _mm256_loadu_si256(rp.add(b * 32) as *const __m256i);
             let hi_even32 = _mm256_and_si256(_mm256_srli_epi16(raw32, 4), mask0f);
             let lo_odd32 = _mm256_and_si256(raw32, mask0f);
             let idx64 = _mm512_inserti64x4(_mm512_castsi256_si512(hi_even32), lo_odd32, 1);
             let w_u8 = _mm512_permutexvar_epi8(idx64, lut);
-            let centered = _mm512_dpbusd_epi32(neg_x_bias, w_u8, x_i8);
+            let dp = _mm512_dpbusd_epi32(zero_i32, w_u8, x_i8);
             let absmax = decode_absmax_fast(
                 view,
                 q_abs_ptr,
@@ -967,10 +1020,12 @@ unsafe fn nf4_rows_gemv_4x_vbmi_vnni(
                 nested_shift,
                 blk_base + b,
             );
-            let cs = _mm512_set1_ps(absmax * ab.scale * inv_127);
-            acc = _mm512_fmadd_ps(_mm512_cvtepi32_ps(centered), cs, acc);
+            let w_sc = absmax * inv_127;
+            let cs = _mm512_set1_ps(w_sc * ab.scale);
+            acc = _mm512_fmadd_ps(_mm512_cvtepi32_ps(dp), cs, acc);
+            bias = w_sc.mul_add(ab.neg128_sum_scale, bias);
         }
-        *y_tile_ptr.add(row - r_start) = _mm512_reduce_add_ps(acc);
+        *y_tile_ptr.add(row - r_start) = _mm512_reduce_add_ps(acc) + bias;
         row += 1;
     }
 }
@@ -1176,6 +1231,62 @@ mod tests {
                 .map(|(a, b)| (a - b).abs())
                 .fold(0.0f32, f32::max);
             assert!(max_err < 1e-3, "tiled ({out_rows}x{in_cols}, tile={tile}) max_err={max_err}");
+        }
+    }
+
+    #[test]
+    fn test_nf4_w4a8_batched_gemm_rows_st_matches_full() {
+        let mut nested_code = [0.0f32; 256];
+        for i in 0..256 {
+            nested_code[i] = ((i as f32) - 127.5) / 128.0;
+        }
+        let nested_bs = 256usize;
+        let out_rows = 512usize;
+        let in_cols = 512usize;
+        let nblk_row = in_cols / 64;
+        let total_blks = out_rows * nblk_row;
+        let packed: Vec<u8> = (0..(out_rows * in_cols) / 2)
+            .map(|i| ((((i * 9 + 1) & 0x0f) << 4) | ((i * 5 + 3) & 0x0f)) as u8)
+            .collect();
+        let q_abs: Vec<u8> = (0..total_blks).map(|i| ((i * 11 + 7) & 0xff) as u8).collect();
+        let nested_abs: Vec<f32> = (0..(total_blks + nested_bs - 1) / nested_bs)
+            .map(|i| 0.1 + ((i % 7) as f32) * 0.04)
+            .collect();
+        let view = Nf4QuantStateView {
+            packed_weights: &packed,
+            q_absmax_u8: Some(&q_abs),
+            raw_absmax_f32: None,
+            nested_code: &nested_code,
+            nested_absmax: &nested_abs,
+            nested_offset: 0.2,
+            blocksize: 64,
+            nested_blocksize: nested_bs,
+            out_rows,
+            in_cols,
+        };
+        for &batch in &[2usize, 4usize] {
+            let x: Vec<f32> = (0..batch * in_cols)
+                .map(|i| ((i as f32) * 0.07).sin() * 0.9)
+                .collect();
+            let mut qx = vec![QuantActBlock64::default(); batch * nblk_row];
+            for t in 0..batch {
+                quantize_activations_even_odd_w4a8(
+                    &x[t * in_cols..(t + 1) * in_cols],
+                    &mut qx[t * nblk_row..(t + 1) * nblk_row],
+                );
+            }
+            let mut y_full = vec![0.0f32; batch * out_rows];
+            nf4_w4a8_batched_gemm_st(&view, &qx, batch, &mut y_full);
+
+            let mut y_tiled = vec![0.0f32; batch * out_rows];
+            nf4_w4a8_batched_gemm_rows_st(&view, &qx, batch, 0, 256, &mut y_tiled);
+            nf4_w4a8_batched_gemm_rows_st(&view, &qx, batch, 256, out_rows, &mut y_tiled);
+            let max_err = y_full
+                .iter()
+                .zip(&y_tiled)
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            assert_eq!(max_err, 0.0, "batch={batch} mismatch max_err={max_err}");
         }
     }
 }
