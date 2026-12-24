@@ -134,6 +134,164 @@ pub fn gdn_recurrent_step_zen5(
     });
 }
 
+/// Head-outer, token-inner batched GDN recurrence:
+/// runs ONE spin-pool barrier per layer and keeps each head's `32 KiB` (`128x128` BF16) state
+/// L1d-resident across all `batch` tokens. Optional `state_snaps` captures post-token states for
+/// `t < snap_count` directly from L1 while hot.
+#[allow(clippy::too_many_arguments)]
+pub fn gdn_recurrent_step_batch_zen5(
+    state_bf16: &mut [u16],
+    qkv_batch: &[f32],
+    qkv_stride: usize,
+    gate_batch: &[f32],
+    gate_stride: usize,
+    gate_offset: usize,
+    alpha_batch: &[f32],
+    beta_batch: &[f32],
+    batch: usize,
+    v_heads: usize,
+    q_heads: usize,
+    norm_weight: Option<&[f32]>,
+    rms_eps: f32,
+    use_silu_gate: bool,
+    out_batch: &mut [f32],
+    state_snaps: Option<&mut [&mut [u16]]>,
+    pool: &Zen5SpinPool,
+) {
+    let dim = 128usize;
+    let head_elems = dim * dim;
+    if batch == 0 || v_heads == 0 || q_heads == 0 {
+        return;
+    }
+    debug_assert!(state_bf16.len() >= v_heads * head_elems);
+    debug_assert!(qkv_stride >= (2 * q_heads + v_heads) * dim);
+    debug_assert!(qkv_batch.len() >= batch * qkv_stride);
+    debug_assert!(gate_offset + v_heads * dim <= gate_stride);
+    debug_assert!(gate_batch.len() >= batch * gate_stride);
+    debug_assert!(alpha_batch.len() >= batch * v_heads);
+    debug_assert!(beta_batch.len() >= batch * v_heads);
+    debug_assert!(out_batch.len() >= batch * v_heads * dim);
+    debug_assert!(norm_weight.map(|w| w.len() >= dim).unwrap_or(true));
+
+    let mut snap_ptrs = [0usize; 32];
+    let mut snap_count = 0usize;
+    if let Some(snaps) = state_snaps {
+        let max_snaps = snaps.len().min(batch.saturating_sub(1)).min(32);
+        for t in 0..max_snaps {
+            if snaps[t].len() >= v_heads * head_elems {
+                snap_ptrs[t] = snaps[t].as_mut_ptr() as usize;
+                snap_count += 1;
+            } else {
+                break;
+            }
+        }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    let use_avx512 = std::is_x86_feature_detected!("avx512f")
+        && std::is_x86_feature_detected!("avx512bw")
+        && std::is_x86_feature_detected!("fma");
+    #[cfg(target_arch = "x86_64")]
+    let use_avx512_bf16 = use_avx512 && std::is_x86_feature_detected!("avx512bf16");
+    #[cfg(not(target_arch = "x86_64"))]
+    let use_avx512 = false;
+    #[cfg(not(target_arch = "x86_64"))]
+    let use_avx512_bf16 = false;
+
+    let state_addr = state_bf16.as_mut_ptr() as usize;
+    let out_addr = out_batch.as_mut_ptr() as usize;
+    let nw_slice = norm_weight.filter(|w| w.len() >= dim);
+    let q_off = 0usize;
+    let k_off = q_heads * dim;
+    let v_off = 2 * q_heads * dim;
+    let out_stride = v_heads * dim;
+    let group_ratio = (v_heads / q_heads).max(1);
+    let next_head = AtomicUsize::new(0);
+
+    pool.parallel_for_workers(|_worker_idx, _num_workers| {
+        let s_base = state_addr as *mut u16;
+        let o_base = out_addr as *mut f32;
+
+        loop {
+            let vh = next_head.fetch_add(1, Ordering::Relaxed);
+            if vh >= v_heads {
+                break;
+            }
+            let qkh = (vh / group_ratio).min(q_heads - 1);
+            let s_mat = unsafe {
+                std::slice::from_raw_parts_mut(s_base.add(vh * head_elems), head_elems)
+            };
+
+            for t in 0..batch {
+                let qkv_base = t * qkv_stride;
+                let q_h = &qkv_batch[qkv_base + q_off + qkh * dim..qkv_base + q_off + (qkh + 1) * dim];
+                let k_h = &qkv_batch[qkv_base + k_off + qkh * dim..qkv_base + k_off + (qkh + 1) * dim];
+                let v_h = &qkv_batch[qkv_base + v_off + vh * dim..qkv_base + v_off + (vh + 1) * dim];
+                let g_base = t * gate_stride + gate_offset + vh * dim;
+                let g_h = &gate_batch[g_base..g_base + dim];
+                let a = alpha_batch[t * v_heads + vh];
+                let b = beta_batch[t * v_heads + vh];
+
+                unsafe {
+                    let o_h =
+                        std::slice::from_raw_parts_mut(o_base.add(t * out_stride + vh * dim), dim);
+
+                    if use_avx512_bf16 {
+                        #[cfg(target_arch = "x86_64")]
+                        gdn_head_step_avx512_bf16(
+                            s_mat,
+                            q_h,
+                            k_h,
+                            v_h,
+                            a,
+                            b,
+                            g_h,
+                            nw_slice,
+                            rms_eps,
+                            use_silu_gate,
+                            o_h,
+                        );
+                    } else if use_avx512 {
+                        #[cfg(target_arch = "x86_64")]
+                        gdn_head_step_avx512(
+                            s_mat,
+                            q_h,
+                            k_h,
+                            v_h,
+                            a,
+                            b,
+                            g_h,
+                            nw_slice,
+                            rms_eps,
+                            use_silu_gate,
+                            o_h,
+                        );
+                    } else {
+                        gdn_head_step_scalar(
+                            s_mat,
+                            q_h,
+                            k_h,
+                            v_h,
+                            a,
+                            b,
+                            g_h,
+                            nw_slice,
+                            rms_eps,
+                            use_silu_gate,
+                            o_h,
+                        );
+                    }
+
+                    if t < snap_count {
+                        let dst_p = (snap_ptrs[t] as *mut u16).add(vh * head_elems);
+                        std::ptr::copy_nonoverlapping(s_mat.as_ptr(), dst_p, head_elems);
+                    }
+                }
+            }
+        }
+    });
+}
+
 fn gdn_head_step_scalar(
     s_mat: &mut [u16],
     q_h: &[f32],
@@ -675,5 +833,110 @@ mod tests {
     fn test_gdn_avx512_matches_scalar_with_and_without_norm() {
         run_parity_case(false, false);
         run_parity_case(true, true);
+    }
+
+    fn run_batch_parity_case(with_norm: bool, use_silu: bool) {
+        let batch = 17usize;
+        let v_heads = 32usize;
+        let q_heads = 16usize;
+        let dim = 128usize;
+        let qkv_stride = (2 * q_heads + v_heads) * dim + 256; // exercise non-tight stride
+        let gate_stride = v_heads * dim + 128;
+        let gate_offset = 64usize;
+        let out_stride = v_heads * dim;
+        let head_elems = dim * dim;
+
+        let init_state: Vec<u16> = (0..(v_heads * head_elems))
+            .map(|i| f32_to_bf16(((i % 97) as f32 - 48.0) * 0.004))
+            .collect();
+        let qkv_batch: Vec<f32> = (0..(batch * qkv_stride))
+            .map(|i| ((i as f32) * 0.029).sin() * 0.25)
+            .collect();
+        let gate_batch: Vec<f32> = (0..(batch * gate_stride))
+            .map(|i| ((i as f32) * 0.037).cos() * 1.1)
+            .collect();
+        let alpha_batch: Vec<f32> = (0..(batch * v_heads))
+            .map(|i| 0.80 + ((i % 32) as f32) * 0.005)
+            .collect();
+        let beta_batch: Vec<f32> = (0..(batch * v_heads))
+            .map(|i| 0.03 + ((i % 32) as f32) * 0.004)
+            .collect();
+        let nw: Vec<f32> = (0..dim).map(|i| 0.9 + (i as f32) * 0.001).collect();
+        let nw_opt = if with_norm { Some(nw.as_slice()) } else { None };
+        let pool = Zen5SpinPool::new(4, false);
+
+        // Sequential reference
+        let mut state_seq = init_state.clone();
+        let mut out_seq = vec![0.0f32; batch * out_stride];
+        let mut snaps_seq: Vec<Vec<u16>> = (0..batch - 1)
+            .map(|_| vec![0u16; v_heads * head_elems])
+            .collect();
+        for t in 0..batch {
+            let qkv_base = t * qkv_stride;
+            let q = &qkv_batch[qkv_base..qkv_base + q_heads * dim];
+            let k = &qkv_batch[qkv_base + q_heads * dim..qkv_base + 2 * q_heads * dim];
+            let v = &qkv_batch[qkv_base + 2 * q_heads * dim..qkv_base + (2 * q_heads + v_heads) * dim];
+            let g_base = t * gate_stride + gate_offset;
+            let g = &gate_batch[g_base..g_base + v_heads * dim];
+            let a = &alpha_batch[t * v_heads..(t + 1) * v_heads];
+            let b = &beta_batch[t * v_heads..(t + 1) * v_heads];
+            gdn_recurrent_step_zen5(
+                &mut state_seq,
+                q,
+                k,
+                v,
+                a,
+                b,
+                g,
+                nw_opt,
+                1e-6,
+                use_silu,
+                &mut out_seq[t * out_stride..(t + 1) * out_stride],
+                &pool,
+            );
+            if t + 1 < batch {
+                snaps_seq[t].copy_from_slice(&state_seq);
+            }
+        }
+
+        // Head-outer batched execution
+        let mut state_bat = init_state;
+        let mut out_bat = vec![0.0f32; batch * out_stride];
+        let mut snaps_bat: Vec<Vec<u16>> = (0..batch - 1)
+            .map(|_| vec![0u16; v_heads * head_elems])
+            .collect();
+        let mut snap_refs: Vec<&mut [u16]> = snaps_bat.iter_mut().map(|v| v.as_mut_slice()).collect();
+
+        gdn_recurrent_step_batch_zen5(
+            &mut state_bat,
+            &qkv_batch,
+            qkv_stride,
+            &gate_batch,
+            gate_stride,
+            gate_offset,
+            &alpha_batch,
+            &beta_batch,
+            batch,
+            v_heads,
+            q_heads,
+            nw_opt,
+            1e-6,
+            use_silu,
+            &mut out_bat,
+            Some(&mut snap_refs),
+            &pool,
+        );
+
+        assert_eq!(out_bat, out_seq, "GDN batch output must be bit-exact");
+        assert_eq!(state_bat, state_seq, "GDN batch final state must be bit-exact");
+        for t in 0..batch - 1 {
+            assert_eq!(snaps_bat[t], snaps_seq[t], "GDN batch snap[{t}] must be bit-exact");
+        }
+    }
+
+    #[test]
+    fn test_gdn_batch_matches_sequential_with_snaps() {
+        run_batch_parity_case(false, false);
+        run_batch_parity_case(true, true);
     }
 }

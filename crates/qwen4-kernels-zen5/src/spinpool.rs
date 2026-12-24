@@ -35,6 +35,7 @@ struct SharedDispatch {
 
 pub struct Zen5SpinPool {
     num_workers: usize,
+    worker0_mask: Option<usize>,
     shared: Arc<SharedDispatch>,
     handles: Vec<JoinHandle<()>>,
 }
@@ -67,10 +68,13 @@ impl Zen5SpinPool {
             Vec::new()
         };
 
-        if pin_zen5_cores {
-            if let Some(&m0) = core_masks.first() {
-                let _ = pin_current_thread_to_mask(m0);
-            }
+        let worker0_mask = if pin_zen5_cores {
+            core_masks.first().copied()
+        } else {
+            None
+        };
+        if let Some(m0) = worker0_mask {
+            let _ = pin_current_thread_to_mask(m0);
         }
 
         let mut handles = Vec::with_capacity(num_workers);
@@ -135,8 +139,25 @@ impl Zen5SpinPool {
 
         Self {
             num_workers,
+            worker0_mask,
             shared,
             handles,
+        }
+    }
+
+    /// 确保当前调用线程（承担 worker 0 角色）已绑定到 Zen 5 主核并具备 `ABOVE_NORMAL` 优先级
+    #[inline]
+    pub fn ensure_caller_pinned(&self) {
+        if let Some(mask) = self.worker0_mask {
+            thread_local! {
+                static PINNED_MASK: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+            }
+            PINNED_MASK.with(|cell| {
+                if cell.get() != mask {
+                    let _ = pin_current_thread_to_mask(mask);
+                    cell.set(mask);
+                }
+            });
         }
     }
 
@@ -152,6 +173,7 @@ impl Zen5SpinPool {
         if total_items == 0 {
             return;
         }
+        self.ensure_caller_pinned();
         let total_threads = self.num_workers + 1;
         if total_threads == 1 || total_items == 1 {
             body(0, total_items);
@@ -195,6 +217,7 @@ impl Zen5SpinPool {
         if total_items == 0 {
             return;
         }
+        self.ensure_caller_pinned();
         let total_threads = self.num_workers + 1;
         let chunk = min_chunk.max(1);
         if total_threads == 1 || total_items <= chunk {
@@ -219,9 +242,11 @@ impl Zen5SpinPool {
     {
         let total_threads = self.num_workers + 1;
         if total_threads == 1 {
+            self.ensure_caller_pinned();
             body(0, 1);
             return;
         }
+        self.ensure_caller_pinned();
 
         unsafe fn trampoline<F: Fn(usize, usize) + Sync>(
             ctx: *const (),

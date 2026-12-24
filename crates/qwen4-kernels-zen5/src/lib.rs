@@ -1,24 +1,29 @@
 pub mod gdn;
 pub mod nf4;
+pub mod q3_dense;
 pub mod q8_dense;
 pub mod simd_ops;
 pub mod spinpool;
 
-pub use gdn::gdn_recurrent_step_zen5;
+pub use gdn::{gdn_recurrent_step_batch_zen5, gdn_recurrent_step_zen5};
 pub use nf4::{
     nf4_double_dequant_gemv, nf4_w4a8_batched_gemm, nf4_w4a8_batched_gemm_rows_st,
     nf4_w4a8_batched_gemm_st, nf4_w4a8_gemv_rows_st, quantize_activations_even_odd_w4a8,
     Nf4QuantStateView, QuantActBlock64, K_NF4_CODEBOOK, K_NF4_I8_LUT64,
 };
+pub use q3_dense::{
+    nf3_panel_batched_gemm_view_st, pack_nf4_view_into_q3_panels, CompactQ3MatrixView,
+};
 pub use q8_dense::{
-    bf16_to_f32, f32_to_bf16, fp8_e4m3_to_f32, q4_0_batched_gemm, q4_0_batched_gemm_st,
-    q4_0_batched_gemm_view, q4_0_batched_gemm_view_st, q8_0_batched_gemm, q8_0_batched_gemm_st,
-    q8_0_gemv, CompactQ4Matrix, CompactQ4MatrixView, CompactQ8Matrix,
+    bf16_to_f32, f32_to_bf16, fp8_e4m3_to_f32, nf4_panel_batched_gemm_view_st,
+    pack_nf4_view_into_panels, q4_0_batched_gemm, q4_0_batched_gemm_st, q4_0_batched_gemm_view,
+    q4_0_batched_gemm_view_st, q8_0_batched_gemm, q8_0_batched_gemm_st, q8_0_gemv,
+    CompactQ4Matrix, CompactQ4MatrixView, CompactQ8Matrix,
 };
 pub use simd_ops::{
-    causal_conv1d_silu_soa_zen5, dot4_rows_bf16_zen5, dot4_rows_f32_zen5, grouped_rmsnorm_1p_zen5,
-    hc_collapse_gated_mean_zen5, l2_norm_heads_zen5, rmsnorm_1p_zen5, silu_scale_inplace_zen5,
-    swiglu_zen5, weighted_accum_f32_zen5,
+    causal_conv1d_silu_soa_batch_zen5, causal_conv1d_silu_soa_zen5, dot4_rows_bf16_zen5,
+    dot4_rows_f32_zen5, grouped_rmsnorm_1p_zen5, hc_collapse_gated_mean_zen5, l2_norm_heads_zen5,
+    rmsnorm_1p_zen5, silu_scale_inplace_zen5, swiglu_zen5, weighted_accum_f32_zen5,
 };
 pub use spinpool::Zen5SpinPool;
 

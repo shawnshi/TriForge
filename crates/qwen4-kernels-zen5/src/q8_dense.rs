@@ -5,9 +5,10 @@
 //!   使得每层注意力与 MoE 仅需量化 1 次激活即可同时喂给 `W8A8` 稠密矩阵与 `W4A8` NF4 专家栈！
 //! - 支持 `batch_size = 1..32` 寄存器级权重复用（Prefill 与推测解码验证零额外权重读取）。
 
-use std::sync::atomic::{AtomicUsize, Ordering};
-
-use crate::nf4::{quantize_activations_even_odd_w4a8, AlignedU8Lut64, QuantActBlock64};
+use crate::nf4::{
+    quantize_activations_even_odd_w4a8, AlignedU8Lut64, Nf4QuantStateView, QuantActBlock64,
+    K_NF4_I8_LUT64, K_NF4_U8_LUT64,
+};
 use crate::spinpool::Zen5SpinPool;
 
 #[inline(always)]
@@ -188,6 +189,33 @@ pub struct CompactQ4MatrixView<'a> {
     pub panel_data: &'a [u8],
 }
 
+impl<'a> CompactQ4MatrixView<'a> {
+    #[inline]
+    pub fn row_range_view(
+        &self,
+        start_row: usize,
+        end_row: usize,
+    ) -> Option<CompactQ4MatrixView<'a>> {
+        if start_row % 4 != 0 || start_row >= end_row || end_row > self.rows {
+            return None;
+        }
+        let p_start = start_row / 4;
+        let p_end = (end_row + 3) / 4;
+        let byte_start = p_start * self.panel_bytes;
+        let byte_end = p_end * self.panel_bytes;
+        if byte_end > self.panel_data.len() {
+            return None;
+        }
+        Some(CompactQ4MatrixView {
+            rows: end_row - start_row,
+            cols: self.cols,
+            panel_bytes: self.panel_bytes,
+            scales_bytes: self.scales_bytes,
+            panel_data: &self.panel_data[byte_start..byte_end],
+        })
+    }
+}
+
 /// Group-64 对称有符号 4-bit 4-row-tiled 单流稠密矩阵（BF16 缩放 + 单流连续访存，零拷贝对接 `QuantActBlock64` + AVX-512 VBMI+VNNI）
 pub struct CompactQ4Matrix {
     pub rows: usize,
@@ -322,6 +350,31 @@ impl CompactQ4Matrix {
         }
     }
 
+    #[inline]
+    pub fn row_range_view(
+        &self,
+        start_row: usize,
+        end_row: usize,
+    ) -> Option<CompactQ4MatrixView<'_>> {
+        if start_row % 4 != 0 || start_row >= end_row || end_row > self.rows {
+            return None;
+        }
+        let p_start = start_row / 4;
+        let p_end = (end_row + 3) / 4;
+        let byte_start = p_start * self.panel_bytes;
+        let byte_end = p_end * self.panel_bytes;
+        if byte_end > self.panel_data.len() {
+            return None;
+        }
+        Some(CompactQ4MatrixView {
+            rows: end_row - start_row,
+            cols: self.cols,
+            panel_bytes: self.panel_bytes,
+            scales_bytes: self.scales_bytes,
+            panel_data: &self.panel_data[byte_start..byte_end],
+        })
+    }
+
     pub fn resident_bytes(&self) -> usize {
         self.panel_data.len()
     }
@@ -373,52 +426,30 @@ pub fn q4_0_batched_gemm_view(
 
     let num_panels = (mat.rows + 3) / 4;
     let y_addr = y_batch.as_mut_ptr() as usize;
-    let chunk_panels = ((65536 / mat.panel_bytes.max(1)).max(4) + 3) & !3;
-    if num_panels >= chunk_panels * 2 && pool.num_threads() > 1 {
-        let next_panel = AtomicUsize::new(0);
-        pool.parallel_for_workers(|_, _| {
-            let y_ptr = y_addr as *mut f32;
-            loop {
-                let p_start = next_panel.fetch_add(chunk_panels, Ordering::Relaxed);
-                if p_start >= num_panels {
-                    break;
-                }
-                let p_end = (p_start + chunk_panels).min(num_panels);
-                if use_vbmi_vnni {
-                    #[cfg(target_arch = "x86_64")]
-                    unsafe {
-                        if batch_size == 1 {
-                            q4_rows_gemv_4x_vbmi_vnni(mat, qx_batch, p_start, p_end, y_ptr);
-                        } else {
-                            q4_rows_batched_vbmi_vnni(mat, qx_batch, batch_size, p_start, p_end, y_ptr);
-                        }
-                    }
+    let target_chunks = pool.num_threads().max(1) * 4;
+    let chunk_panels = ((num_panels + target_chunks - 1) / target_chunks).max(1);
+    pool.ensure_caller_pinned();
+    pool.parallel_for_dynamic(num_panels, chunk_panels, move |p_start, p_end| {
+        let y_ptr = y_addr as *mut f32;
+        if use_vbmi_vnni {
+            #[cfg(target_arch = "x86_64")]
+            unsafe {
+                if batch_size == 1 {
+                    q4_rows_gemv_4x_vbmi_vnni::<false>(mat, qx_batch, p_start, p_end, y_ptr);
+                } else if batch_size == 2 {
+                    q4_rows_gemm_2x_vbmi_vnni::<false>(mat, qx_batch, p_start, p_end, y_ptr);
                 } else {
-                    let r_start = p_start * 4;
-                    let r_end = (p_end * 4).min(mat.rows);
-                    q4_rows_batched_scalar(mat, qx_batch, batch_size, r_start, r_end, y_ptr);
+                    q4_rows_batched_vbmi_vnni::<false>(
+                        mat, qx_batch, batch_size, p_start, p_end, y_ptr,
+                    );
                 }
             }
-        });
-    } else {
-        pool.parallel_for(num_panels, move |p_start, p_end| {
-            let y_ptr = y_addr as *mut f32;
-            if use_vbmi_vnni {
-                #[cfg(target_arch = "x86_64")]
-                unsafe {
-                    if batch_size == 1 {
-                        q4_rows_gemv_4x_vbmi_vnni(mat, qx_batch, p_start, p_end, y_ptr);
-                    } else {
-                        q4_rows_batched_vbmi_vnni(mat, qx_batch, batch_size, p_start, p_end, y_ptr);
-                    }
-                }
-            } else {
-                let r_start = p_start * 4;
-                let r_end = (p_end * 4).min(mat.rows);
-                q4_rows_batched_scalar(mat, qx_batch, batch_size, r_start, r_end, y_ptr);
-            }
-        });
-    }
+        } else {
+            let r_start = p_start * 4;
+            let r_end = (p_end * 4).min(mat.rows);
+            q4_rows_batched_scalar::<false>(mat, qx_batch, batch_size, r_start, r_end, y_ptr);
+        }
+    });
 }
 
 /// 单线程无屏障 Q4 批量矩阵乘（供微小矩阵旁路及专家融合路径调用）
@@ -432,6 +463,25 @@ pub fn q4_0_batched_gemm_st(
 }
 
 pub fn q4_0_batched_gemm_view_st(
+    mat: CompactQ4MatrixView<'_>,
+    qx_batch: &[QuantActBlock64],
+    batch_size: usize,
+    y_batch: &mut [f32],
+) {
+    q4_or_nf4_panel_batched_gemm_view_st::<false>(mat, qx_batch, batch_size, y_batch);
+}
+
+/// 单线程无屏障 4-row-tiled NF4 面板矩阵乘（零重排、零重量化误差，复用 `K_NF4_U8_LUT64`）
+pub fn nf4_panel_batched_gemm_view_st(
+    mat: CompactQ4MatrixView<'_>,
+    qx_batch: &[QuantActBlock64],
+    batch_size: usize,
+    y_batch: &mut [f32],
+) {
+    q4_or_nf4_panel_batched_gemm_view_st::<true>(mat, qx_batch, batch_size, y_batch);
+}
+
+fn q4_or_nf4_panel_batched_gemm_view_st<const NF4_LUT: bool>(
     mat: CompactQ4MatrixView<'_>,
     qx_batch: &[QuantActBlock64],
     batch_size: usize,
@@ -458,17 +508,85 @@ pub fn q4_0_batched_gemm_view_st(
         #[cfg(target_arch = "x86_64")]
         unsafe {
             if batch_size == 1 {
-                q4_rows_gemv_4x_vbmi_vnni(mat, qx_batch, 0, num_panels, y_ptr);
+                q4_rows_gemv_4x_vbmi_vnni::<NF4_LUT>(mat, qx_batch, 0, num_panels, y_ptr);
+            } else if batch_size == 2 {
+                q4_rows_gemm_2x_vbmi_vnni::<NF4_LUT>(mat, qx_batch, 0, num_panels, y_ptr);
             } else {
-                q4_rows_batched_vbmi_vnni(mat, qx_batch, batch_size, 0, num_panels, y_ptr);
+                q4_rows_batched_vbmi_vnni::<NF4_LUT>(
+                    mat, qx_batch, batch_size, 0, num_panels, y_ptr,
+                );
             }
         }
     } else {
-        q4_rows_batched_scalar(mat, qx_batch, batch_size, 0, mat.rows, y_ptr);
+        q4_rows_batched_scalar::<NF4_LUT>(mat, qx_batch, batch_size, 0, mat.rows, y_ptr);
     }
 }
 
-fn q4_rows_batched_scalar(
+/// 将 bitsandbytes NF4 双重量化视图无损重排进 4-row-tiled 单流面板（原样保留 NF4 nibble，预解码 `bf16(absmax / 127)`）
+pub fn pack_nf4_view_into_panels(view: &Nf4QuantStateView<'_>, dst: &mut [u8]) {
+    assert_eq!(view.blocksize, 64, "pack_nf4_view_into_panels requires blocksize=64");
+    assert_eq!(
+        view.in_cols % 64,
+        0,
+        "pack_nf4_view_into_panels requires in_cols divisible by 64"
+    );
+    let (panel_bytes, scales_bytes, total_bytes) =
+        CompactQ4Matrix::layout_for(view.out_rows, view.in_cols);
+    assert_eq!(
+        dst.len(),
+        total_bytes,
+        "pack_nf4_view_into_panels dst len mismatch"
+    );
+    dst.fill(0);
+
+    let nblk = view.in_cols / 64;
+    let num_panels = (view.out_rows + 3) / 4;
+    let inv_127 = 1.0f32 / 127.0f32;
+    let nested_pow2 = view.nested_blocksize.is_power_of_two();
+    let nested_shift = view.nested_blocksize.trailing_zeros();
+
+    for p_idx in 0..num_panels {
+        let panel_off = p_idx * panel_bytes;
+        let pk_base = panel_off + scales_bytes;
+        for r_in in 0..4usize {
+            let row = p_idx * 4 + r_in;
+            if row >= view.out_rows {
+                for b in 0..nblk {
+                    let dst_off = pk_base + b * 128 + r_in * 32;
+                    dst[dst_off..dst_off + 32].fill(0x77);
+                }
+                continue;
+            }
+            for b in 0..nblk {
+                let blk_idx = row * nblk + b;
+                let absmax = if let Some(qa) = view.q_absmax_u8 {
+                    let ni = if nested_pow2 {
+                        blk_idx >> nested_shift
+                    } else {
+                        blk_idx / view.nested_blocksize
+                    };
+                    view.nested_code[qa[blk_idx] as usize]
+                        .mul_add(view.nested_absmax[ni], view.nested_offset)
+                } else if let Some(ra) = view.raw_absmax_f32 {
+                    ra[blk_idx]
+                } else {
+                    1.0
+                };
+                let sc_bf16 = f32_to_bf16(absmax * inv_127).to_le_bytes();
+                let sc_off = panel_off + b * 8 + r_in * 2;
+                dst[sc_off] = sc_bf16[0];
+                dst[sc_off + 1] = sc_bf16[1];
+
+                let src_off = blk_idx * 32;
+                let dst_off = pk_base + b * 128 + r_in * 32;
+                dst[dst_off..dst_off + 32]
+                    .copy_from_slice(&view.packed_weights[src_off..src_off + 32]);
+            }
+        }
+    }
+}
+
+fn q4_rows_batched_scalar<const NF4_LUT: bool>(
     mat: CompactQ4MatrixView<'_>,
     qx_batch: &[QuantActBlock64],
     batch_size: usize,
@@ -477,7 +595,11 @@ fn q4_rows_batched_scalar(
     y_ptr: *mut f32,
 ) {
     let nblk = mat.cols / 64;
-    let lut = &K_Q4_I8_LUT64.0;
+    let lut = if NF4_LUT {
+        &K_NF4_I8_LUT64.0
+    } else {
+        &K_Q4_I8_LUT64.0
+    };
     for row in r_start..r_end {
         let p_idx = row >> 2;
         let r_in = row & 3;
@@ -516,7 +638,8 @@ fn q4_rows_batched_scalar(
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,avx512vnni,fma")]
-unsafe fn q4_4rows_k_tile<const K: usize>(
+#[inline]
+unsafe fn q4_4rows_k_tile<const K: usize, const NF4_LUT: bool>(
     mat: CompactQ4MatrixView<'_>,
     qx_batch: &[QuantActBlock64],
     t_base: usize,
@@ -526,7 +649,12 @@ unsafe fn q4_4rows_k_tile<const K: usize>(
 ) {
     use std::arch::x86_64::*;
 
-    let lut = _mm512_load_si512(K_Q4_U8_LUT64.0.as_ptr() as *const __m512i);
+    let lut_ptr = if NF4_LUT {
+        K_NF4_U8_LUT64.0.as_ptr()
+    } else {
+        K_Q4_U8_LUT64.0.as_ptr()
+    };
+    let lut = _mm512_load_si512(lut_ptr as *const __m512i);
     let mask0f = _mm256_set1_epi8(0x0f);
     let zero_i32 = _mm512_setzero_si512();
     let nblk = mat.cols / 64;
@@ -625,7 +753,138 @@ unsafe fn q4_4rows_k_tile<const K: usize>(
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,avx512vnni,fma")]
-unsafe fn q4_rows_batched_vbmi_vnni(
+unsafe fn q4_rows_gemm_2x_vbmi_vnni<const NF4_LUT: bool>(
+    mat: CompactQ4MatrixView<'_>,
+    qx_batch: &[QuantActBlock64],
+    p_start: usize,
+    p_end: usize,
+    y_ptr: *mut f32,
+) {
+    use std::arch::x86_64::*;
+
+    let lut_ptr = if NF4_LUT {
+        K_NF4_U8_LUT64.0.as_ptr()
+    } else {
+        K_Q4_U8_LUT64.0.as_ptr()
+    };
+    let lut = _mm512_load_si512(lut_ptr as *const __m512i);
+    let mask0f = _mm256_set1_epi8(0x0f);
+    let zero_i32 = _mm512_setzero_si512();
+    let nblk = mat.cols / 64;
+
+    for p_idx in p_start..p_end {
+        let panel = mat.panel_data.as_ptr().add(p_idx * mat.panel_bytes);
+        let sp = panel as *const u16;
+        let pp = panel.add(mat.scales_bytes);
+
+        if p_idx + 1 < p_end {
+            let np = panel.add(mat.panel_bytes);
+            _mm_prefetch(np as *const i8, _MM_HINT_T0);
+            _mm_prefetch(np.add(64) as *const i8, _MM_HINT_T0);
+            _mm_prefetch(np.add(128) as *const i8, _MM_HINT_T0);
+            _mm_prefetch(np.add(192) as *const i8, _MM_HINT_T0);
+        }
+
+        let mut acc0_0 = _mm512_setzero_ps();
+        let mut acc0_1 = _mm512_setzero_ps();
+        let mut acc1_0 = _mm512_setzero_ps();
+        let mut acc1_1 = _mm512_setzero_ps();
+        let mut acc2_0 = _mm512_setzero_ps();
+        let mut acc2_1 = _mm512_setzero_ps();
+        let mut acc3_0 = _mm512_setzero_ps();
+        let mut acc3_1 = _mm512_setzero_ps();
+        let mut bias0_0 = 0.0f32;
+        let mut bias0_1 = 0.0f32;
+        let mut bias1_0 = 0.0f32;
+        let mut bias1_1 = 0.0f32;
+        let mut bias2_0 = 0.0f32;
+        let mut bias2_1 = 0.0f32;
+        let mut bias3_0 = 0.0f32;
+        let mut bias3_1 = 0.0f32;
+
+        for b in 0..nblk {
+            if b + 4 < nblk {
+                let po = (b + 4) * 128;
+                _mm_prefetch(pp.add(po) as *const i8, _MM_HINT_T0);
+                _mm_prefetch(pp.add(po + 64) as *const i8, _MM_HINT_T0);
+            }
+
+            let ab0 = qx_batch.get_unchecked(b);
+            let x0 = _mm512_loadu_si512(ab0.q_i8.as_ptr() as *const __m512i);
+            let x0_sc = ab0.scale;
+            let x0_bias = ab0.neg128_sum_scale;
+
+            let ab1 = qx_batch.get_unchecked(nblk + b);
+            let x1 = _mm512_loadu_si512(ab1.q_i8.as_ptr() as *const __m512i);
+            let x1_sc = ab1.scale;
+            let x1_bias = ab1.neg128_sum_scale;
+
+            let sb = sp.add(b * 4);
+            let pb = pp.add(b * 128);
+
+            macro_rules! eval_panel_row_2x {
+                ($r_in:expr, $a0:expr, $b0:expr, $a1:expr, $b1:expr) => {{
+                    let raw32 = _mm256_loadu_si256(pb.add($r_in * 32) as *const __m256i);
+                    let idx64 = _mm512_inserti64x4(
+                        _mm512_castsi256_si512(_mm256_and_si256(
+                            _mm256_srli_epi16(raw32, 4),
+                            mask0f,
+                        )),
+                        _mm256_and_si256(raw32, mask0f),
+                        1,
+                    );
+                    let w_u8 = _mm512_permutexvar_epi8(idx64, lut);
+                    let ws = bf16_to_f32(*sb.add($r_in));
+
+                    let dp0 = _mm512_dpbusd_epi32(zero_i32, w_u8, x0);
+                    let cs0 = _mm512_set1_ps(ws * x0_sc);
+                    $a0 = _mm512_fmadd_ps(_mm512_cvtepi32_ps(dp0), cs0, $a0);
+                    $b0 = ws.mul_add(x0_bias, $b0);
+
+                    let dp1 = _mm512_dpbusd_epi32(zero_i32, w_u8, x1);
+                    let cs1 = _mm512_set1_ps(ws * x1_sc);
+                    $a1 = _mm512_fmadd_ps(_mm512_cvtepi32_ps(dp1), cs1, $a1);
+                    $b1 = ws.mul_add(x1_bias, $b1);
+                }};
+            }
+
+            eval_panel_row_2x!(0, acc0_0, bias0_0, acc0_1, bias0_1);
+            eval_panel_row_2x!(1, acc1_0, bias1_0, acc1_1, bias1_1);
+            eval_panel_row_2x!(2, acc2_0, bias2_0, acc2_1, bias2_1);
+            eval_panel_row_2x!(3, acc3_0, bias3_0, acc3_1, bias3_1);
+        }
+
+        let row = p_idx * 4;
+        let sum4_0 = _mm_add_ps(
+            crate::simd_ops::hsum4_avx512(acc0_0, acc1_0, acc2_0, acc3_0),
+            _mm_set_ps(bias3_0, bias2_0, bias1_0, bias0_0),
+        );
+        let sum4_1 = _mm_add_ps(
+            crate::simd_ops::hsum4_avx512(acc0_1, acc1_1, acc2_1, acc3_1),
+            _mm_set_ps(bias3_1, bias2_1, bias1_1, bias0_1),
+        );
+        if row + 4 <= mat.rows {
+            _mm_storeu_ps(y_ptr.add(row), sum4_0);
+            _mm_storeu_ps(y_ptr.add(mat.rows + row), sum4_1);
+        } else {
+            let rem = mat.rows - row;
+            let mut tmp0 = [0.0f32; 4];
+            let mut tmp1 = [0.0f32; 4];
+            _mm_storeu_ps(tmp0.as_mut_ptr(), sum4_0);
+            _mm_storeu_ps(tmp1.as_mut_ptr(), sum4_1);
+            let dst0 = y_ptr.add(row);
+            let dst1 = y_ptr.add(mat.rows + row);
+            for r_in in 0..rem {
+                *dst0.add(r_in) = tmp0[r_in];
+                *dst1.add(r_in) = tmp1[r_in];
+            }
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,avx512vnni,fma")]
+unsafe fn q4_rows_batched_vbmi_vnni<const NF4_LUT: bool>(
     mat: CompactQ4MatrixView<'_>,
     qx_batch: &[QuantActBlock64],
     batch_size: usize,
@@ -644,22 +903,22 @@ unsafe fn q4_rows_batched_vbmi_vnni(
             match k_tile {
                 1 => {
                     for p_idx in pb_start..pb_end {
-                        q4_4rows_k_tile::<1>(mat, qx_batch, t_base, p_idx, pb_end, y_ptr);
+                        q4_4rows_k_tile::<1, NF4_LUT>(mat, qx_batch, t_base, p_idx, pb_end, y_ptr);
                     }
                 }
                 2 => {
                     for p_idx in pb_start..pb_end {
-                        q4_4rows_k_tile::<2>(mat, qx_batch, t_base, p_idx, pb_end, y_ptr);
+                        q4_4rows_k_tile::<2, NF4_LUT>(mat, qx_batch, t_base, p_idx, pb_end, y_ptr);
                     }
                 }
                 3 => {
                     for p_idx in pb_start..pb_end {
-                        q4_4rows_k_tile::<3>(mat, qx_batch, t_base, p_idx, pb_end, y_ptr);
+                        q4_4rows_k_tile::<3, NF4_LUT>(mat, qx_batch, t_base, p_idx, pb_end, y_ptr);
                     }
                 }
                 _ => {
                     for p_idx in pb_start..pb_end {
-                        q4_4rows_k_tile::<4>(mat, qx_batch, t_base, p_idx, pb_end, y_ptr);
+                        q4_4rows_k_tile::<4, NF4_LUT>(mat, qx_batch, t_base, p_idx, pb_end, y_ptr);
                     }
                 }
             }
@@ -671,7 +930,7 @@ unsafe fn q4_rows_batched_vbmi_vnni(
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,avx512vnni,fma")]
-unsafe fn q4_rows_gemv_4x_vbmi_vnni(
+unsafe fn q4_rows_gemv_4x_vbmi_vnni<const NF4_LUT: bool>(
     mat: CompactQ4MatrixView<'_>,
     qx_batch: &[QuantActBlock64],
     p_start: usize,
@@ -680,7 +939,12 @@ unsafe fn q4_rows_gemv_4x_vbmi_vnni(
 ) {
     use std::arch::x86_64::*;
 
-    let lut = _mm512_load_si512(K_Q4_U8_LUT64.0.as_ptr() as *const __m512i);
+    let lut_ptr = if NF4_LUT {
+        K_NF4_U8_LUT64.0.as_ptr()
+    } else {
+        K_Q4_U8_LUT64.0.as_ptr()
+    };
+    let lut = _mm512_load_si512(lut_ptr as *const __m512i);
     let mask0f = _mm256_set1_epi8(0x0f);
     let zero_i32 = _mm512_setzero_si512();
     let nblk = mat.cols / 64;
@@ -787,49 +1051,24 @@ pub fn q8_0_batched_gemm(
     let use_vnni = false;
 
     let y_addr = y_batch.as_mut_ptr() as usize;
-    let row_bytes = mat.cols.max(1);
-    let chunk_rows = ((65536 / row_bytes).max(16) + 15) & !15;
-    if mat.rows >= chunk_rows * 2 && pool.num_threads() > 1 {
-        let next_row = AtomicUsize::new(0);
-        pool.parallel_for_workers(|_, _| {
-            let y_ptr = y_addr as *mut f32;
-            loop {
-                let r_start = next_row.fetch_add(chunk_rows, Ordering::Relaxed);
-                if r_start >= mat.rows {
-                    break;
-                }
-                let r_end = (r_start + chunk_rows).min(mat.rows);
-                if use_vnni {
-                    #[cfg(target_arch = "x86_64")]
-                    unsafe {
-                        if batch_size == 1 {
-                            q8_rows_gemv_4x_vnni(mat, qx_batch, r_start, r_end, y_ptr);
-                        } else {
-                            q8_rows_batched_vnni(mat, qx_batch, batch_size, r_start, r_end, y_ptr);
-                        }
-                    }
+    let target_chunks = pool.num_threads().max(1) * 4;
+    let chunk_rows = (((mat.rows + target_chunks - 1) / target_chunks).max(4) + 3) & !3;
+    pool.ensure_caller_pinned();
+    pool.parallel_for_dynamic(mat.rows, chunk_rows, move |r_start, r_end| {
+        let y_ptr = y_addr as *mut f32;
+        if use_vnni {
+            #[cfg(target_arch = "x86_64")]
+            unsafe {
+                if batch_size == 1 {
+                    q8_rows_gemv_4x_vnni(mat, qx_batch, r_start, r_end, y_ptr);
                 } else {
-                    q8_rows_batched_scalar(mat, qx_batch, batch_size, r_start, r_end, y_ptr);
+                    q8_rows_batched_vnni(mat, qx_batch, batch_size, r_start, r_end, y_ptr);
                 }
             }
-        });
-    } else {
-        pool.parallel_for(mat.rows, move |r_start, r_end| {
-            let y_ptr = y_addr as *mut f32;
-            if use_vnni {
-                #[cfg(target_arch = "x86_64")]
-                unsafe {
-                    if batch_size == 1 {
-                        q8_rows_gemv_4x_vnni(mat, qx_batch, r_start, r_end, y_ptr);
-                    } else {
-                        q8_rows_batched_vnni(mat, qx_batch, batch_size, r_start, r_end, y_ptr);
-                    }
-                }
-            } else {
-                q8_rows_batched_scalar(mat, qx_batch, batch_size, r_start, r_end, y_ptr);
-            }
-        });
-    }
+        } else {
+            q8_rows_batched_scalar(mat, qx_batch, batch_size, r_start, r_end, y_ptr);
+        }
+    });
 }
 
 /// 单线程无屏障 Q8 批量矩阵乘（用于 `in_proj_a/b [32,2048]` 等小投影，零线程池同步开销）
@@ -1224,7 +1463,7 @@ mod tests {
             q4_0_batched_gemm(&q4, &qx, batch, &mut y_q4, &pool);
 
             let mut y_scalar = vec![0.0f32; batch * rows];
-            q4_rows_batched_scalar(q4.as_view(), &qx, batch, 0, rows, y_scalar.as_mut_ptr());
+            q4_rows_batched_scalar::<false>(q4.as_view(), &qx, batch, 0, rows, y_scalar.as_mut_ptr());
             let (cos_simd, max_err_simd) = cosine_sim(&y_q4, &y_scalar);
             assert!(
                 cos_simd > 0.99999 && max_err_simd < 1e-3,
@@ -1300,7 +1539,7 @@ mod tests {
             let mut y_q4_mt = vec![0.0f32; b_sz * rows_odd];
             let mut y_q4_sc = vec![0.0f32; b_sz * rows_odd];
             q4_0_batched_gemm(&q4_odd, &qx_b, b_sz, &mut y_q4_mt, &pool);
-            q4_rows_batched_scalar(q4_odd.as_view(), &qx_b, b_sz, 0, rows_odd, y_q4_sc.as_mut_ptr());
+            q4_rows_batched_scalar::<false>(q4_odd.as_view(), &qx_b, b_sz, 0, rows_odd, y_q4_sc.as_mut_ptr());
             let (c1, e1) = cosine_sim(&y_q4_mt, &y_q4_sc);
             assert!(c1 > 0.99999 && e1 < 1e-3, "q4 odd batch={b_sz}");
 
@@ -1354,7 +1593,7 @@ mod tests {
             let mut y_q4 = vec![0.0f32; batch * rows];
             let mut y_q4_ref = vec![0.0f32; batch * rows];
             q4_0_batched_gemm(&q4, &qx, batch, &mut y_q4, &pool);
-            q4_rows_batched_scalar(q4.as_view(), &qx, batch, 0, rows, y_q4_ref.as_mut_ptr());
+            q4_rows_batched_scalar::<false>(q4.as_view(), &qx, batch, 0, rows, y_q4_ref.as_mut_ptr());
             let (c4, e4) = cosine_sim(&y_q4, &y_q4_ref);
             assert!(c4 > 0.99999 && e4 < 1e-3, "q4 steal batch={batch}: cos={c4} err={e4}");
 
@@ -1411,5 +1650,204 @@ mod tests {
             q4_0_batched_gemm_view_st(view, &qx, batch, &mut y_st_view);
             assert_eq!(y_st_owned, y_st_view);
         }
+    }
+
+    #[test]
+    fn test_compact_q4_row_range_view_matches_full() {
+        let rows = 68usize;
+        let cols = 128usize;
+        let nblk = cols / 64;
+        let pool = Zen5SpinPool::new(4, false);
+        let mut raw_bf16 = Vec::with_capacity(rows * cols * 2);
+        for r in 0..rows {
+            for c in 0..cols {
+                let v = (((r * 13 + c * 23) % 89) as f32 - 44.0) * 0.02;
+                raw_bf16.extend_from_slice(&f32_to_bf16(v).to_le_bytes());
+            }
+        }
+        let q4 = CompactQ4Matrix::from_bf16_le_bytes_par(&raw_bf16, rows, cols, &pool);
+        assert!(q4.row_range_view(2, 16).is_none());
+        assert!(q4.row_range_view(32, 32).is_none());
+        assert!(q4.row_range_view(0, 72).is_none());
+
+        let v0 = q4.row_range_view(0, 32).unwrap();
+        let v1 = q4.row_range_view(32, 68).unwrap();
+
+        for &batch in &[1usize, 2usize] {
+            let mut x = vec![0.0f32; batch * cols];
+            let mut qx = vec![QuantActBlock64::default(); batch * nblk];
+            for t in 0..batch {
+                for c in 0..cols {
+                    x[t * cols + c] = (((t * 19 + c * 11) % 79) as f32 - 39.0) * 0.025;
+                }
+                quantize_activations_even_odd_w4a8(
+                    &x[t * cols..(t + 1) * cols],
+                    &mut qx[t * nblk..(t + 1) * nblk],
+                );
+            }
+            let mut y_full = vec![0.0f32; batch * rows];
+            q4_0_batched_gemm(&q4, &qx, batch, &mut y_full, &pool);
+
+            let mut y0 = vec![0.0f32; batch * 32];
+            let mut y1 = vec![0.0f32; batch * 36];
+            q4_0_batched_gemm_view(v0, &qx, batch, &mut y0, &pool);
+            q4_0_batched_gemm_view(v1, &qx, batch, &mut y1, &pool);
+
+            for t in 0..batch {
+                assert_eq!(&y0[t * 32..(t + 1) * 32], &y_full[t * rows..t * rows + 32]);
+                assert_eq!(&y1[t * 36..(t + 1) * 36], &y_full[t * rows + 32..(t + 1) * rows]);
+            }
+        }
+    }
+
+    #[test]
+    fn test_nf4_panel_pack_and_gemm_matches_nf4_reference() {
+        let rows = 128usize;
+        let cols = 256usize;
+        let nblk_row = cols / 64;
+        let total_blks = rows * nblk_row;
+        let nested_bs = 256usize;
+
+        let packed: Vec<u8> = (0..(rows * cols) / 2)
+            .map(|i| ((((i * 7 + 3) & 0x0f) << 4) | ((i * 11 + 5) & 0x0f)) as u8)
+            .collect();
+        let q_abs: Vec<u8> = (0..total_blks).map(|i| ((i * 13 + 9) & 0xff) as u8).collect();
+        let mut nested_code = [0.0f32; 256];
+        for i in 0..256 {
+            nested_code[i] = ((i as f32) - 127.5) / 128.0;
+        }
+        let nested_abs: Vec<f32> = (0..(total_blks + nested_bs - 1) / nested_bs)
+            .map(|i| 0.12 + (i as f32) * 0.03)
+            .collect();
+        let nf4_view = Nf4QuantStateView {
+            packed_weights: &packed,
+            q_absmax_u8: Some(&q_abs),
+            raw_absmax_f32: None,
+            nested_code: &nested_code,
+            nested_absmax: &nested_abs,
+            nested_offset: 0.25,
+            blocksize: 64,
+            nested_blocksize: nested_bs,
+            out_rows: rows,
+            in_cols: cols,
+        };
+
+        let (panel_bytes, scales_bytes, total_bytes) = CompactQ4Matrix::layout_for(rows, cols);
+        let mut buf = vec![0u8; total_bytes];
+        pack_nf4_view_into_panels(&nf4_view, &mut buf);
+        let mat_view = CompactQ4MatrixView {
+            rows,
+            cols,
+            panel_bytes,
+            scales_bytes,
+            panel_data: &buf,
+        };
+        let v0 = mat_view.row_range_view(0, 64).unwrap();
+        let v1 = mat_view.row_range_view(64, 128).unwrap();
+
+        for &batch in &[1usize, 2usize] {
+            let mut qx = vec![QuantActBlock64::default(); batch * nblk_row];
+            for t in 0..batch {
+                let x: Vec<f32> = (0..cols)
+                    .map(|c| (((t * 37 + c * 17) % 97) as f32 - 48.0) * 0.025)
+                    .collect();
+                quantize_activations_even_odd_w4a8(&x, &mut qx[t * nblk_row..(t + 1) * nblk_row]);
+            }
+            let mut y_ref = vec![0.0f32; batch * rows];
+            crate::nf4::nf4_w4a8_batched_gemm_st(&nf4_view, &qx, batch, &mut y_ref);
+
+            let mut y_full = vec![0.0f32; batch * rows];
+            nf4_panel_batched_gemm_view_st(mat_view, &qx, batch, &mut y_full);
+            let (cos, err) = cosine_sim(&y_full, &y_ref);
+            assert!(
+                cos > 0.99995 && err < 0.02,
+                "nf4 panel full batch={batch}: cos={cos} err={err}"
+            );
+
+            let mut y0 = vec![0.0f32; batch * 64];
+            let mut y1 = vec![0.0f32; batch * 64];
+            nf4_panel_batched_gemm_view_st(v0, &qx, batch, &mut y0);
+            nf4_panel_batched_gemm_view_st(v1, &qx, batch, &mut y1);
+            for t in 0..batch {
+                assert_eq!(&y0[t * 64..(t + 1) * 64], &y_full[t * rows..t * rows + 64]);
+                assert_eq!(&y1[t * 64..(t + 1) * 64], &y_full[t * rows + 64..(t + 1) * rows]);
+            }
+        }
+    }
+
+    #[test]
+    fn test_q4_and_nf4_gemm_b2_matches_scalar() {
+        let rows = 131usize; // non-multiple of 4 to exercise tail handling
+        let cols = 256usize;
+        let nblk_row = cols / 64;
+        let batch = 2usize;
+        let (panel_bytes, scales_bytes, total_bytes) = CompactQ4Matrix::layout_for(rows, cols);
+        let num_panels = (rows + 3) / 4;
+
+        let mut panel_data = vec![0u8; total_bytes];
+        for p_idx in 0..num_panels {
+            let p_off = p_idx * panel_bytes;
+            for b in 0..nblk_row {
+                for r_in in 0..4usize {
+                    let row = p_idx * 4 + r_in;
+                    let sc = if row < rows {
+                        f32_to_bf16(0.02 + ((row * 7 + b * 3) % 19) as f32 * 0.005)
+                    } else {
+                        0
+                    };
+                    let sc_le = sc.to_le_bytes();
+                    let so = p_off + b * 8 + r_in * 2;
+                    panel_data[so] = sc_le[0];
+                    panel_data[so + 1] = sc_le[1];
+                    let po = p_off + scales_bytes + b * 128 + r_in * 32;
+                    for i in 0..32usize {
+                        let hi = ((row * 5 + b * 11 + i * 3) % 16) as u8;
+                        let lo = ((row * 13 + b * 7 + i * 5) % 16) as u8;
+                        panel_data[po + i] = (hi << 4) | lo;
+                    }
+                }
+            }
+        }
+        let mat_view = CompactQ4MatrixView {
+            rows,
+            cols,
+            panel_bytes,
+            scales_bytes,
+            panel_data: &panel_data,
+        };
+
+        let mut qx = vec![QuantActBlock64::default(); batch * nblk_row];
+        for t in 0..batch {
+            let x: Vec<f32> = (0..cols)
+                .map(|c| (((t * 41 + c * 19) % 89) as f32 - 44.0) * 0.03)
+                .collect();
+            quantize_activations_even_odd_w4a8(&x, &mut qx[t * nblk_row..(t + 1) * nblk_row]);
+        }
+
+        let pool = Zen5SpinPool::new(4, false);
+
+        // Q4_0 LUT (NF4_LUT = false) via parallel q4_0_batched_gemm_view
+        let mut y_q4_ref = vec![0.0f32; batch * rows];
+        q4_rows_batched_scalar::<false>(mat_view, &qx, batch, 0, rows, y_q4_ref.as_mut_ptr());
+        let mut y_q4_simd = vec![0.0f32; batch * rows];
+        q4_0_batched_gemm_view(mat_view, &qx, batch, &mut y_q4_simd, &pool);
+        let max_q4_err = y_q4_ref
+            .iter()
+            .zip(&y_q4_simd)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(max_q4_err < 1e-3, "q4 B=2 max_err={max_q4_err}");
+
+        // NF4 LUT (NF4_LUT = true) via nf4_panel_batched_gemm_view_st
+        let mut y_nf4_ref = vec![0.0f32; batch * rows];
+        q4_rows_batched_scalar::<true>(mat_view, &qx, batch, 0, rows, y_nf4_ref.as_mut_ptr());
+        let mut y_nf4_simd = vec![0.0f32; batch * rows];
+        nf4_panel_batched_gemm_view_st(mat_view, &qx, batch, &mut y_nf4_simd);
+        let max_nf4_err = y_nf4_ref
+            .iter()
+            .zip(&y_nf4_simd)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(max_nf4_err < 1e-3, "nf4 B=2 max_err={max_nf4_err}");
     }
 }

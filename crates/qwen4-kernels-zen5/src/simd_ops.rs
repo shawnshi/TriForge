@@ -366,6 +366,225 @@ unsafe fn causal_conv1d_silu_soa_avx512(
     }
 }
 
+/// Channel-outer, token-inner batched causal Conv1D (k=4, SoA) + SiLU.
+/// Keeps `h0..h2` and `w0..w3` register-resident across all `batch` tokens and optionally
+/// writes post-token conv state snapshots for `t < snap_count`.
+#[allow(clippy::too_many_arguments)]
+pub fn causal_conv1d_silu_soa_batch_zen5(
+    qkv_batch: &mut [f32],
+    qkv_stride: usize,
+    channels: usize,
+    batch: usize,
+    conv_state_soa: &mut [f32],
+    weight_soa: &[f32],
+    conv_snaps: Option<&mut [&mut [f32]]>,
+    pool: &crate::spinpool::Zen5SpinPool,
+) {
+    if batch == 0
+        || channels == 0
+        || qkv_stride < channels
+        || qkv_batch.len() < batch * qkv_stride
+        || weight_soa.len() < channels * 4
+        || conv_state_soa.len() < channels * 3
+    {
+        return;
+    }
+
+    let mut snap_ptrs = [0usize; 32];
+    let mut snap_count = 0usize;
+    if let Some(snaps) = conv_snaps {
+        let max_snaps = snaps.len().min(batch.saturating_sub(1)).min(32);
+        for t in 0..max_snaps {
+            if snaps[t].len() >= channels * 3 {
+                snap_ptrs[t] = snaps[t].as_mut_ptr() as usize;
+                snap_count += 1;
+            } else {
+                break;
+            }
+        }
+    }
+
+    let use_avx512 = has_avx512_fma();
+    let qkv_addr = qkv_batch.as_mut_ptr() as usize;
+    let st_addr = conv_state_soa.as_mut_ptr() as usize;
+    let w_addr = weight_soa.as_ptr() as usize;
+
+    let run_range = |c_start: usize, c_end: usize| {
+        if use_avx512 {
+            #[cfg(target_arch = "x86_64")]
+            unsafe {
+                causal_conv1d_silu_soa_range_avx512(
+                    qkv_addr as *mut f32,
+                    qkv_stride,
+                    channels,
+                    batch,
+                    st_addr as *mut f32,
+                    w_addr as *const f32,
+                    &snap_ptrs,
+                    snap_count,
+                    c_start,
+                    c_end,
+                );
+                return;
+            }
+        }
+        unsafe {
+            causal_conv1d_silu_soa_range_scalar(
+                qkv_addr as *mut f32,
+                qkv_stride,
+                channels,
+                batch,
+                st_addr as *mut f32,
+                w_addr as *const f32,
+                &snap_ptrs,
+                snap_count,
+                c_start,
+                c_end,
+            );
+        }
+    };
+
+    if batch >= 2 && pool.num_threads() > 1 {
+        pool.parallel_for_dynamic(channels, 256, run_range);
+    } else {
+        run_range(0, channels);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+unsafe fn causal_conv1d_silu_soa_range_scalar(
+    qkv_base: *mut f32,
+    qkv_stride: usize,
+    channels: usize,
+    batch: usize,
+    st_base: *mut f32,
+    w_base: *const f32,
+    snap_ptrs: &[usize; 32],
+    snap_count: usize,
+    c_start: usize,
+    c_end: usize,
+) {
+    let s0p = st_base;
+    let s1p = st_base.add(channels);
+    let s2p = st_base.add(2 * channels);
+    let w0p = w_base;
+    let w1p = w_base.add(channels);
+    let w2p = w_base.add(2 * channels);
+    let w3p = w_base.add(3 * channels);
+
+    for c in c_start..c_end {
+        let mut h0 = *s0p.add(c);
+        let mut h1 = *s1p.add(c);
+        let mut h2 = *s2p.add(c);
+        let w0 = *w0p.add(c);
+        let w1 = *w1p.add(c);
+        let w2 = *w2p.add(c);
+        let w3 = *w3p.add(c);
+        for t in 0..batch {
+            let xp = qkv_base.add(t * qkv_stride + c);
+            let cur = *xp;
+            let acc = h0.mul_add(w0, h1.mul_add(w1, h2.mul_add(w2, cur * w3)));
+            h0 = h1;
+            h1 = h2;
+            h2 = cur;
+            *xp = acc / (1.0f32 + (-acc).exp());
+            if t < snap_count {
+                let sp = snap_ptrs[t] as *mut f32;
+                *sp.add(c) = h0;
+                *sp.add(channels + c) = h1;
+                *sp.add(2 * channels + c) = h2;
+            }
+        }
+        *s0p.add(c) = h0;
+        *s1p.add(c) = h1;
+        *s2p.add(c) = h2;
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,fma")]
+#[allow(clippy::too_many_arguments)]
+unsafe fn causal_conv1d_silu_soa_range_avx512(
+    qkv_base: *mut f32,
+    qkv_stride: usize,
+    channels: usize,
+    batch: usize,
+    st_base: *mut f32,
+    w_base: *const f32,
+    snap_ptrs: &[usize; 32],
+    snap_count: usize,
+    c_start: usize,
+    c_end: usize,
+) {
+    use std::arch::x86_64::*;
+
+    let s0p = st_base;
+    let s1p = st_base.add(channels);
+    let s2p = st_base.add(2 * channels);
+    let w0p = w_base;
+    let w1p = w_base.add(channels);
+    let w2p = w_base.add(2 * channels);
+    let w3p = w_base.add(3 * channels);
+    let one = _mm512_set1_ps(1.0f32);
+    let two = _mm512_set1_ps(2.0f32);
+    let neg_zero = _mm512_set1_ps(-0.0f32);
+
+    let mut c = c_start;
+    while c + 16 <= c_end {
+        let mut h0 = _mm512_loadu_ps(s0p.add(c));
+        let mut h1 = _mm512_loadu_ps(s1p.add(c));
+        let mut h2 = _mm512_loadu_ps(s2p.add(c));
+        let w0 = _mm512_loadu_ps(w0p.add(c));
+        let w1 = _mm512_loadu_ps(w1p.add(c));
+        let w2 = _mm512_loadu_ps(w2p.add(c));
+        let w3 = _mm512_loadu_ps(w3p.add(c));
+        for t in 0..batch {
+            let xp = qkv_base.add(t * qkv_stride + c);
+            let cur = _mm512_loadu_ps(xp);
+            let acc = _mm512_fmadd_ps(
+                h0,
+                w0,
+                _mm512_fmadd_ps(
+                    h1,
+                    w1,
+                    _mm512_fmadd_ps(h2, w2, _mm512_mul_ps(cur, w3)),
+                ),
+            );
+            h0 = h1;
+            h1 = h2;
+            h2 = cur;
+            let denom = _mm512_add_ps(one, fast_exp_avx512(_mm512_xor_ps(acc, neg_zero)));
+            let r = _mm512_rcp14_ps(denom);
+            let inv_d = _mm512_mul_ps(r, _mm512_fnmadd_ps(denom, r, two));
+            _mm512_storeu_ps(xp, _mm512_mul_ps(acc, inv_d));
+            if t < snap_count {
+                let sp = snap_ptrs[t] as *mut f32;
+                _mm512_storeu_ps(sp.add(c), h0);
+                _mm512_storeu_ps(sp.add(channels + c), h1);
+                _mm512_storeu_ps(sp.add(2 * channels + c), h2);
+            }
+        }
+        _mm512_storeu_ps(s0p.add(c), h0);
+        _mm512_storeu_ps(s1p.add(c), h1);
+        _mm512_storeu_ps(s2p.add(c), h2);
+        c += 16;
+    }
+    if c < c_end {
+        causal_conv1d_silu_soa_range_scalar(
+            qkv_base,
+            qkv_stride,
+            channels,
+            batch,
+            st_base,
+            w_base,
+            snap_ptrs,
+            snap_count,
+            c,
+            c_end,
+        );
+    }
+}
+
 #[inline]
 pub fn l2_norm_heads_zen5(
     vec: &mut [f32],
@@ -889,5 +1108,58 @@ mod tests {
             .map(|(a, b)| (a - b).abs())
             .fold(0.0f32, f32::max);
         assert!(acc_err < 1e-6, "weighted_accum max_err={acc_err}");
+    }
+
+    #[test]
+    fn test_causal_conv1d_silu_soa_batch_matches_sequential_with_snaps() {
+        let batch = 17usize;
+        let channels = 512usize;
+        let qkv_stride = 1024usize;
+        let init_qkv: Vec<f32> = (0..(batch * qkv_stride))
+            .map(|i| ((i as f32) * 0.037).sin() * 0.8)
+            .collect();
+        let init_state: Vec<f32> = (0..(channels * 3))
+            .map(|i| ((i as f32) * 0.071).cos() * 0.5)
+            .collect();
+        let weight: Vec<f32> = (0..(channels * 4))
+            .map(|i| ((i as f32) * 0.053).sin() * 0.4)
+            .collect();
+
+        let mut qkv_seq = init_qkv.clone();
+        let mut st_seq = init_state.clone();
+        let mut snaps_seq: Vec<Vec<f32>> = (0..batch - 1)
+            .map(|_| vec![0.0f32; channels * 3])
+            .collect();
+        for t in 0..batch {
+            let base = t * qkv_stride;
+            causal_conv1d_silu_soa_zen5(&mut qkv_seq[base..base + channels], &mut st_seq, &weight);
+            if t + 1 < batch {
+                snaps_seq[t].copy_from_slice(&st_seq);
+            }
+        }
+
+        let mut qkv_bat = init_qkv;
+        let mut st_bat = init_state;
+        let mut snaps_bat: Vec<Vec<f32>> = (0..batch - 1)
+            .map(|_| vec![0.0f32; channels * 3])
+            .collect();
+        let mut snap_refs: Vec<&mut [f32]> = snaps_bat.iter_mut().map(|v| v.as_mut_slice()).collect();
+        let pool = crate::spinpool::Zen5SpinPool::new(4, false);
+        causal_conv1d_silu_soa_batch_zen5(
+            &mut qkv_bat,
+            qkv_stride,
+            channels,
+            batch,
+            &mut st_bat,
+            &weight,
+            Some(&mut snap_refs),
+            &pool,
+        );
+
+        assert_eq!(qkv_bat, qkv_seq, "conv1d batch output must be bit-exact");
+        assert_eq!(st_bat, st_seq, "conv1d batch final state must be bit-exact");
+        for t in 0..batch - 1 {
+            assert_eq!(snaps_bat[t], snaps_seq[t], "conv1d batch snap[{t}] must be bit-exact");
+        }
     }
 }

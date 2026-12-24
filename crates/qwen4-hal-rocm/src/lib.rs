@@ -60,6 +60,7 @@ type FnHipHostGetDevicePointer =
     unsafe extern "C" fn(dev_ptr: *mut *mut c_void, host_ptr: *mut c_void, flags: c_uint) -> HipError;
 type FnHipStreamCreateWithFlags = unsafe extern "C" fn(stream: *mut HipStream, flags: c_uint) -> HipError;
 type FnHipStreamSynchronize = unsafe extern "C" fn(stream: HipStream) -> HipError;
+type FnHipStreamQuery = unsafe extern "C" fn(stream: HipStream) -> HipError;
 type FnHipStreamDestroy = unsafe extern "C" fn(stream: HipStream) -> HipError;
 type FnHipModuleLoad = unsafe extern "C" fn(module: *mut HipModule, fname: *const c_char) -> HipError;
 type FnHipModuleLoadData = unsafe extern "C" fn(module: *mut HipModule, image: *const c_void) -> HipError;
@@ -97,6 +98,7 @@ pub struct RocmDriverContext {
     hip_host_unregister: FnHipHostUnregister,
     hip_host_get_device_ptr: FnHipHostGetDevicePointer,
     hip_stream_sync: FnHipStreamSynchronize,
+    hip_stream_query: Option<FnHipStreamQuery>,
     hip_stream_destroy: FnHipStreamDestroy,
     hip_module_load: FnHipModuleLoad,
     hip_module_load_data: FnHipModuleLoadData,
@@ -229,6 +231,8 @@ impl RocmDriverContext {
             let hip_host_get_device_ptr: FnHipHostGetDevicePointer = sym(loaded_mod, b"hipHostGetDevicePointer\0")?;
             let hip_stream_create: FnHipStreamCreateWithFlags = sym(loaded_mod, b"hipStreamCreateWithFlags\0")?;
             let hip_stream_sync: FnHipStreamSynchronize = sym(loaded_mod, b"hipStreamSynchronize\0")?;
+            let hip_stream_query: Option<FnHipStreamQuery> =
+                sym(loaded_mod, b"hipStreamQuery\0").ok();
             let hip_stream_destroy: FnHipStreamDestroy = sym(loaded_mod, b"hipStreamDestroy\0")?;
             let hip_module_load: FnHipModuleLoad = sym(loaded_mod, b"hipModuleLoad\0")?;
             let hip_module_load_data: FnHipModuleLoadData = sym(loaded_mod, b"hipModuleLoadData\0")?;
@@ -303,6 +307,7 @@ impl RocmDriverContext {
                 hip_host_unregister,
                 hip_host_get_device_ptr,
                 hip_stream_sync,
+                hip_stream_query,
                 hip_stream_destroy,
                 hip_module_load,
                 hip_module_load_data,
@@ -702,6 +707,16 @@ impl RocmDriverContext {
             return Err(format!("hipModuleLaunchKernel(nf4_gemv) 失败 (code={rc})"));
         }
         Ok(())
+    }
+
+    /// 非阻塞触发 WDDM / CLR 命令队列立即冲刷至 Radeon 880M 硬件，避免 CPU+GPU 并发假异步
+    #[inline]
+    pub fn flush_stream(&self) {
+        if let Some(f) = self.hip_stream_query {
+            unsafe {
+                let _ = f(self.stream);
+            }
+        }
     }
 
     pub fn synchronize(&self) -> Result<(), String> {
