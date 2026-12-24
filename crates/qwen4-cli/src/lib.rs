@@ -1595,6 +1595,146 @@ fn run_verify_silicon(hsaco_path: &Path, model_dir: &Path, flm_port: u16, thread
                             let total_ms = tg.elapsed().as_secs_f64() * 1000.0;
                             println!("    4C) wmma_async_multi_slot (B=32, 4-launch/1-sync): total={total_ms:.3} ms ({:.3} ms/launch)", total_ms / 4.0);
                         }
+
+                        // 4D) 统一内存 CPU / GPU 独立与并发聚合读带宽探针
+                        println!("\n    4D) 统一内存 CPU / GPU 独立与并发聚合读带宽探针:");
+                        let bw_rows = 32_768usize;
+                        let bw_cols = 2048usize;
+                        let bw_h_blks = bw_cols / 64;
+                        let mut raw_bw = vec![0u8; bw_rows * bw_cols * 2];
+                        for (i, chunk) in raw_bw.chunks_exact_mut(2).enumerate() {
+                            let v = (((i * 13 + 7) % 97) as f32 - 48.0) * 0.015;
+                            let b = (v.to_bits() >> 16) as u16;
+                            chunk[0] = (b & 0xff) as u8;
+                            chunk[1] = (b >> 8) as u8;
+                        }
+                        let mat_cpu = CompactQ4Matrix::from_bf16_le_bytes_par(&raw_bw, bw_rows, bw_cols, &pool);
+                        drop(raw_bw);
+                        let mat_gpu = CompactQ4Matrix {
+                            rows: mat_cpu.rows,
+                            cols: mat_cpu.cols,
+                            panel_bytes: mat_cpu.panel_bytes,
+                            scales_bytes: mat_cpu.scales_bytes,
+                            panel_data: mat_cpu.panel_data.clone(),
+                        };
+                        let mat_bytes = mat_cpu.panel_data.len();
+
+                        // Raw CPU streaming read (128 MiB)
+                        let raw_words = (128 * 1024 * 1024) / 8;
+                        let raw_stream: Vec<u64> = (0..raw_words).map(|i| (i as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)).collect();
+                        let mut raw_samples = [0.0f64; 5];
+                        for iter in 0..6usize {
+                            let t0 = Instant::now();
+                            let acc = std::sync::atomic::AtomicU64::new(0);
+                            let raw_ptr = raw_stream.as_ptr() as usize;
+                            pool.parallel_for(raw_words, |s, e| {
+                                let p = raw_ptr as *const u64;
+                                let mut local = 0u64;
+                                for i in s..e {
+                                    unsafe { local = local.wrapping_add(*p.add(i)); }
+                                }
+                                acc.fetch_add(std::hint::black_box(local), std::sync::atomic::Ordering::Relaxed);
+                            });
+                            std::hint::black_box(acc.load(std::sync::atomic::Ordering::Relaxed));
+                            let ms = t0.elapsed().as_secs_f64() * 1000.0;
+                            if iter > 0 { raw_samples[iter - 1] = ms; }
+                        }
+                        raw_samples.sort_by(|a, b| a.total_cmp(b));
+                        let cpu_raw_ms = raw_samples[2];
+                        let cpu_raw_gbps = (128.0 * 1024.0 * 1024.0 / 1e9) / (cpu_raw_ms / 1000.0);
+                        drop(raw_stream);
+
+                        let zc_bw = ctx.register_zero_copy_view(&mat_gpu.panel_data);
+                        match zc_bw {
+                            Ok(dev_bw) => {
+                                let x_cpu: Vec<f32> = (0..bw_cols).map(|i| ((i % 89) as f32 - 44.0) * 0.02).collect();
+                                let mut qx_cpu = vec![QuantActBlock64::default(); bw_h_blks];
+                                quantize_activations_even_odd_w4a8(&x_cpu, &mut qx_cpu);
+                                let mut y_cpu = vec![0.0f32; bw_rows];
+
+                                let batch_gpu = 16usize;
+                                let x_gpu: Vec<f32> = (0..batch_gpu * bw_cols).map(|i| (((i * 7 + 3) % 89) as f32 - 44.0) * 0.02).collect();
+                                let _ = ctx.stage_wmma_activations(&mut p_arena, &x_gpu, batch_gpu, bw_cols);
+
+                                const CPU_PASSES: usize = 4;
+                                const GPU_LAUNCHES: usize = 2;
+                                let cpu_bytes = (CPU_PASSES * mat_bytes) as f64;
+                                let gpu_bytes = (GPU_LAUNCHES * mat_bytes) as f64;
+
+                                let mut cpu_q4_samples = [0.0f64; 5];
+                                let mut gpu_q4_samples = [0.0f64; 5];
+                                let mut conc_samples = [0.0f64; 5];
+                                for iter in 0..6usize {
+                                    let tc = Instant::now();
+                                    for _ in 0..CPU_PASSES {
+                                        q4_0_batched_gemm(&mat_cpu, &qx_cpu, 1, &mut y_cpu, &pool);
+                                    }
+                                    let cm = tc.elapsed().as_secs_f64() * 1000.0;
+
+                                    let tg = Instant::now();
+                                    for k in 0..GPU_LAUNCHES {
+                                        let slot_off = k * batch_gpu * bw_rows * 4;
+                                        unsafe {
+                                            let _ = ctx.launch_q4_dense_wmma_prefill_async(
+                                                dev_bw.dev_ptr, &p_arena, slot_off,
+                                                bw_rows as u32, bw_cols as u32,
+                                                mat_gpu.panel_bytes as u32, mat_gpu.scales_bytes as u32,
+                                                batch_gpu as u32,
+                                            );
+                                        }
+                                    }
+                                    let _ = ctx.synchronize();
+                                    let gm = tg.elapsed().as_secs_f64() * 1000.0;
+
+                                    let tboth = Instant::now();
+                                    for k in 0..GPU_LAUNCHES {
+                                        let slot_off = k * batch_gpu * bw_rows * 4;
+                                        unsafe {
+                                            let _ = ctx.launch_q4_dense_wmma_prefill_async(
+                                                dev_bw.dev_ptr, &p_arena, slot_off,
+                                                bw_rows as u32, bw_cols as u32,
+                                                mat_gpu.panel_bytes as u32, mat_gpu.scales_bytes as u32,
+                                                batch_gpu as u32,
+                                            );
+                                        }
+                                    }
+                                    ctx.flush_stream();
+                                    for _ in 0..CPU_PASSES {
+                                        q4_0_batched_gemm(&mat_cpu, &qx_cpu, 1, &mut y_cpu, &pool);
+                                    }
+                                    let _ = ctx.synchronize();
+                                    let bm = tboth.elapsed().as_secs_f64() * 1000.0;
+
+                                    if iter > 0 {
+                                        cpu_q4_samples[iter - 1] = cm;
+                                        gpu_q4_samples[iter - 1] = gm;
+                                        conc_samples[iter - 1] = bm;
+                                    }
+                                }
+                                cpu_q4_samples.sort_by(|a, b| a.total_cmp(b));
+                                gpu_q4_samples.sort_by(|a, b| a.total_cmp(b));
+                                conc_samples.sort_by(|a, b| a.total_cmp(b));
+
+                                let cpu_q4_ms = cpu_q4_samples[2];
+                                let gpu_q4_ms = gpu_q4_samples[2];
+                                let conc_ms = conc_samples[2];
+                                let seq_sum_ms = cpu_q4_ms + gpu_q4_ms;
+                                let cpu_q4_gbps = (cpu_bytes / 1e9) / (cpu_q4_ms / 1000.0);
+                                let gpu_q4_gbps = (gpu_bytes / 1e9) / (gpu_q4_ms / 1000.0);
+                                let agg_gbps = ((cpu_bytes + gpu_bytes) / 1e9) / (conc_ms / 1000.0);
+                                let overlap_x = seq_sum_ms / conc_ms.max(1e-6);
+                                println!(
+                                    "      matrix=32768x2048 ({:.2} MiB x 2 disjoint, median of 5)",
+                                    (mat_bytes as f64) / (1024.0 * 1024.0)
+                                );
+                                println!("      CPU raw streaming (128 MiB)     : {cpu_raw_ms:.3} ms  ({cpu_raw_gbps:.2} GB/s)");
+                                println!("      CPU Q4 GEMV (4x, B=1)           : {cpu_q4_ms:.3} ms  ({cpu_q4_gbps:.2} GB/s)");
+                                println!("      GPU Q4 WMMA (2x async, B=16)    : {gpu_q4_ms:.3} ms  ({gpu_q4_gbps:.2} GB/s)");
+                                println!("      CPU+GPU Concurrent              : {conc_ms:.3} ms  ({agg_gbps:.2} GB/s agg, overlap {overlap_x:.2}x vs seq {seq_sum_ms:.3} ms)");
+                                println!("      Aggregate vs CPU-only ratio     : {:.2}x", agg_gbps / cpu_q4_gbps.max(1e-6));
+                            }
+                            Err(e) => println!("      hipHostRegister(32768x2048) 失败: {e}"),
+                        }
                     }
                 }
                 Err(e) => println!("  HSACO 加载失败: {e}"),
