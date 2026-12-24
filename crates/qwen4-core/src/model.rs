@@ -423,7 +423,7 @@ fn resolve_hot_moe_bits() -> usize {
             return 3;
         }
     }
-    3
+    4
 }
 
 fn resolve_hot_moe_k(num_experts: usize, is_q3: bool) -> usize {

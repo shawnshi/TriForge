@@ -76,13 +76,103 @@ pub fn pack_nf4_view_into_q3_panels(view: &Nf4QuantStateView<'_>, dst: &mut [u8]
         0,
         "pack_nf4_view_into_q3_panels requires in_cols divisible by 64"
     );
-    let (panel_bytes, scales_bytes, total_bytes) =
-        CompactQ3MatrixView::layout_for(view.out_rows, view.in_cols);
+    let (_, _, total_bytes) = CompactQ3MatrixView::layout_for(view.out_rows, view.in_cols);
     assert_eq!(
         dst.len(),
         total_bytes,
         "pack_nf4_view_into_q3_panels dst len mismatch"
     );
+
+    #[cfg(target_arch = "x86_64")]
+    if std::is_x86_feature_detected!("avx512f")
+        && std::is_x86_feature_detected!("avx512bw")
+        && std::is_x86_feature_detected!("avx512vl")
+        && std::is_x86_feature_detected!("avx512vbmi")
+    {
+        unsafe {
+            pack_nf4_view_into_q3_panels_avx512(view, dst);
+        }
+        return;
+    }
+    pack_nf4_view_into_q3_panels_scalar(view, dst);
+}
+
+#[inline]
+fn pack_nf4_q3_block_scalar(
+    packed_weights: &[u8],
+    src_off: usize,
+    absmax: f32,
+    cb: &[f32; 8],
+    mids: &[f32; 7],
+    inv_127: f32,
+    dst: &mut [u8],
+    sc_off: usize,
+    row_off: usize,
+) {
+    let mut w_eo = [0.0f32; 64];
+    let mut sq_sum = 0.0f32;
+    for i in 0..32usize {
+        let byte = packed_weights[src_off + i];
+        let we = K_NF4_CODEBOOK[(byte >> 4) as usize] * absmax;
+        let wo = K_NF4_CODEBOOK[(byte & 0x0f) as usize] * absmax;
+        w_eo[i] = we;
+        w_eo[32 + i] = wo;
+        sq_sum = we.mul_add(we, wo.mul_add(wo, sq_sum));
+    }
+
+    let rms = (sq_sum * (1.0f32 / 64.0f32) + 1e-12f32).sqrt();
+    let mut sc = (rms * 2.5f32).max(1e-12f32);
+    let mut idx_eo = [0u8; 64];
+
+    for _ in 0..3 {
+        let inv_sc = 1.0f32 / sc;
+        let mut num = 0.0f32;
+        let mut den = 0.0f32;
+        for j in 0..64usize {
+            let wn = w_eo[j] * inv_sc;
+            let mut q = 0usize;
+            if wn > mids[3] {
+                q = 4;
+                if wn > mids[5] {
+                    q = if wn > mids[6] { 7 } else { 6 };
+                } else if wn > mids[4] {
+                    q = 5;
+                }
+            } else if wn > mids[1] {
+                q = if wn > mids[2] { 3 } else { 2 };
+            } else if wn > mids[0] {
+                q = 1;
+            }
+            idx_eo[j] = q as u8;
+            let c = cb[q];
+            num = w_eo[j].mul_add(c, num);
+            den = c.mul_add(c, den);
+        }
+        if den > 1e-12f32 {
+            sc = (num / den).max(1e-12f32);
+        }
+    }
+
+    let sc_bf16 = f32_to_bf16(sc * inv_127).to_le_bytes();
+    dst[sc_off] = sc_bf16[0];
+    dst[sc_off + 1] = sc_bf16[1];
+
+    for i in 0..16usize {
+        dst[row_off + i] = (idx_eo[i] & 3)
+            | ((idx_eo[16 + i] & 3) << 2)
+            | ((idx_eo[32 + i] & 3) << 4)
+            | ((idx_eo[48 + i] & 3) << 6);
+    }
+    let mut hi_mask = 0u64;
+    for j in 0..64usize {
+        hi_mask |= (((idx_eo[j] >> 2) & 1) as u64) << j;
+    }
+    dst[row_off + 16..row_off + 24].copy_from_slice(&hi_mask.to_le_bytes());
+}
+
+fn pack_nf4_view_into_q3_panels_scalar(view: &Nf4QuantStateView<'_>, dst: &mut [u8]) {
+    let (panel_bytes, scales_bytes, _) =
+        CompactQ3MatrixView::layout_for(view.out_rows, view.in_cols);
     dst.fill(0);
 
     let mut cb = [0.0f32; 8];
@@ -106,7 +196,7 @@ pub fn pack_nf4_view_into_q3_panels(view: &Nf4QuantStateView<'_>, dst: &mut [u8]
         for r_in in 0..4usize {
             let row = p_idx * 4 + r_in;
             if row >= view.out_rows {
-                continue; // padded rows stay zeroed (scale = 0, lo2 = 0, hi_mask = 0)
+                continue; // padded rows stay zeroed
             }
             for b in 0..nblk {
                 let blk_idx = row * nblk + b;
@@ -123,70 +213,215 @@ pub fn pack_nf4_view_into_q3_panels(view: &Nf4QuantStateView<'_>, dst: &mut [u8]
                 } else {
                     1.0
                 };
+                pack_nf4_q3_block_scalar(
+                    view.packed_weights,
+                    blk_idx * 32,
+                    absmax,
+                    &cb,
+                    &mids,
+                    inv_127,
+                    dst,
+                    panel_off + b * 8 + r_in * 2,
+                    pk_base + b * 96 + r_in * 24,
+                );
+            }
+        }
+    }
+}
 
-                // Decode 64 NF4 weights in even/odd order directly matching QuantActBlock64.q_i8!
-                let src_off = blk_idx * 32;
-                let mut w_eo = [0.0f32; 64];
-                let mut sq_sum = 0.0f32;
-                for i in 0..32usize {
-                    let byte = view.packed_weights[src_off + i];
-                    let we = K_NF4_CODEBOOK[(byte >> 4) as usize] * absmax;
-                    let wo = K_NF4_CODEBOOK[(byte & 0x0f) as usize] * absmax;
-                    w_eo[i] = we;
-                    w_eo[32 + i] = wo;
-                    sq_sum = we.mul_add(we, wo.mul_add(wo, sq_sum));
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi")]
+unsafe fn pack_nf4_view_into_q3_panels_avx512(view: &Nf4QuantStateView<'_>, dst: &mut [u8]) {
+    use std::arch::x86_64::*;
+
+    let (panel_bytes, scales_bytes, _) =
+        CompactQ3MatrixView::layout_for(view.out_rows, view.in_cols);
+
+    let mut cb = [0.0f32; 8];
+    let mut mids = [0.0f32; 7];
+    let inv_127 = 1.0f32 / 127.0f32;
+    for i in 0..8 {
+        cb[i] = (K_NF3_I8_LUT8[i] as f32) * inv_127;
+    }
+    for i in 0..7 {
+        mids[i] = 0.5f32 * (cb[i] + cb[i + 1]);
+    }
+
+    let mut cb_pad = [0.0f32; 16];
+    cb_pad[..8].copy_from_slice(&cb);
+    let u_vec = _mm512_loadu_ps(K_NF4_CODEBOOK.as_ptr());
+    let u_sq_vec = _mm512_mul_ps(u_vec, u_vec);
+    let cb_vec = _mm512_loadu_ps(cb_pad.as_ptr());
+    let mid_vecs: [__m512; 7] = [
+        _mm512_set1_ps(mids[0]),
+        _mm512_set1_ps(mids[1]),
+        _mm512_set1_ps(mids[2]),
+        _mm512_set1_ps(mids[3]),
+        _mm512_set1_ps(mids[4]),
+        _mm512_set1_ps(mids[5]),
+        _mm512_set1_ps(mids[6]),
+    ];
+    let ones_i32 = _mm512_set1_epi32(1);
+    let mask0f_256 = _mm256_set1_epi8(0x0f);
+    let three_512 = _mm512_set1_epi8(3);
+
+    let nblk = view.in_cols / 64;
+    let num_panels = (view.out_rows + 3) / 4;
+    let nested_pow2 = view.nested_blocksize.is_power_of_two();
+    let nested_shift = view.nested_blocksize.trailing_zeros();
+    let src_base = view.packed_weights.as_ptr();
+    let dst_base = dst.as_mut_ptr();
+
+    for p_idx in 0..num_panels {
+        let panel_off = p_idx * panel_bytes;
+        let pk_base = panel_off + scales_bytes;
+        for r_in in 0..4usize {
+            let row = p_idx * 4 + r_in;
+            if row >= view.out_rows {
+                for b in 0..nblk {
+                    let sc_off = panel_off + b * 8 + r_in * 2;
+                    let row_off = pk_base + b * 96 + r_in * 24;
+                    std::ptr::write_bytes(dst_base.add(sc_off), 0, 2);
+                    std::ptr::write_bytes(dst_base.add(row_off), 0, 24);
                 }
-
-                let rms = (sq_sum * (1.0f32 / 64.0f32) + 1e-12f32).sqrt();
-                let mut sc = (rms * 2.5f32).max(1e-12f32);
-                let mut idx_eo = [0u8; 64];
-
-                for _ in 0..3 {
-                    let inv_sc = 1.0f32 / sc;
-                    let mut num = 0.0f32;
-                    let mut den = 0.0f32;
-                    for j in 0..64usize {
-                        let wn = w_eo[j] * inv_sc;
-                        let mut q = 0usize;
-                        if wn > mids[3] {
-                            q = 4;
-                            if wn > mids[5] {
-                                q = if wn > mids[6] { 7 } else { 6 };
-                            } else if wn > mids[4] {
-                                q = 5;
-                            }
-                        } else if wn > mids[1] {
-                            q = if wn > mids[2] { 3 } else { 2 };
-                        } else if wn > mids[0] {
-                            q = 1;
-                        }
-                        idx_eo[j] = q as u8;
-                        let c = cb[q];
-                        num = w_eo[j].mul_add(c, num);
-                        den = c.mul_add(c, den);
-                    }
-                    if den > 1e-12f32 {
-                        sc = (num / den).max(1e-12f32);
-                    }
-                }
-
-                let sc_bf16 = f32_to_bf16(sc * inv_127).to_le_bytes();
+                continue;
+            }
+            for b in 0..nblk {
+                let blk_idx = row * nblk + b;
+                let absmax = if let Some(qa) = view.q_absmax_u8 {
+                    let ni = if nested_pow2 {
+                        blk_idx >> nested_shift
+                    } else {
+                        blk_idx / view.nested_blocksize
+                    };
+                    view.nested_code[qa[blk_idx] as usize]
+                        .mul_add(view.nested_absmax[ni], view.nested_offset)
+                } else if let Some(ra) = view.raw_absmax_f32 {
+                    ra[blk_idx]
+                } else {
+                    1.0
+                };
                 let sc_off = panel_off + b * 8 + r_in * 2;
-                dst[sc_off] = sc_bf16[0];
-                dst[sc_off + 1] = sc_bf16[1];
-
                 let row_off = pk_base + b * 96 + r_in * 24;
-                for i in 0..16usize {
-                    dst[row_off + i] = (idx_eo[i] & 3)
-                        | ((idx_eo[16 + i] & 3) << 2)
-                        | ((idx_eo[32 + i] & 3) << 4)
-                        | ((idx_eo[48 + i] & 3) << 6);
+                let src_off = blk_idx * 32;
+
+                if absmax <= 1e-12f32 {
+                    pack_nf4_q3_block_scalar(
+                        view.packed_weights,
+                        src_off,
+                        absmax,
+                        &cb,
+                        &mids,
+                        inv_127,
+                        dst,
+                        sc_off,
+                        row_off,
+                    );
+                    continue;
                 }
-                let mut hi_mask = 0u64;
-                for j in 0..64usize {
-                    hi_mask |= (((idx_eo[j] >> 2) & 1) as u64) << j;
+
+                let src_ptr = src_base.add(src_off);
+                let v_raw = _mm256_loadu_si256(src_ptr as *const __m256i);
+                let hi32 = _mm256_and_si256(_mm256_srli_epi16(v_raw, 4), mask0f_256);
+                let lo32 = _mm256_and_si256(v_raw, mask0f_256);
+                let nib64 = _mm512_inserti64x4(_mm512_castsi256_si512(hi32), lo32, 1);
+
+                let mut h0 = [0i32; 16];
+                let mut h1 = [0i32; 16];
+                for i in 0..32usize {
+                    let byte = *src_ptr.add(i) as usize;
+                    h0[byte >> 4] += 1;
+                    h1[byte & 0x0f] += 1;
                 }
-                dst[row_off + 16..row_off + 24].copy_from_slice(&hi_mask.to_le_bytes());
+                let hist_i32 = _mm512_add_epi32(
+                    _mm512_loadu_si512(h0.as_ptr() as *const __m512i),
+                    _mm512_loadu_si512(h1.as_ptr() as *const __m512i),
+                );
+                let hist_f32 = _mm512_cvtepi32_ps(hist_i32);
+                let hist_u = _mm512_mul_ps(hist_f32, u_vec);
+
+                let sq_sum_u = _mm512_reduce_add_ps(_mm512_mul_ps(hist_f32, u_sq_vec));
+                let inv_abs = 1.0f32 / absmax;
+                let eps_u = 1e-12f32 * (inv_abs * inv_abs);
+                let min_sc_u = 1e-12f32 * inv_abs;
+                let rms_u = (sq_sum_u * (1.0f32 / 64.0f32) + eps_u).sqrt();
+                let mut sc_u = (rms_u * 2.5f32).max(min_sc_u);
+
+                let mut q_vec = _mm512_setzero_si512();
+                for _ in 0..3 {
+                    let wn = _mm512_mul_ps(u_vec, _mm512_set1_ps(1.0f32 / sc_u));
+                    q_vec = _mm512_setzero_si512();
+                    q_vec = _mm512_mask_add_epi32(
+                        q_vec,
+                        _mm512_cmp_ps_mask(wn, mid_vecs[0], _CMP_GT_OQ),
+                        q_vec,
+                        ones_i32,
+                    );
+                    q_vec = _mm512_mask_add_epi32(
+                        q_vec,
+                        _mm512_cmp_ps_mask(wn, mid_vecs[1], _CMP_GT_OQ),
+                        q_vec,
+                        ones_i32,
+                    );
+                    q_vec = _mm512_mask_add_epi32(
+                        q_vec,
+                        _mm512_cmp_ps_mask(wn, mid_vecs[2], _CMP_GT_OQ),
+                        q_vec,
+                        ones_i32,
+                    );
+                    q_vec = _mm512_mask_add_epi32(
+                        q_vec,
+                        _mm512_cmp_ps_mask(wn, mid_vecs[3], _CMP_GT_OQ),
+                        q_vec,
+                        ones_i32,
+                    );
+                    q_vec = _mm512_mask_add_epi32(
+                        q_vec,
+                        _mm512_cmp_ps_mask(wn, mid_vecs[4], _CMP_GT_OQ),
+                        q_vec,
+                        ones_i32,
+                    );
+                    q_vec = _mm512_mask_add_epi32(
+                        q_vec,
+                        _mm512_cmp_ps_mask(wn, mid_vecs[5], _CMP_GT_OQ),
+                        q_vec,
+                        ones_i32,
+                    );
+                    q_vec = _mm512_mask_add_epi32(
+                        q_vec,
+                        _mm512_cmp_ps_mask(wn, mid_vecs[6], _CMP_GT_OQ),
+                        q_vec,
+                        ones_i32,
+                    );
+                    let c_vec = _mm512_permutexvar_ps(q_vec, cb_vec);
+                    let num = _mm512_reduce_add_ps(_mm512_mul_ps(hist_u, c_vec));
+                    let den =
+                        _mm512_reduce_add_ps(_mm512_mul_ps(hist_f32, _mm512_mul_ps(c_vec, c_vec)));
+                    if den > 1e-12f32 {
+                        sc_u = (num / den).max(min_sc_u);
+                    }
+                }
+
+                let sc_bf16 = f32_to_bf16((sc_u * absmax).max(1e-12f32) * inv_127).to_le_bytes();
+                *dst_base.add(sc_off) = sc_bf16[0];
+                *dst_base.add(sc_off + 1) = sc_bf16[1];
+
+                let map16_xmm = _mm512_cvtepi32_epi8(q_vec);
+                let map16_zmm = _mm512_castsi128_si512(map16_xmm);
+                let idx64 = _mm512_permutexvar_epi8(nib64, map16_zmm);
+                let hi_mask: u64 = _mm512_cmpgt_epu8_mask(idx64, three_512);
+                let lo_all = _mm512_and_si512(idx64, three_512);
+                let l0 = _mm512_extracti32x4_epi32(lo_all, 0);
+                let l1 = _mm_slli_epi16(_mm512_extracti32x4_epi32(lo_all, 1), 2);
+                let l2 = _mm_slli_epi16(_mm512_extracti32x4_epi32(lo_all, 2), 4);
+                let l3 = _mm_slli_epi16(_mm512_extracti32x4_epi32(lo_all, 3), 6);
+                let packed16 = _mm_or_si128(_mm_or_si128(l0, l1), _mm_or_si128(l2, l3));
+                _mm_storeu_si128(dst_base.add(row_off) as *mut __m128i, packed16);
+                std::ptr::copy_nonoverlapping(
+                    hi_mask.to_le_bytes().as_ptr(),
+                    dst_base.add(row_off + 16),
+                    8,
+                );
             }
         }
     }
@@ -839,5 +1074,91 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn test_pack_nf4_q3_avx512_matches_scalar() {
+        let rows = 130usize; // non-multiple of 4 to exercise padded tail rows
+        let cols = 256usize;
+        let nblk_row = cols / 64;
+        let total_blks = rows * nblk_row;
+
+        let mut packed = vec![0u8; rows * cols / 2];
+        for (i, b) in packed.iter_mut().enumerate() {
+            let hi = ((i * 7 + 3) % 16) as u8;
+            let lo = ((i * 11 + 5) % 16) as u8;
+            *b = (hi << 4) | lo;
+        }
+        let mut raw_abs = Vec::with_capacity(total_blks);
+        for blk in 0..total_blks {
+            if blk == 0 || blk == 17 {
+                raw_abs.push(0.0);
+            } else if blk == 3 || blk == 41 {
+                raw_abs.push(1e-7);
+            } else {
+                raw_abs.push(0.02 + ((blk * 19) % 53) as f32 * 0.015);
+            }
+        }
+        let nested_code = [0.0f32; 256];
+        let nf4_view = Nf4QuantStateView {
+            packed_weights: &packed,
+            q_absmax_u8: None,
+            raw_absmax_f32: Some(&raw_abs),
+            nested_code: &nested_code,
+            nested_absmax: &[],
+            nested_offset: 0.0,
+            blocksize: 64,
+            nested_blocksize: 64,
+            out_rows: rows,
+            in_cols: cols,
+        };
+
+        let (panel_bytes, scales_bytes, total_bytes) = CompactQ3MatrixView::layout_for(rows, cols);
+        let mut buf_scalar = vec![0xAAu8; total_bytes];
+        let mut buf_fast = vec![0x55u8; total_bytes];
+        pack_nf4_view_into_q3_panels_scalar(&nf4_view, &mut buf_scalar);
+        pack_nf4_view_into_q3_panels(&nf4_view, &mut buf_fast);
+
+        // Padded rows (130, 131) in the last panel must be byte-exact zero.
+        let last_panel_off = (rows / 4) * panel_bytes;
+        for r_in in (rows % 4)..4 {
+            for b in 0..nblk_row {
+                let sc_off = last_panel_off + b * 8 + r_in * 2;
+                let row_off = last_panel_off + scales_bytes + b * 96 + r_in * 24;
+                assert_eq!(&buf_fast[sc_off..sc_off + 2], &[0u8; 2]);
+                assert_eq!(&buf_fast[row_off..row_off + 24], &[0u8; 24]);
+            }
+        }
+
+        let v_scalar = CompactQ3MatrixView {
+            rows,
+            cols,
+            panel_bytes,
+            scales_bytes,
+            panel_data: &buf_scalar,
+        };
+        let v_fast = CompactQ3MatrixView {
+            rows,
+            cols,
+            panel_bytes,
+            scales_bytes,
+            panel_data: &buf_fast,
+        };
+        let mut qx = vec![QuantActBlock64::default(); 2 * nblk_row];
+        for t in 0..2 {
+            let x: Vec<f32> = (0..cols)
+                .map(|c| (((t * 31 + c * 23) % 83) as f32 - 41.0) * 0.03)
+                .collect();
+            quantize_activations_even_odd_w4a8(&x, &mut qx[t * nblk_row..(t + 1) * nblk_row]);
+        }
+        let mut y_scalar = vec![0.0f32; 2 * rows];
+        let mut y_fast = vec![0.0f32; 2 * rows];
+        nf3_panel_batched_gemm_view_st(v_scalar, &qx, 2, &mut y_scalar);
+        nf3_panel_batched_gemm_view_st(v_fast, &qx, 2, &mut y_fast);
+        let (cos, max_err) = cosine_sim(&y_fast, &y_scalar);
+        assert!(
+            cos > 0.999999 && max_err < 1e-4,
+            "avx512 pack parity failed: cos={cos} max_err={max_err}"
+        );
     }
 }
