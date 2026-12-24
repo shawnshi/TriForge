@@ -167,7 +167,7 @@ def max_ngram_repeat(text: str, n: int = 8) -> int:
     return max(counts.values()) if counts else 0
 
 
-def build_t4_needle_prompt() -> tuple[str, dict[str, str]]:
+def build_t4_needle_prompt(num_lines: int = 24) -> tuple[str, dict[str, str]]:
     expected = {
         "NODE_ALPHA_LATENCY_MS": "47",
         "NODE_BETA_QUEUE_CAP": "312",
@@ -175,21 +175,30 @@ def build_t4_needle_prompt() -> tuple[str, dict[str, str]]:
         "FAILOVER_CODE": "TRIFORGE-7741",
         "SUM": "377",
     }
+    if num_lines >= 96:
+        fact_pos = (19, 43, 67, 84)
+    else:
+        fact_pos = (
+            max(1, num_lines // 5),
+            max(2, (num_lines * 2) // 5),
+            max(3, (num_lines * 3) // 4),
+            max(4, num_lines - 2),
+        )
     lines = ["Below is a structured operations log from a multi-node inference cluster."]
-    for i in range(1, 25):
+    for i in range(1, num_lines + 1):
         lines.append(
             f"[2026-12-24T12:{i // 60:02d}:{i % 60:02d}Z] shard={i % 8} "
             f"event=heartbeat_ok req_id=rx-{1000 + i} queue_depth={(i * 3) % 19} "
             f"cache_hit_pct={82 + (i % 15)} p99_ms={24 + (i % 11)} "
             f"temp_c={58 + (i % 9)} status=nominal"
         )
-        if i == 5:
+        if i == fact_pos[0]:
             lines.append("[CONFIG-FACT] NODE_ALPHA_LATENCY_MS=47 (verified after BIOS tuning)")
-        if i == 11:
+        if i == fact_pos[1]:
             lines.append("[CONFIG-FACT] NODE_BETA_QUEUE_CAP=312 (burst window cap)")
-        if i == 17:
+        if i == fact_pos[2]:
             lines.append("[CONFIG-FACT] CLUSTER_RESERVE_GIB=18 (UMA safety margin)")
-        if i == 22:
+        if i == fact_pos[3]:
             lines.append("[CONFIG-FACT] FAILOVER_CODE=TRIFORGE-7741 (primary cold-standby token)")
     lines.append(
         "\nFrom the log above, extract the 4 CONFIG-FACT values verbatim and compute "
@@ -505,6 +514,108 @@ def run_quality_suite(port: int, pid: int, label: str) -> dict[str, Any]:
     return results
 
 
+def score_needle(content: str, expected: dict[str, str]) -> tuple[int, dict[str, Any]]:
+    hits = {}
+    for k, exp_v in expected.items():
+        m = re.search(rf"\b{k}\s*=\s*([A-Za-z0-9\-]+)", content)
+        got = m.group(1) if m else None
+        hits[k] = {"expected": exp_v, "got": got, "ok": got == exp_v}
+    return sum(1 for v in hits.values() if v["ok"]), hits
+
+
+def run_longctx_stress_suite(port: int, pid: int, label: str) -> tuple[dict[str, Any], list[str]]:
+    """Stability gate: verify CLI --effort off (reasoning_len==0) + repeated pt~6500 prefill."""
+    results: dict[str, Any] = {}
+    failures: list[str] = []
+
+    # 1. Pressurize + verify --effort off on complex 2-turn Rust codegen
+    t3_turn1_prompt = (
+        "Write a compact, self-contained, dependency-free Rust file (using only `std`) "
+        "implementing `pub struct FixedLru<K, V>` with `K: Eq + Hash + Clone` "
+        "(use a simple `Vec<(K, V)>` or `HashMap` + `Vec<K>` for brevity):\n"
+        "- `pub fn new(cap: usize) -> Self`\n"
+        "- `pub fn get(&mut self, k: &K) -> Option<&V>`\n"
+        "- `pub fn put(&mut self, k: K, v: V)`\n"
+        "- `pub fn len(&self) -> usize`\n"
+        "- `#[cfg(test)] mod tests` with at least 3 unit tests covering insert, update, and LRU eviction.\n"
+        "Output only one ```rust ... ``` code block and no extra prose."
+    )
+    r3_t1 = extract_metrics(
+        http_post_chat(port, [{"role": "user", "content": t3_turn1_prompt}], max_tokens=1600, timeout=240.0),
+        pid,
+    )
+    t3_turn2_prompt = (
+        "Extend `FixedLru<K, V>` with `pub fn remove(&mut self, k: &K) -> Option<V>` and add "
+        "a new unit test verifying that removing a key frees capacity and preserves LRU eviction order. "
+        "Return the complete updated Rust file inside a single ```rust ... ``` code block only."
+    )
+    r3_t2 = extract_metrics(
+        http_post_chat(
+            port,
+            [
+                {"role": "user", "content": t3_turn1_prompt},
+                {"role": "assistant", "content": r3_t1["content"]},
+                {"role": "user", "content": t3_turn2_prompt},
+            ],
+            max_tokens=1600,
+            timeout=240.0,
+        ),
+        pid,
+    )
+    rust_gate = run_rust_test_gate(r3_t2["content"], f"{label}_stress")
+    r3_t2["rust_gate"] = rust_gate
+    print(
+        f"[{label}:T3_RUST_2T] t1_ct={r3_t1['ct']}({r3_t1['finish']},rlen={r3_t1['reasoning_len']}) t1_tps={r3_t1['d_tps']} "
+        f"t2_ct={r3_t2['ct']}({r3_t2['finish']},rlen={r3_t2['reasoning_len']}) t2_tps={r3_t2['d_tps']} "
+        f"compiled={rust_gate['compiled']} passed={rust_gate['passed']} "
+        f"WS={r3_t2['ws_gib']}GiB Free={r3_t2['free_gib']}GiB detail={rust_gate['detail']}",
+        flush=True,
+    )
+    if r3_t1["reasoning_len"] != 0:
+        failures.append(f"T3_RUST_T1 reasoning_len={r3_t1['reasoning_len']} != 0")
+    if r3_t2["reasoning_len"] != 0:
+        failures.append(f"T3_RUST_T2 reasoning_len={r3_t2['reasoning_len']} != 0")
+    results["T3_RUST_T1"] = r3_t1
+    results["T3_RUST_T2"] = r3_t2
+
+    # 2. Cold and repeat pt~6500 long-context needle prompts
+    p6500, expected = build_t4_needle_prompt(num_lines=96)
+    for tag in ("LONGCTX_6500_COLD", "LONGCTX_6500_REPEAT"):
+        m = extract_metrics(
+            http_post_chat(
+                port,
+                [{"role": "user", "content": p6500}],
+                max_tokens=300,
+                timeout=360.0,
+            ),
+            pid,
+        )
+        score, detail = score_needle(m["content"], expected)
+        m["needle_score"] = score
+        m["needle_detail"] = detail
+        print(
+            f"[{label}:{tag}] pt={m['pt']} ct={m['ct']}({m['finish']},rlen={m['reasoning_len']}) "
+            f"ttft={m['ttft_s']}s p_tps={m['p_tps']} d_tps={m['d_tps']} saved={m['saved']} "
+            f"disp={m['disp']} score={score}/5 WS={m['ws_gib']}GiB Free={m['free_gib']}GiB",
+            flush=True,
+        )
+        if m["reasoning_len"] != 0:
+            failures.append(f"{tag} reasoning_len={m['reasoning_len']} != 0")
+        if score != 5:
+            failures.append(f"{tag} needle_score={score}/5 detail={detail}")
+        if "<think>" in m["content"]:
+            failures.append(f"{tag} raw <think> leaked into content")
+        results[tag] = m
+
+    # 3. Verify server /health remains responsive after repeated 6500-token prefills
+    health = http_get_json(f"http://127.0.0.1:{port}/health", timeout=5.0)
+    results["POST_HEALTH_OK"] = bool(health.get("status") == "ok")
+    if not results["POST_HEALTH_OK"]:
+        failures.append(f"post-stress /health unhealthy: {health}")
+    print(f"[{label}:POST_HEALTH] ok={results['POST_HEALTH_OK']} route={health.get('silicon_route')}", flush=True)
+    return results, failures
+
+
 def run_perf_suite(port: int, pid: int, label: str) -> dict[str, Any]:
     cases = [
         ("R2", "Explain 5 key design principles for low-latency Rust inference engines in concise bullet points.", 80),
@@ -601,7 +712,7 @@ def format_report(all_runs: dict[str, Any]) -> str:
 
 def main() -> int:
     ap = argparse.ArgumentParser(description="Anti-noise quality & perf A/B harness for TriForge.")
-    ap.add_argument("--mode", choices=["quality", "perf"], default="quality")
+    ap.add_argument("--mode", choices=["quality", "perf", "longctx-stress"], default="quality")
     ap.add_argument("--ab-bits", action="store_true", help="Run BITS=4 then BITS=3 with cooldown.")
     ap.add_argument("--bits", type=int, choices=[3, 4], default=3)
     ap.add_argument("--cooldown-sec", type=int, default=20)
@@ -617,6 +728,7 @@ def main() -> int:
     ]
 
     all_runs: dict[str, Any] = {}
+    all_failures: list[str] = []
     for idx, (label, bits, port) in enumerate(plan):
         if idx > 0 and args.cooldown_sec > 0:
             print(f"[cooldown] sleeping {args.cooldown_sec}s to reduce STAPM throttling...", flush=True)
@@ -635,6 +747,10 @@ def main() -> int:
             )
             if args.mode == "quality":
                 all_runs[label] = run_quality_suite(port, proc.pid, label)
+            elif args.mode == "longctx-stress":
+                res, fails = run_longctx_stress_suite(port, proc.pid, label)
+                all_runs[label] = res
+                all_failures.extend(f"{label}: {f}" for f in fails)
             else:
                 all_runs[label] = run_perf_suite(port, proc.pid, label)
             if args.report:
@@ -650,6 +766,11 @@ def main() -> int:
         rp.write_text(format_report(all_runs), encoding="utf-8")
         print(f"[report] saved to {rp}", flush=True)
 
+    if all_failures:
+        print(f"[gate] FAILED ({len(all_failures)} issues):", flush=True)
+        for msg in all_failures:
+            print(f"  - {msg}", flush=True)
+        return 1
     return 0
 
 
