@@ -10,7 +10,8 @@
 
 /// $O(1)$ 零权重开销的上下文后缀哈希草稿器（适配代码重构、JSON 结构化生成、RAG 引用与多轮工具调用）
 pub struct PromptLookupDrafter {
-    /// 65536 桶直接映射滚动 3-gram 索引：存储该 3-gram 最近一次出现后的下一个位置下标
+    /// 65536 桶直接映射滚动 4-gram / 3-gram / 2-gram 索引：存储最近一次出现后的下一个位置下标
+    table_4gram: Vec<u32>,
     table_3gram: Vec<u32>,
     table_2gram: Vec<u32>,
     indexed_len: usize,
@@ -21,6 +22,7 @@ pub struct PromptLookupDrafter {
 impl PromptLookupDrafter {
     pub fn new() -> Self {
         Self {
+            table_4gram: vec![u32::MAX; 65_536],
             table_3gram: vec![u32::MAX; 65_536],
             table_2gram: vec![u32::MAX; 65_536],
             indexed_len: 0,
@@ -30,12 +32,13 @@ impl PromptLookupDrafter {
     }
 
     pub fn reset(&mut self) {
+        self.table_4gram.fill(u32::MAX);
         self.table_3gram.fill(u32::MAX);
         self.table_2gram.fill(u32::MAX);
         self.indexed_len = 0;
     }
 
-    /// 增量索引新增历史序列，摊销耗时 < 15 ns/token
+    /// 增量索引新增历史序列，摊销耗时 < 20 ns/token
     pub fn ingest_history(&mut self, history: &[u32]) {
         let len = history.len();
         if len < 3 {
@@ -49,40 +52,92 @@ impl PromptLookupDrafter {
             self.table_2gram[h2] = (pos + 1) as u32;
             let h3 = hash_3gram(history[pos - 2], history[pos - 1], history[pos]);
             self.table_3gram[h3] = (pos + 1) as u32;
+            if pos >= 3 {
+                let h4 = hash_4gram(
+                    history[pos - 3],
+                    history[pos - 2],
+                    history[pos - 1],
+                    history[pos],
+                );
+                self.table_4gram[h4] = (pos + 1) as u32;
+            }
         }
         self.indexed_len = len - 1;
     }
 
-    /// 在 `< 400 ns` 内零模型读取生成最多 `max_draft` (默认 6~8) 个候选草稿 Token
+    /// 在 `< 400 ns` 内零模型读取生成候选草稿 Token（4-gram 最高 max_draft，3-gram 限 8，2-gram 限 4）
     pub fn propose_draft(&mut self, history: &[u32], max_draft: usize) -> Vec<u32> {
+        self.propose_draft_min_ngram(history, max_draft, 2)
+    }
+
+    /// 带最小 n-gram 门槛的草稿生成：当原生 MTP 已同步时传 `min_ngram = 3` 屏蔽低命中率 2-gram 散文噪声。
+    pub fn propose_draft_min_ngram(
+        &mut self,
+        history: &[u32],
+        max_draft: usize,
+        min_ngram: usize,
+    ) -> Vec<u32> {
         self.ingest_history(history);
         let n = history.len();
         if n < 3 || max_draft == 0 {
             return Vec::new();
         }
 
-        let h3 = hash_3gram(history[n - 3], history[n - 2], history[n - 1]);
-        let mut match_next = self.table_3gram[h3] as usize;
+        let mut match_next = usize::MAX;
+        let mut cap = 0usize;
 
-        let valid_3 = match_next < n
-            && match_next >= 3
-            && history[match_next - 3] == history[n - 3]
-            && history[match_next - 2] == history[n - 2]
-            && history[match_next - 1] == history[n - 1];
-
-        if !valid_3 {
-            let h2 = hash_2gram(history[n - 2], history[n - 1]);
-            match_next = self.table_2gram[h2] as usize;
-            let valid_2 = match_next < n
-                && match_next >= 2
-                && history[match_next - 2] == history[n - 2]
-                && history[match_next - 1] == history[n - 1];
-            if !valid_2 {
-                return Vec::new();
+        if n >= 4 {
+            let h4 = hash_4gram(
+                history[n - 4],
+                history[n - 3],
+                history[n - 2],
+                history[n - 1],
+            );
+            let m4 = self.table_4gram[h4] as usize;
+            if m4 < n
+                && m4 >= 4
+                && history[m4 - 4] == history[n - 4]
+                && history[m4 - 3] == history[n - 3]
+                && history[m4 - 2] == history[n - 2]
+                && history[m4 - 1] == history[n - 1]
+            {
+                match_next = m4;
+                cap = max_draft;
             }
         }
 
-        let avail = (n - match_next).min(max_draft);
+        if match_next == usize::MAX && min_ngram <= 3 {
+            let h3 = hash_3gram(history[n - 3], history[n - 2], history[n - 1]);
+            let m3 = self.table_3gram[h3] as usize;
+            if m3 < n
+                && m3 >= 3
+                && history[m3 - 3] == history[n - 3]
+                && history[m3 - 2] == history[n - 2]
+                && history[m3 - 1] == history[n - 1]
+            {
+                match_next = m3;
+                cap = max_draft.min(8);
+            }
+        }
+
+        if match_next == usize::MAX && min_ngram <= 2 {
+            let h2 = hash_2gram(history[n - 2], history[n - 1]);
+            let m2 = self.table_2gram[h2] as usize;
+            if m2 < n
+                && m2 >= 2
+                && history[m2 - 2] == history[n - 2]
+                && history[m2 - 1] == history[n - 1]
+            {
+                match_next = m2;
+                cap = max_draft.min(4);
+            }
+        }
+
+        if match_next == usize::MAX || cap == 0 {
+            return Vec::new();
+        }
+
+        let avail = (n - match_next).min(cap);
         let drafted = history[match_next..match_next + avail].to_vec();
         self.total_drafted += drafted.len() as u64;
         drafted
@@ -109,6 +164,16 @@ fn hash_3gram(a: u32, b: u32, c: u32) -> usize {
         .wrapping_mul(0x9E37_79B9_7F4A_7C15)
         .wrapping_add((b as u64).wrapping_mul(0xBF58_476D_1CE4_E5B9))
         .wrapping_add((c as u64).wrapping_mul(0x94D0_49BB_1331_11EB));
+    ((v ^ (v >> 32)) as usize) & 0xFFFF
+}
+
+#[inline(always)]
+fn hash_4gram(a: u32, b: u32, c: u32, d: u32) -> usize {
+    let v = (a as u64)
+        .wrapping_mul(0x9E37_79B9_7F4A_7C15)
+        .wrapping_add((b as u64).wrapping_mul(0xBF58_476D_1CE4_E5B9))
+        .wrapping_add((c as u64).wrapping_mul(0x94D0_49BB_1331_11EB))
+        .wrapping_add((d as u64).wrapping_mul(0x517C_C1B7_2722_0A95));
     ((v ^ (v >> 32)) as usize) & 0xFFFF
 }
 
@@ -432,5 +497,46 @@ mod tests {
         let (c2, a2) = verify_speculative_greedy_or_sampled(&draft, &mismatch, 2);
         assert_eq!(a2, 1);
         assert_eq!(c2, vec![10, 99]);
+    }
+
+    #[test]
+    fn test_prompt_lookup_4gram_precedence_and_depth_caps() {
+        let mut d = PromptLookupDrafter::new();
+        // 4-gram match yields up to 16 tokens
+        let mut hist4: Vec<u32> = (1..=30).collect();
+        hist4.extend_from_slice(&[1, 2, 3, 4]);
+        let got4 = d.propose_draft(&hist4, 16);
+        assert_eq!(got4.len(), 16);
+        assert_eq!(got4, (5..=20).collect::<Vec<u32>>());
+
+        // 3-gram-only match caps at 8 tokens
+        d.reset();
+        let mut hist3: Vec<u32> = (1..=30).collect();
+        hist3.extend_from_slice(&[99, 2, 3, 4]);
+        let got3 = d.propose_draft(&hist3, 16);
+        assert_eq!(got3.len(), 8);
+        assert_eq!(got3, (5..=12).collect::<Vec<u32>>());
+
+        // 2-gram-only match caps at 4 tokens
+        d.reset();
+        let mut hist2: Vec<u32> = (1..=30).collect();
+        hist2.extend_from_slice(&[99, 98, 3, 4]);
+        let got2 = d.propose_draft(&hist2, 16);
+        assert_eq!(got2.len(), 4);
+        assert_eq!(got2, (5..=8).collect::<Vec<u32>>());
+    }
+
+    #[test]
+    fn test_prompt_lookup_min_ngram_3_skips_2gram() {
+        let mut d = PromptLookupDrafter::new();
+        let mut hist2: Vec<u32> = (1..=30).collect();
+        hist2.extend_from_slice(&[99, 98, 3, 4]);
+        assert!(d.propose_draft_min_ngram(&hist2, 16, 3).is_empty());
+        assert_eq!(d.propose_draft_min_ngram(&hist2, 16, 2).len(), 4);
+
+        d.reset();
+        let mut hist3: Vec<u32> = (1..=30).collect();
+        hist3.extend_from_slice(&[99, 2, 3, 4]);
+        assert_eq!(d.propose_draft_min_ngram(&hist3, 16, 3).len(), 8);
     }
 }

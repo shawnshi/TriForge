@@ -15,19 +15,21 @@ use std::time::{Duration, Instant};
 use qwen4_hal_rocm::{RocmDriverContext, RocmNf4Staging, RocmPrefillArena, RocmZeroCopyView};
 use qwen4_hal_win32::{
     elevate_process_and_lock_working_set, prefetch_memory_ranges, query_memory_telemetry,
-    set_current_thread_below_normal_priority, trim_process_working_set,
-    ReadOnlyMmap,
+    query_power_supply_telemetry, set_current_thread_below_normal_priority,
+    trim_process_working_set, ReadOnlyMmap,
 };
 use qwen4_kernels_zen5::{
-    bf16_to_f32, causal_conv1d_silu_soa_zen5, dot4_rows_bf16_zen5, f32_to_bf16,
-    gdn_recurrent_step_zen5, grouped_rmsnorm_1p_zen5, hc_collapse_gated_mean_zen5,
-    l2_norm_heads_zen5, nf4_w4a8_batched_gemm, nf4_w4a8_batched_gemm_rows_st,
-    nf4_w4a8_batched_gemm_st, nf4_w4a8_gemv_rows_st,
-    q4_0_batched_gemm, q4_0_batched_gemm_st, q4_0_batched_gemm_view, q4_0_batched_gemm_view_st,
-    q8_0_batched_gemm, q8_0_batched_gemm_st, quantize_activations_even_odd_w4a8, rmsnorm_1p_zen5,
-    silu_scale_inplace_zen5, swiglu_zen5, weighted_accum_f32_zen5, CompactQ4Matrix,
-    CompactQ4MatrixView, CompactQ8Matrix, CpuIsaCapabilities, Nf4QuantStateView, QuantActBlock64,
-    Zen5SpinPool,
+    bf16_to_f32, causal_conv1d_silu_soa_batch_zen5, causal_conv1d_silu_soa_zen5,
+    dot4_rows_bf16_zen5, f32_to_bf16, gdn_recurrent_step_batch_zen5, gdn_recurrent_step_zen5,
+    grouped_rmsnorm_1p_zen5, hc_collapse_gated_mean_zen5, l2_norm_heads_zen5,
+    nf3_panel_batched_gemm_view_st, nf4_panel_batched_gemm_view_st, nf4_w4a8_batched_gemm,
+    nf4_w4a8_batched_gemm_rows_st, nf4_w4a8_batched_gemm_st, nf4_w4a8_gemv_rows_st,
+    pack_nf4_view_into_panels, pack_nf4_view_into_q3_panels, q4_0_batched_gemm,
+    q4_0_batched_gemm_st, q4_0_batched_gemm_view, q4_0_batched_gemm_view_st, q8_0_batched_gemm,
+    q8_0_batched_gemm_st, quantize_activations_even_odd_w4a8, rmsnorm_1p_zen5,
+    silu_scale_inplace_zen5, swiglu_zen5, weighted_accum_f32_zen5, CompactQ3MatrixView,
+    CompactQ4Matrix, CompactQ4MatrixView, CompactQ8Matrix, CpuIsaCapabilities, Nf4QuantStateView,
+    QuantActBlock64, Zen5SpinPool,
 };
 
 use crate::arena::{
@@ -35,7 +37,7 @@ use crate::arena::{
     RadixPrefixCache, MAX_SPAN_BATCH,
 };
 use crate::config::{LayerKind, Qwen4MoeConfig, Qwen4TextConfig, SamplingParams};
-use crate::engram_nvme::AsyncNvmeEngramEngine;
+use crate::engram_nvme::{AsyncNvmeEngramEngine, ENGRAM_MAX_BATCH};
 use crate::safetensors::{MultiShardSafetensors, TensorDtype, VisionMountReport};
 use crate::speculative::{
     verify_speculative_with_stops, CrossSiliconDraftRingBuffer, PromptLookupDrafter,
@@ -57,6 +59,54 @@ fn parse_mtp_max_k(val: Option<&str>) -> usize {
 #[inline]
 fn resolve_mtp_max_k() -> usize {
     parse_mtp_max_k(std::env::var("TRIFORGE_MTP_K").ok().as_deref())
+}
+
+/// Returns `(max_k, is_adaptive, margin_k2, margin_k3)`.
+fn resolve_mtp_adaptive_config() -> (usize, bool, f32, f32) {
+    let margin_k2 = std::env::var("TRIFORGE_MTP_MARGIN_K2")
+        .ok()
+        .and_then(|v| v.trim().parse::<f32>().ok())
+        .unwrap_or(1.8);
+    let margin_k3 = std::env::var("TRIFORGE_MTP_MARGIN_K3")
+        .ok()
+        .and_then(|v| v.trim().parse::<f32>().ok())
+        .unwrap_or(2.4);
+    if let Ok(explicit_k) = std::env::var("TRIFORGE_MTP_K") {
+        let k = parse_mtp_max_k(Some(&explicit_k));
+        let adaptive =
+            k >= 2 && std::env::var("TRIFORGE_MTP_ADAPTIVE").ok().as_deref() == Some("1");
+        return (k, adaptive, margin_k2, margin_k3);
+    }
+    if let Ok(ad) = std::env::var("TRIFORGE_MTP_ADAPTIVE") {
+        let lv = ad.trim().to_ascii_lowercase();
+        if lv == "0" || lv == "false" || lv == "off" {
+            return (1, false, 0.0, 0.0);
+        }
+    }
+    let max_k = std::env::var("TRIFORGE_MTP_ADAPTIVE_MAX_K")
+        .ok()
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .unwrap_or(3)
+        .clamp(1, 4);
+    (max_k, max_k >= 2, margin_k2, margin_k3)
+}
+
+#[inline]
+fn resolve_trim_avail_gib(default_gib: f64) -> f64 {
+    std::env::var("TRIFORGE_TRIM_AVAIL_GIB")
+        .ok()
+        .and_then(|v| v.trim().parse::<f64>().ok())
+        .map(|v| v.clamp(0.0, 8.0))
+        .unwrap_or(default_gib)
+}
+
+#[inline]
+fn resolve_pld_max_k(default_k: usize) -> usize {
+    std::env::var("TRIFORGE_PLD_MAX_K")
+        .ok()
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .map(|v| v.clamp(1, 16))
+        .unwrap_or(default_k)
 }
 
 /// Bounded thinking-token budget guard that injects `</think>\n` once `think_limit` is reached,
@@ -357,6 +407,606 @@ impl MtpQ4ExpertBankMmap {
             self.mmap.as_slice().as_ptr() as usize + MTP_Q4_CACHE_HEADER_BYTES,
             self.num_experts * self.expert_stride_bytes,
         )
+    }
+}
+
+const HOT_MOE_CACHE_MAGIC: &[u8; 8] = b"TFHMOE01";
+const HOT_MOE_Q3_CACHE_MAGIC: &[u8; 8] = b"TFHMOE03";
+const HOT_MOE_CACHE_HEADER_BYTES: usize = 128;
+
+fn resolve_hot_moe_bits() -> usize {
+    if let Ok(v) = std::env::var("TRIFORGE_HOT_MOE_BITS") {
+        if v.trim() == "4" {
+            return 4;
+        }
+        if v.trim() == "3" {
+            return 3;
+        }
+    }
+    3
+}
+
+fn resolve_hot_moe_k(num_experts: usize, is_q3: bool) -> usize {
+    if let Ok(v) = std::env::var("TRIFORGE_HOT_MOE_K") {
+        if let Ok(k) = v.trim().parse::<usize>() {
+            return k.min(num_experts);
+        }
+    }
+    let default_k = if is_q3 { 160usize } else { 128usize };
+    default_k.min(num_experts)
+}
+
+#[derive(Clone, Copy)]
+enum RoutedExpertPair<'a> {
+    Nf4(Nf4QuantStateView<'a>, Nf4QuantStateView<'a>),
+    CompactNf4(CompactQ4MatrixView<'a>, CompactQ4MatrixView<'a>),
+    CompactNf3(CompactQ3MatrixView<'a>, CompactQ3MatrixView<'a>),
+}
+
+/// 主模型 40 层热专家 4-row-tiled NF4 (4-bit) / NF3_opt (3.25 bpw) 面板只读 mmap 银行（0 MiB 私有堆）。
+struct HotMoeNf4BankMmap {
+    mmap: ReadOnlyMmap,
+    is_q3: bool,
+    num_layers: usize,
+    num_experts: usize,
+    hot_k: usize,
+    gu_rows: usize,
+    gu_cols: usize,
+    gu_panel_bytes: usize,
+    gu_scales_bytes: usize,
+    gu_expert_bytes: usize,
+    dn_rows: usize,
+    dn_cols: usize,
+    dn_panel_bytes: usize,
+    dn_scales_bytes: usize,
+    dn_expert_bytes: usize,
+    expert_stride_bytes: usize,
+    layer_stride_bytes: usize,
+    body_offset: usize,
+    hot_ids: Vec<Vec<u16>>,
+    slot_lookup: Vec<[u16; 256]>,
+}
+
+impl HotMoeNf4BankMmap {
+    fn default_cache_path_for(is_q3: bool) -> Option<PathBuf> {
+        if let Some(v) = std::env::var_os("TRIFORGE_HOT_MOE_CACHE") {
+            if !v.is_empty() {
+                return Some(PathBuf::from(v));
+            }
+        }
+        let home = std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME"))?;
+        let fname = if is_q3 {
+            "hot_moe_nf3_panels_v1.bin"
+        } else {
+            "hot_moe_nf4_panels_v1.bin"
+        };
+        Some(PathBuf::from(home).join(".qwen4_foundry").join("cache").join(fname))
+    }
+
+    fn compute_weight_fingerprint(
+        st: &MultiShardSafetensors,
+        bw: &BoundModelWeights,
+    ) -> Option<u64> {
+        if bw.layers.is_empty() {
+            return None;
+        }
+        fn mix(h: &mut u64, bytes: &[u8]) {
+            for &b in bytes {
+                *h ^= b as u64;
+                *h = h.wrapping_mul(0x0000_0100_0000_01b3);
+            }
+        }
+        fn mix_sample(h: &mut u64, slice: &[u8]) {
+            mix(h, &(slice.len() as u64).to_le_bytes());
+            if slice.is_empty() {
+                return;
+            }
+            let take = slice.len().min(64);
+            mix(h, &slice[..take]);
+            let mid = slice.len() / 2;
+            let mid_start = mid.saturating_sub(take / 2);
+            mix(h, &slice[mid_start..(mid_start + take).min(slice.len())]);
+            let tail_start = slice.len().saturating_sub(take);
+            mix(h, &slice[tail_start..]);
+        }
+        let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+        mix(&mut h, &(bw.layers.len() as u64).to_le_bytes());
+        let first_idx = 0usize;
+        let last_idx = bw.layers.len() - 1;
+        for &li in &[first_idx, last_idx] {
+            let layer = &bw.layers[li];
+            let gu_rb = layer.routed_gate_up.as_ref()?.resolve_bank(st)?;
+            let dn_rb = layer.routed_down.as_ref()?.resolve_bank(st)?;
+            let (gp, _, ga, _, gn) = gu_rb.raw_bank_layout();
+            let (dp, _, da, _, dn) = dn_rb.raw_bank_layout();
+            let gv = gu_rb.slice_expert(0);
+            let dv = dn_rb.slice_expert(0);
+            mix(&mut h, &(gn as u64).to_le_bytes());
+            mix(&mut h, &(dn as u64).to_le_bytes());
+            mix(&mut h, &[u8::from(gp == 0)]);
+            mix(&mut h, &[u8::from(dp == 0)]);
+            mix(&mut h, &[u8::from(ga == 0)]);
+            mix(&mut h, &[u8::from(da == 0)]);
+            mix_sample(&mut h, gv.packed_weights);
+            if let Some(qa) = gv.q_absmax_u8 {
+                mix_sample(&mut h, qa);
+            }
+            mix_sample(&mut h, dv.packed_weights);
+            if let Some(qa) = dv.q_absmax_u8 {
+                mix_sample(&mut h, qa);
+            }
+            if li == last_idx && first_idx == last_idx {
+                break;
+            }
+        }
+        Some(h)
+    }
+
+    fn extract_layer_shapes(
+        st: &MultiShardSafetensors,
+        bw: &BoundModelWeights,
+        default_num_experts: usize,
+    ) -> Option<(usize, usize, usize, usize, usize, usize)> {
+        if bw.layers.is_empty() || default_num_experts == 0 || default_num_experts > 256 {
+            return None;
+        }
+        let l0 = &bw.layers[0];
+        let gu0 = l0.routed_gate_up.as_ref()?.resolve_bank(st)?;
+        let dn0 = l0.routed_down.as_ref()?.resolve_bank(st)?;
+        let gu_v = gu0.slice_expert(0);
+        let dn_v = dn0.slice_expert(0);
+        if gu_v.blocksize != 64
+            || dn_v.blocksize != 64
+            || gu_v.in_cols % 64 != 0
+            || dn_v.in_cols % 64 != 0
+        {
+            return None;
+        }
+        let num_experts = gu0.bank.num_experts.min(dn0.bank.num_experts).min(default_num_experts);
+        if num_experts == 0 {
+            return None;
+        }
+        let gu_rows = gu_v.out_rows;
+        let gu_cols = gu_v.in_cols;
+        let dn_rows = dn_v.out_rows;
+        let dn_cols = dn_v.in_cols;
+        for layer in &bw.layers[1..] {
+            let gu = layer.routed_gate_up.as_ref()?.resolve_bank(st)?;
+            let dn = layer.routed_down.as_ref()?.resolve_bank(st)?;
+            if gu.bank.num_experts < num_experts
+                || dn.bank.num_experts < num_experts
+                || gu.bank.expert_out_rows != gu_rows
+                || gu.bank.expert_in_cols != gu_cols
+                || dn.bank.expert_out_rows != dn_rows
+                || dn.bank.expert_in_cols != dn_cols
+            {
+                return None;
+            }
+        }
+        Some((bw.layers.len(), num_experts, gu_rows, gu_cols, dn_rows, dn_cols))
+    }
+
+    #[cfg(test)]
+    #[allow(clippy::too_many_arguments)]
+    fn try_open_validated(
+        path: &Path,
+        num_layers: usize,
+        num_experts: usize,
+        hot_k: usize,
+        gu_rows: usize,
+        gu_cols: usize,
+        dn_rows: usize,
+        dn_cols: usize,
+        fingerprint: u64,
+    ) -> Option<Self> {
+        Self::try_open_validated_fmt(
+            path,
+            false,
+            num_layers,
+            num_experts,
+            hot_k,
+            gu_rows,
+            gu_cols,
+            dn_rows,
+            dn_cols,
+            fingerprint,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn try_open_validated_fmt(
+        path: &Path,
+        is_q3: bool,
+        num_layers: usize,
+        num_experts: usize,
+        hot_k: usize,
+        gu_rows: usize,
+        gu_cols: usize,
+        dn_rows: usize,
+        dn_cols: usize,
+        fingerprint: u64,
+    ) -> Option<Self> {
+        if hot_k == 0
+            || hot_k > num_experts
+            || num_experts > 256
+            || gu_cols % 64 != 0
+            || dn_cols % 64 != 0
+        {
+            return None;
+        }
+        let (gu_panel_bytes, gu_scales_bytes, gu_expert_bytes) = if is_q3 {
+            CompactQ3MatrixView::layout_for(gu_rows, gu_cols)
+        } else {
+            CompactQ4Matrix::layout_for(gu_rows, gu_cols)
+        };
+        let (dn_panel_bytes, dn_scales_bytes, dn_expert_bytes) = if is_q3 {
+            CompactQ3MatrixView::layout_for(dn_rows, dn_cols)
+        } else {
+            CompactQ4Matrix::layout_for(dn_rows, dn_cols)
+        };
+        let expert_stride_bytes = gu_expert_bytes.checked_add(dn_expert_bytes)?;
+        let layer_stride_bytes = hot_k.checked_mul(expert_stride_bytes)?;
+        let ids_bytes = num_layers.checked_mul(hot_k)?.checked_mul(2)?;
+        let body_offset = (HOT_MOE_CACHE_HEADER_BYTES.checked_add(ids_bytes)? + 4095) & !4095;
+        let expected_len =
+            body_offset.checked_add(num_layers.checked_mul(layer_stride_bytes)?)?;
+
+        let mmap = ReadOnlyMmap::open(path).ok()?;
+        let data = mmap.as_slice();
+        if data.len() != expected_len || data.len() < body_offset {
+            return None;
+        }
+        let expected_magic = if is_q3 {
+            HOT_MOE_Q3_CACHE_MAGIC
+        } else {
+            HOT_MOE_CACHE_MAGIC
+        };
+        if &data[0..8] != expected_magic {
+            return None;
+        }
+        let read_u64 = |off: usize| -> Option<u64> {
+            Some(u64::from_le_bytes(data[off..off + 8].try_into().ok()?))
+        };
+        if read_u64(8)? as usize != num_layers
+            || read_u64(16)? as usize != num_experts
+            || read_u64(24)? as usize != hot_k
+            || read_u64(32)? as usize != gu_rows
+            || read_u64(40)? as usize != gu_cols
+            || read_u64(48)? as usize != dn_rows
+            || read_u64(56)? as usize != dn_cols
+            || read_u64(64)? as usize != gu_panel_bytes
+            || read_u64(72)? as usize != gu_scales_bytes
+            || read_u64(80)? as usize != gu_expert_bytes
+            || read_u64(88)? as usize != dn_panel_bytes
+            || read_u64(96)? as usize != dn_scales_bytes
+            || read_u64(104)? as usize != dn_expert_bytes
+            || read_u64(112)? as usize != body_offset
+            || read_u64(120)? != fingerprint
+        {
+            return None;
+        }
+
+        let mut hot_ids = Vec::with_capacity(num_layers);
+        let mut slot_lookup = Vec::with_capacity(num_layers);
+        let mut off = HOT_MOE_CACHE_HEADER_BYTES;
+        for _ in 0..num_layers {
+            let mut ids = Vec::with_capacity(hot_k);
+            let mut lut = [u16::MAX; 256];
+            for s in 0..hot_k {
+                let eid = u16::from_le_bytes([data[off], data[off + 1]]) as usize;
+                off += 2;
+                if eid >= num_experts || lut[eid] != u16::MAX {
+                    return None;
+                }
+                lut[eid] = s as u16;
+                ids.push(eid as u16);
+            }
+            hot_ids.push(ids);
+            slot_lookup.push(lut);
+        }
+
+        Some(Self {
+            mmap,
+            is_q3,
+            num_layers,
+            num_experts,
+            hot_k,
+            gu_rows,
+            gu_cols,
+            gu_panel_bytes,
+            gu_scales_bytes,
+            gu_expert_bytes,
+            dn_rows,
+            dn_cols,
+            dn_panel_bytes,
+            dn_scales_bytes,
+            dn_expert_bytes,
+            expert_stride_bytes,
+            layer_stride_bytes,
+            body_offset,
+            hot_ids,
+            slot_lookup,
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn build_and_open(
+        path: &Path,
+        is_q3: bool,
+        st: &MultiShardSafetensors,
+        bw: &BoundModelWeights,
+        default_num_experts: usize,
+        hot_counts: &[[u32; 256]],
+        hot_k: usize,
+        pool: &Zen5SpinPool,
+    ) -> Result<Self, String> {
+        use std::io::Write;
+
+        let (num_layers, num_experts, gu_rows, gu_cols, dn_rows, dn_cols) =
+            Self::extract_layer_shapes(st, bw, default_num_experts)
+                .ok_or_else(|| "HotMoE shape validation failed".to_string())?;
+        if hot_counts.len() < num_layers {
+            return Err("HotMoE hot_counts shorter than layer count".to_string());
+        }
+        let hot_k = hot_k.min(num_experts);
+        if hot_k == 0 {
+            return Err("HotMoE hot_k must be > 0".to_string());
+        }
+        let fingerprint = Self::compute_weight_fingerprint(st, bw)
+            .ok_or_else(|| "HotMoE weight fingerprint failed".to_string())?;
+
+        let (gu_panel_bytes, gu_scales_bytes, gu_expert_bytes) = if is_q3 {
+            CompactQ3MatrixView::layout_for(gu_rows, gu_cols)
+        } else {
+            CompactQ4Matrix::layout_for(gu_rows, gu_cols)
+        };
+        let (dn_panel_bytes, dn_scales_bytes, dn_expert_bytes) = if is_q3 {
+            CompactQ3MatrixView::layout_for(dn_rows, dn_cols)
+        } else {
+            CompactQ4Matrix::layout_for(dn_rows, dn_cols)
+        };
+        let expert_stride_bytes = gu_expert_bytes
+            .checked_add(dn_expert_bytes)
+            .ok_or_else(|| "HotMoE stride overflow".to_string())?;
+        let layer_stride_bytes = hot_k
+            .checked_mul(expert_stride_bytes)
+            .ok_or_else(|| "HotMoE layer stride overflow".to_string())?;
+        let ids_bytes = num_layers
+            .checked_mul(hot_k)
+            .and_then(|v| v.checked_mul(2))
+            .ok_or_else(|| "HotMoE ids size overflow".to_string())?;
+        let body_offset = (HOT_MOE_CACHE_HEADER_BYTES + ids_bytes + 4095) & !4095;
+
+        let mut hot_ids: Vec<Vec<u16>> = Vec::with_capacity(num_layers);
+        for l_idx in 0..num_layers {
+            let mut order: Vec<usize> = (0..num_experts).collect();
+            let lc = &hot_counts[l_idx];
+            order.sort_unstable_by(|&a, &b| lc[b].cmp(&lc[a]).then_with(|| a.cmp(&b)));
+            hot_ids.push(order.into_iter().take(hot_k).map(|e| e as u16).collect());
+        }
+
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent)
+                    .map_err(|e| format!("create HotMoE cache dir failed: {e}"))?;
+            }
+        }
+        let tmp_path = path.with_extension("bin.tmp");
+        let file = std::fs::File::create(&tmp_path)
+            .map_err(|e| format!("create HotMoE cache tmp failed: {e}"))?;
+        let mut writer = std::io::BufWriter::with_capacity(4 * 1024 * 1024, file);
+
+        let magic = if is_q3 {
+            HOT_MOE_Q3_CACHE_MAGIC
+        } else {
+            HOT_MOE_CACHE_MAGIC
+        };
+        let mut hdr = [0u8; HOT_MOE_CACHE_HEADER_BYTES];
+        hdr[0..8].copy_from_slice(magic);
+        hdr[8..16].copy_from_slice(&(num_layers as u64).to_le_bytes());
+        hdr[16..24].copy_from_slice(&(num_experts as u64).to_le_bytes());
+        hdr[24..32].copy_from_slice(&(hot_k as u64).to_le_bytes());
+        hdr[32..40].copy_from_slice(&(gu_rows as u64).to_le_bytes());
+        hdr[40..48].copy_from_slice(&(gu_cols as u64).to_le_bytes());
+        hdr[48..56].copy_from_slice(&(dn_rows as u64).to_le_bytes());
+        hdr[56..64].copy_from_slice(&(dn_cols as u64).to_le_bytes());
+        hdr[64..72].copy_from_slice(&(gu_panel_bytes as u64).to_le_bytes());
+        hdr[72..80].copy_from_slice(&(gu_scales_bytes as u64).to_le_bytes());
+        hdr[80..88].copy_from_slice(&(gu_expert_bytes as u64).to_le_bytes());
+        hdr[88..96].copy_from_slice(&(dn_panel_bytes as u64).to_le_bytes());
+        hdr[96..104].copy_from_slice(&(dn_scales_bytes as u64).to_le_bytes());
+        hdr[104..112].copy_from_slice(&(dn_expert_bytes as u64).to_le_bytes());
+        hdr[112..120].copy_from_slice(&(body_offset as u64).to_le_bytes());
+        hdr[120..128].copy_from_slice(&fingerprint.to_le_bytes());
+        writer
+            .write_all(&hdr)
+            .map_err(|e| format!("write HotMoE header failed: {e}"))?;
+        for ids in &hot_ids {
+            for &eid in ids {
+                writer
+                    .write_all(&eid.to_le_bytes())
+                    .map_err(|e| format!("write HotMoE id failed: {e}"))?;
+            }
+        }
+        let pad_len = body_offset - (HOT_MOE_CACHE_HEADER_BYTES + ids_bytes);
+        if pad_len > 0 {
+            let zeros = vec![0u8; pad_len];
+            writer
+                .write_all(&zeros)
+                .map_err(|e| format!("write HotMoE padding failed: {e}"))?;
+        }
+
+        let mut layer_buf = vec![0u8; layer_stride_bytes];
+        for l_idx in 0..num_layers {
+            let layer = &bw.layers[l_idx];
+            let gu_rb = layer
+                .routed_gate_up
+                .as_ref()
+                .and_then(|b| b.resolve_bank(st))
+                .ok_or_else(|| format!("HotMoE missing gate_up bank at layer {l_idx}"))?;
+            let dn_rb = layer
+                .routed_down
+                .as_ref()
+                .and_then(|b| b.resolve_bank(st))
+                .ok_or_else(|| format!("HotMoE missing down bank at layer {l_idx}"))?;
+            let ids_ref = &hot_ids[l_idx];
+            let buf_addr = layer_buf.as_mut_ptr() as usize;
+            pool.parallel_for(hot_k, |s_start, s_end| {
+                for s in s_start..s_end {
+                    let eid = ids_ref[s] as usize;
+                    let gu_v = gu_rb.slice_expert(eid);
+                    let dn_v = dn_rb.slice_expert(eid);
+                    let slot_base = s * expert_stride_bytes;
+                    let gu_dst = unsafe {
+                        std::slice::from_raw_parts_mut(
+                            (buf_addr + slot_base) as *mut u8,
+                            gu_expert_bytes,
+                        )
+                    };
+                    let dn_dst = unsafe {
+                        std::slice::from_raw_parts_mut(
+                            (buf_addr + slot_base + gu_expert_bytes) as *mut u8,
+                            dn_expert_bytes,
+                        )
+                    };
+                    if is_q3 {
+                        pack_nf4_view_into_q3_panels(&gu_v, gu_dst);
+                        pack_nf4_view_into_q3_panels(&dn_v, dn_dst);
+                    } else {
+                        pack_nf4_view_into_panels(&gu_v, gu_dst);
+                        pack_nf4_view_into_panels(&dn_v, dn_dst);
+                    }
+                }
+            });
+            writer
+                .write_all(&layer_buf)
+                .map_err(|e| format!("write HotMoE layer {l_idx} failed: {e}"))?;
+        }
+        drop(layer_buf);
+        writer
+            .flush()
+            .map_err(|e| format!("flush HotMoE cache failed: {e}"))?;
+        drop(writer);
+
+        if std::fs::rename(&tmp_path, path).is_err() {
+            let _ = std::fs::remove_file(path);
+            if std::fs::rename(&tmp_path, path).is_err() {
+                std::fs::copy(&tmp_path, path)
+                    .map_err(|e| format!("copy HotMoE cache into place failed: {e}"))?;
+                let _ = std::fs::remove_file(&tmp_path);
+            }
+        }
+
+        Self::try_open_validated_fmt(
+            path,
+            is_q3,
+            num_layers,
+            num_experts,
+            hot_k,
+            gu_rows,
+            gu_cols,
+            dn_rows,
+            dn_cols,
+            fingerprint,
+        )
+        .ok_or_else(|| "failed to reopen newly built HotMoE panel cache".to_string())
+    }
+
+    #[cfg(test)]
+    #[inline]
+    fn expert_views(
+        &self,
+        layer_idx: usize,
+        exp_id: usize,
+    ) -> Option<(CompactQ4MatrixView<'_>, CompactQ4MatrixView<'_>)> {
+        if self.is_q3 {
+            return None;
+        }
+        match self.routed_pair(layer_idx, exp_id)? {
+            RoutedExpertPair::CompactNf4(g, d) => Some((g, d)),
+            _ => None,
+        }
+    }
+
+    #[inline]
+    fn routed_pair(&self, layer_idx: usize, exp_id: usize) -> Option<RoutedExpertPair<'_>> {
+        if layer_idx >= self.num_layers || exp_id >= self.num_experts {
+            return None;
+        }
+        let slot = self.slot_lookup[layer_idx][exp_id];
+        if slot == u16::MAX {
+            return None;
+        }
+        let base = self.body_offset
+            + layer_idx * self.layer_stride_bytes
+            + (slot as usize) * self.expert_stride_bytes;
+        let dn_base = base + self.gu_expert_bytes;
+        let data = self.mmap.as_slice();
+        if self.is_q3 {
+            let gu_v = CompactQ3MatrixView {
+                rows: self.gu_rows,
+                cols: self.gu_cols,
+                panel_bytes: self.gu_panel_bytes,
+                scales_bytes: self.gu_scales_bytes,
+                panel_data: &data[base..base + self.gu_expert_bytes],
+            };
+            let dn_v = CompactQ3MatrixView {
+                rows: self.dn_rows,
+                cols: self.dn_cols,
+                panel_bytes: self.dn_panel_bytes,
+                scales_bytes: self.dn_scales_bytes,
+                panel_data: &data[dn_base..dn_base + self.dn_expert_bytes],
+            };
+            Some(RoutedExpertPair::CompactNf3(gu_v, dn_v))
+        } else {
+            let gu_v = CompactQ4MatrixView {
+                rows: self.gu_rows,
+                cols: self.gu_cols,
+                panel_bytes: self.gu_panel_bytes,
+                scales_bytes: self.gu_scales_bytes,
+                panel_data: &data[base..base + self.gu_expert_bytes],
+            };
+            let dn_v = CompactQ4MatrixView {
+                rows: self.dn_rows,
+                cols: self.dn_cols,
+                panel_bytes: self.dn_panel_bytes,
+                scales_bytes: self.dn_scales_bytes,
+                panel_data: &data[dn_base..dn_base + self.dn_expert_bytes],
+            };
+            Some(RoutedExpertPair::CompactNf4(gu_v, dn_v))
+        }
+    }
+
+    #[inline]
+    fn body_raw_range(&self) -> (usize, usize) {
+        (
+            self.mmap.as_slice().as_ptr() as usize + self.body_offset,
+            self.num_layers * self.layer_stride_bytes,
+        )
+    }
+
+    fn prefetch_all(&self) {
+        let (base, total_bytes) = self.body_raw_range();
+        if total_bytes == 0 {
+            return;
+        }
+        const CHUNK: usize = 64 * 1024 * 1024;
+        let mut ranges: [(*const u8, usize); 16] = [(std::ptr::null(), 0); 16];
+        let mut n = 0usize;
+        let mut off = 0usize;
+        while off < total_bytes {
+            let len = (total_bytes - off).min(CHUNK);
+            ranges[n] = ((base + off) as *const u8, len);
+            n += 1;
+            off += len;
+            if n == ranges.len() {
+                prefetch_memory_ranges(&ranges[..n]);
+                n = 0;
+            }
+        }
+        if n > 0 {
+            prefetch_memory_ranges(&ranges[..n]);
+        }
     }
 }
 
@@ -1142,7 +1792,7 @@ fn prepare_gated_residual(
     hc_mix_weights_batch: &mut [f32],
     collapsed_out_batch: &mut [f32],
     mut qx_collapsed_batch: Option<&mut [QuantActBlock64]>,
-    mut inj_scalars_out: Option<&mut [[f32; 4]; MAX_SPAN_BATCH]>,
+    mut inj_scalars_out: Option<&mut [[f32; 4]]>,
     batch: usize,
     h_dim: usize,
     eps: f32,
@@ -1154,7 +1804,7 @@ fn prepare_gated_residual(
     let low_dim = hc.mix_down.rows();
     let low_blks = low_dim / 64;
 
-    if batch >= 4 && pool.num_threads() > 1 {
+    if batch >= 2 && pool.num_threads() > 1 {
         let nm_addr = hc_normed_batch.as_mut_ptr() as usize;
         let qx_addr = qx_hc_batch.as_mut_ptr() as usize;
         let has_inj = inj_scalars_out.is_some();
@@ -1221,13 +1871,33 @@ fn prepare_gated_residual(
         &mut hc_lowrank_batch[..batch * low_dim],
         pool,
     );
-    for t in 0..batch {
-        let lr_t = &mut hc_lowrank_batch[t * low_dim..(t + 1) * low_dim];
-        silu_scale_inplace_zen5(lr_t, 0.25f32);
-        quantize_activations_even_odd_w4a8(
-            lr_t,
-            &mut qx_lowrank_batch[t * low_blks..(t + 1) * low_blks],
-        );
+    if batch >= 8 && pool.num_threads() > 1 {
+        let lr_addr = hc_lowrank_batch.as_mut_ptr() as usize;
+        let qlr_addr = qx_lowrank_batch.as_mut_ptr() as usize;
+        pool.parallel_for_dynamic(batch, 1, |t_start, t_end| {
+            for t in t_start..t_end {
+                let lr_t = unsafe {
+                    std::slice::from_raw_parts_mut((lr_addr as *mut f32).add(t * low_dim), low_dim)
+                };
+                silu_scale_inplace_zen5(lr_t, 0.25f32);
+                let qlr_t = unsafe {
+                    std::slice::from_raw_parts_mut(
+                        (qlr_addr as *mut QuantActBlock64).add(t * low_blks),
+                        low_blks,
+                    )
+                };
+                quantize_activations_even_odd_w4a8(lr_t, qlr_t);
+            }
+        });
+    } else {
+        for t in 0..batch {
+            let lr_t = &mut hc_lowrank_batch[t * low_dim..(t + 1) * low_dim];
+            silu_scale_inplace_zen5(lr_t, 0.25f32);
+            quantize_activations_even_odd_w4a8(
+                lr_t,
+                &mut qx_lowrank_batch[t * low_blks..(t + 1) * low_blks],
+            );
+        }
     }
 
     hc.mix_up.batched_gemm(
@@ -1237,13 +1907,47 @@ fn prepare_gated_residual(
         pool,
     );
 
-    for t in 0..batch {
-        let nm_t = &hc_normed_batch[t * hc_width..(t + 1) * hc_width];
-        let mw_t = &hc_mix_weights_batch[t * hc_width..(t + 1) * hc_width];
-        let dst = &mut collapsed_out_batch[t * h_dim..(t + 1) * h_dim];
-        hc_collapse_gated_mean_zen5(nm_t, mw_t, h_dim, dst);
-        if let Some(ref mut qx_out) = qx_collapsed_batch {
-            quantize_activations_even_odd_w4a8(dst, &mut qx_out[t * h_blks..(t + 1) * h_blks]);
+    if batch >= 2 && pool.num_threads() > 1 {
+        let nm_addr = hc_normed_batch.as_ptr() as usize;
+        let mw_addr = hc_mix_weights_batch.as_ptr() as usize;
+        let dst_addr = collapsed_out_batch.as_mut_ptr() as usize;
+        let has_qx_out = qx_collapsed_batch.is_some();
+        let qx_out_addr = qx_collapsed_batch
+            .as_deref_mut()
+            .map(|a| a.as_mut_ptr() as usize)
+            .unwrap_or(0);
+        pool.parallel_for_dynamic(batch, 1, |t_start, t_end| {
+            for t in t_start..t_end {
+                let nm_t = unsafe {
+                    std::slice::from_raw_parts((nm_addr as *const f32).add(t * hc_width), hc_width)
+                };
+                let mw_t = unsafe {
+                    std::slice::from_raw_parts((mw_addr as *const f32).add(t * hc_width), hc_width)
+                };
+                let dst = unsafe {
+                    std::slice::from_raw_parts_mut((dst_addr as *mut f32).add(t * h_dim), h_dim)
+                };
+                hc_collapse_gated_mean_zen5(nm_t, mw_t, h_dim, dst);
+                if has_qx_out {
+                    let qx_t = unsafe {
+                        std::slice::from_raw_parts_mut(
+                            (qx_out_addr as *mut QuantActBlock64).add(t * h_blks),
+                            h_blks,
+                        )
+                    };
+                    quantize_activations_even_odd_w4a8(dst, qx_t);
+                }
+            }
+        });
+    } else {
+        for t in 0..batch {
+            let nm_t = &hc_normed_batch[t * hc_width..(t + 1) * hc_width];
+            let mw_t = &hc_mix_weights_batch[t * hc_width..(t + 1) * hc_width];
+            let dst = &mut collapsed_out_batch[t * h_dim..(t + 1) * h_dim];
+            hc_collapse_gated_mean_zen5(nm_t, mw_t, h_dim, dst);
+            if let Some(ref mut qx_out) = qx_collapsed_batch {
+                quantize_activations_even_odd_w4a8(dst, &mut qx_out[t * h_blks..(t + 1) * h_blks]);
+            }
         }
     }
 }
@@ -1405,6 +2109,7 @@ fn run_qsa_attention_layer(
         &mut RocmPrefillArena,
         &LayerRocmQ4Views,
         &mut u64,
+        &[((usize, usize), usize)],
     )>,
 ) {
     let h_blks = h_dim / 64;
@@ -1422,90 +2127,133 @@ fn run_qsa_attention_layer(
     let mut v_slot_off = 0usize;
     let mut pending_launches = 0u64;
 
-    if h_dim % 64 == 0 {
-        if let Some((ctx, p_arena, views, _dispatches)) = rocm_ctx_opt.as_mut() {
-            let can_any = (views.qsa_q.is_some() && q_proj.is_some())
-                || (views.qsa_k.is_some() && k_proj.is_some())
-                || (views.qsa_v.is_some() && v_proj.is_some());
-            if can_any
-                && ctx
-                    .stage_wmma_activations(p_arena, &arena.normed_batch[..batch * h_dim], batch, h_dim)
-                    .is_ok()
-            {
-                let mut cur_off = 0usize;
-                if let (Some(DenseWeight::Q4(qm)), Some(vq)) = (q_proj, views.qsa_q.as_ref()) {
-                    if qm.rows == 8192 || qm.rows == 4096 {
-                        if unsafe {
-                            ctx.launch_q4_dense_wmma_prefill_async(
-                                vq.dev_ptr,
-                                p_arena,
-                                cur_off,
-                                qm.rows as u32,
-                                qm.cols as u32,
-                                qm.panel_bytes as u32,
-                                qm.scales_bytes as u32,
-                                batch as u32,
-                            )
-                        }
-                        .is_ok()
-                        {
-                            gpu_q_launched = true;
-                            q_rows_gpu = qm.rows;
-                            q_has_output_gate = qm.rows == 8192;
-                            q_slot_off = cur_off;
-                            cur_off += (batch * qm.rows * 4 + 255) & !255;
-                            pending_launches += 1;
-                        }
-                    }
-                }
-                if let (Some(DenseWeight::Q4(km)), Some(vk)) = (k_proj, views.qsa_k.as_ref()) {
-                    if km.rows == 512
-                        && unsafe {
-                            ctx.launch_q4_dense_wmma_prefill_async(
-                                vk.dev_ptr,
-                                p_arena,
-                                cur_off,
-                                km.rows as u32,
-                                km.cols as u32,
-                                km.panel_bytes as u32,
-                                km.scales_bytes as u32,
-                                batch as u32,
-                            )
-                        }
-                        .is_ok()
-                    {
-                        gpu_k_launched = true;
-                        k_slot_off = cur_off;
-                        cur_off += (batch * km.rows * 4 + 255) & !255;
-                        pending_launches += 1;
-                    }
-                }
-                if let (Some(DenseWeight::Q4(vm)), Some(vv)) = (v_proj, views.qsa_v.as_ref()) {
-                    if vm.rows == 512
-                        && unsafe {
-                            ctx.launch_q4_dense_wmma_prefill_async(
-                                vv.dev_ptr,
-                                p_arena,
-                                cur_off,
-                                vm.rows as u32,
-                                vm.cols as u32,
-                                vm.panel_bytes as u32,
-                                vm.scales_bytes as u32,
-                                batch as u32,
-                            )
-                        }
-                        .is_ok()
-                    {
-                        gpu_v_launched = true;
-                        v_slot_off = cur_off;
-                        pending_launches += 1;
+    let mut q_tiled_done = false;
+    if batch > 128 && h_dim % 64 == 0 {
+        if let (Some(DenseWeight::Q4(qm)), Some((ctx, p_arena, views, dispatches, shape_thresholds))) =
+            (q_proj, rocm_ctx_opt.as_mut())
+        {
+            if (qm.rows == 8192 || qm.rows == 4096) && views.qsa_q.is_some() {
+                if let Some(vq) = views.qsa_q.as_ref() {
+                    if run_q4_tiled_gpu_cpu_gemm(
+                        ctx,
+                        p_arena,
+                        vq,
+                        qm,
+                        &arena.normed_batch[..batch * h_dim],
+                        h_dim,
+                        Some(qx_in),
+                        &mut arena.qx_inter_batch,
+                        &mut arena.qsa_q_scratch[..batch * qm.rows],
+                        batch,
+                        pool,
+                        shape_thresholds,
+                        *dispatches,
+                    ) {
+                        q_tiled_done = true;
+                        q_has_output_gate = qm.rows == 8192;
                     }
                 }
             }
         }
     }
 
-    if !gpu_q_launched {
+    if !q_tiled_done && batch <= 128 && h_dim % 64 == 0 {
+        if let Some((ctx, p_arena, views, _dispatches, shape_thresholds)) = rocm_ctx_opt.as_mut() {
+            let allow_q = matches!(q_proj, Some(DenseWeight::Q4(qm)) if shape_allows_rocm(shape_thresholds, batch, qm.rows, qm.cols))
+                && views.qsa_q.is_some();
+            let allow_k = matches!(k_proj, Some(DenseWeight::Q4(km)) if shape_allows_rocm(shape_thresholds, batch, km.rows, km.cols))
+                && views.qsa_k.is_some();
+            let allow_v = matches!(v_proj, Some(DenseWeight::Q4(vm)) if shape_allows_rocm(shape_thresholds, batch, vm.rows, vm.cols))
+                && views.qsa_v.is_some();
+            let can_any = allow_q || allow_k || allow_v;
+            if can_any
+                && ctx
+                    .stage_wmma_activations(p_arena, &arena.normed_batch[..batch * h_dim], batch, h_dim)
+                    .is_ok()
+            {
+                let mut cur_off = 0usize;
+                if allow_q {
+                    if let (Some(DenseWeight::Q4(qm)), Some(vq)) = (q_proj, views.qsa_q.as_ref()) {
+                        if qm.rows == 8192 || qm.rows == 4096 {
+                            if unsafe {
+                                ctx.launch_q4_dense_wmma_prefill_async(
+                                    vq.dev_ptr,
+                                    p_arena,
+                                    cur_off,
+                                    qm.rows as u32,
+                                    qm.cols as u32,
+                                    qm.panel_bytes as u32,
+                                    qm.scales_bytes as u32,
+                                    batch as u32,
+                                )
+                            }
+                            .is_ok()
+                            {
+                                gpu_q_launched = true;
+                                q_rows_gpu = qm.rows;
+                                q_has_output_gate = qm.rows == 8192;
+                                q_slot_off = cur_off;
+                                cur_off += (batch * qm.rows * 4 + 255) & !255;
+                                pending_launches += 1;
+                            }
+                        }
+                    }
+                }
+                if allow_k {
+                    if let (Some(DenseWeight::Q4(km)), Some(vk)) = (k_proj, views.qsa_k.as_ref()) {
+                        if km.rows == 512
+                            && unsafe {
+                                ctx.launch_q4_dense_wmma_prefill_async(
+                                    vk.dev_ptr,
+                                    p_arena,
+                                    cur_off,
+                                    km.rows as u32,
+                                    km.cols as u32,
+                                    km.panel_bytes as u32,
+                                    km.scales_bytes as u32,
+                                    batch as u32,
+                                )
+                            }
+                            .is_ok()
+                        {
+                            gpu_k_launched = true;
+                            k_slot_off = cur_off;
+                            cur_off += (batch * km.rows * 4 + 255) & !255;
+                            pending_launches += 1;
+                        }
+                    }
+                }
+                if allow_v {
+                    if let (Some(DenseWeight::Q4(vm)), Some(vv)) = (v_proj, views.qsa_v.as_ref()) {
+                        if vm.rows == 512
+                            && unsafe {
+                                ctx.launch_q4_dense_wmma_prefill_async(
+                                    vv.dev_ptr,
+                                    p_arena,
+                                    cur_off,
+                                    vm.rows as u32,
+                                    vm.cols as u32,
+                                    vm.panel_bytes as u32,
+                                    vm.scales_bytes as u32,
+                                    batch as u32,
+                                )
+                            }
+                            .is_ok()
+                        {
+                            gpu_v_launched = true;
+                            v_slot_off = cur_off;
+                            pending_launches += 1;
+                        }
+                    }
+                }
+                if pending_launches > 0 {
+                    ctx.flush_stream();
+                }
+            }
+        }
+    }
+
+    if !gpu_q_launched && !q_tiled_done {
         if let Some(qm) = q_proj {
             if qm.rows() == 8192 {
                 q_has_output_gate = true;
@@ -1583,7 +2331,7 @@ fn run_qsa_attention_layer(
 
     // 单次 sync 收割异步发射的 Q/K/V WMMA 槽位（失败则自动回退 CPU）
     if pending_launches > 0 {
-        if let Some((ctx, p_arena, _views, dispatches)) = rocm_ctx_opt.as_mut() {
+        if let Some((ctx, p_arena, _views, dispatches, _shape_thresholds)) = rocm_ctx_opt.as_mut() {
             if ctx.synchronize().is_ok() {
                 **dispatches += pending_launches;
                 if gpu_q_launched
@@ -1704,10 +2452,33 @@ fn run_qsa_attention_layer(
     if let Some(om) = o_proj {
         let mut gpu_o_done = false;
         if om.cols() == 4096 {
-            if let (Some(DenseWeight::Q4(om_q4)), Some((ctx, p_arena, views, dispatches))) =
-                (Some(om), rocm_ctx_opt.as_mut())
+            if let (
+                Some(DenseWeight::Q4(om_q4)),
+                Some((ctx, p_arena, views, dispatches, shape_thresholds)),
+            ) = (Some(om), rocm_ctx_opt.as_mut())
             {
-                if let Some(vo) = views.qsa_o.as_ref() {
+                if batch > 128 {
+                    if let Some(vo) = views.qsa_o.as_ref() {
+                        if run_q4_tiled_gpu_cpu_gemm(
+                            ctx,
+                            p_arena,
+                            vo,
+                            om_q4,
+                            &arena.gdn_y_scratch[..batch * 4096],
+                            4096,
+                            None,
+                            &mut arena.qx_inter_batch,
+                            &mut arena.mixer_out_batch[..batch * h_dim],
+                            batch,
+                            pool,
+                            shape_thresholds,
+                            *dispatches,
+                        ) {
+                            gpu_o_done = true;
+                        }
+                    }
+                } else if shape_allows_rocm(shape_thresholds, batch, om_q4.rows, om_q4.cols) {
+                    if let Some(vo) = views.qsa_o.as_ref() {
                     if ctx
                         .stage_wmma_activations(p_arena, &arena.gdn_y_scratch[..batch * 4096], batch, 4096)
                         .is_ok()
@@ -1732,16 +2503,37 @@ fn run_qsa_attention_layer(
                         **dispatches += 1;
                         gpu_o_done = true;
                     }
+                    }
                 }
             }
         }
-        if !gpu_o_done {
+    if !gpu_o_done {
             let o_blks = om.cols() / 64;
-            for t in 0..batch {
-                quantize_activations_even_odd_w4a8(
-                    &arena.gdn_y_scratch[t * 4096..t * 4096 + om.cols()],
-                    &mut arena.qx_inter_batch[t * o_blks..(t + 1) * o_blks],
-                );
+            let o_cols = om.cols();
+            if batch >= 16 && pool.num_threads() > 1 {
+                let y_addr = arena.gdn_y_scratch.as_ptr() as usize;
+                let qx_addr = arena.qx_inter_batch.as_mut_ptr() as usize;
+                pool.parallel_for_dynamic(batch, 4, |t_start, t_end| {
+                    for t in t_start..t_end {
+                        let y_t = unsafe {
+                            std::slice::from_raw_parts((y_addr as *const f32).add(t * 4096), o_cols)
+                        };
+                        let qx_t = unsafe {
+                            std::slice::from_raw_parts_mut(
+                                (qx_addr as *mut QuantActBlock64).add(t * o_blks),
+                                o_blks,
+                            )
+                        };
+                        quantize_activations_even_odd_w4a8(y_t, qx_t);
+                    }
+                });
+            } else {
+                for t in 0..batch {
+                    quantize_activations_even_odd_w4a8(
+                        &arena.gdn_y_scratch[t * 4096..t * 4096 + o_cols],
+                        &mut arena.qx_inter_batch[t * o_blks..(t + 1) * o_blks],
+                    );
+                }
             }
             om.batched_gemm(
                 &arena.qx_inter_batch[..batch * o_blks],
@@ -1781,6 +2573,388 @@ impl Drop for InferencePauseGuard {
     }
 }
 
+#[inline]
+fn shape_allows_rocm(
+    thresholds: &[((usize, usize), usize)],
+    batch: usize,
+    rows: usize,
+    cols: usize,
+) -> bool {
+    thresholds
+        .iter()
+        .find(|&&((r, c), _)| r == rows && c == cols)
+        .map(|&(_, min_b)| batch >= min_b)
+        .unwrap_or(false)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_q4_tiled_gpu_cpu_gemm(
+    ctx: &RocmDriverContext,
+    p_arena: &mut RocmPrefillArena,
+    gpu_view: &RocmZeroCopyView,
+    q4_mat: &CompactQ4Matrix,
+    x_f32: &[f32],
+    x_stride: usize,
+    qx_in_opt: Option<&[QuantActBlock64]>,
+    qx_scratch: &mut [QuantActBlock64],
+    y_out: &mut [f32],
+    batch: usize,
+    pool: &Zen5SpinPool,
+    shape_thresholds: &[((usize, usize), usize)],
+    dispatches: &mut u64,
+) -> bool {
+    let rows = q4_mat.rows;
+    let cols = q4_mat.cols;
+    if batch <= 128 || cols % 64 != 0 || !shape_allows_rocm(shape_thresholds, batch, rows, cols) {
+        return false;
+    }
+    let col_blks = cols / 64;
+
+    let run_cpu_slice = |t_off: usize, t_len: usize, qx_scr: &mut [QuantActBlock64], y_dst: &mut [f32]| {
+        if t_len == 0 {
+            return;
+        }
+        let qx_slice: &[QuantActBlock64] = if let Some(qx_all) = qx_in_opt {
+            &qx_all[t_off * col_blks..(t_off + t_len) * col_blks]
+        } else {
+            if t_len >= 16 && pool.num_threads() > 1 {
+                let x_addr = x_f32.as_ptr() as usize;
+                let qx_addr = qx_scr.as_mut_ptr() as usize;
+                pool.parallel_for_dynamic(t_len, 4, |i_start, i_end| {
+                    for i in i_start..i_end {
+                        let x_t = unsafe {
+                            std::slice::from_raw_parts(
+                                (x_addr as *const f32).add((t_off + i) * x_stride),
+                                cols,
+                            )
+                        };
+                        let qx_t = unsafe {
+                            std::slice::from_raw_parts_mut(
+                                (qx_addr as *mut QuantActBlock64).add(i * col_blks),
+                                col_blks,
+                            )
+                        };
+                        quantize_activations_even_odd_w4a8(x_t, qx_t);
+                    }
+                });
+            } else {
+                for i in 0..t_len {
+                    let x_t = &x_f32[(t_off + i) * x_stride..(t_off + i) * x_stride + cols];
+                    quantize_activations_even_odd_w4a8(x_t, &mut qx_scr[i * col_blks..(i + 1) * col_blks]);
+                }
+            }
+            &qx_scr[..t_len * col_blks]
+        };
+        q4_0_batched_gemm(
+            q4_mat,
+            qx_slice,
+            t_len,
+            &mut y_dst[t_off * rows..(t_off + t_len) * rows],
+            pool,
+        );
+    };
+
+    let mut off = 0usize;
+    while off < batch {
+        let rem = batch - off;
+        let (gpu_len, cpu_len) = if rem >= 256 {
+            (128usize, 128usize)
+        } else if rem >= 96 {
+            let half_g = (((rem / 2) + 15) & !15).min(128).min(rem);
+            if half_g >= 48 {
+                (half_g, rem - half_g)
+            } else {
+                (0usize, rem)
+            }
+        } else {
+            (0usize, rem)
+        };
+
+        if gpu_len == 0 {
+            run_cpu_slice(off, cpu_len, qx_scratch, y_out);
+            off += cpu_len;
+            continue;
+        }
+
+        let staged_ok = if x_stride == cols {
+            ctx.stage_wmma_activations(
+                p_arena,
+                &x_f32[off * cols..(off + gpu_len) * cols],
+                gpu_len,
+                cols,
+            )
+            .is_ok()
+        } else {
+            false
+        };
+        let launched_ok = staged_ok
+            && unsafe {
+                ctx.launch_q4_dense_wmma_prefill_async(
+                    gpu_view.dev_ptr,
+                    p_arena,
+                    0,
+                    rows as u32,
+                    cols as u32,
+                    q4_mat.panel_bytes as u32,
+                    q4_mat.scales_bytes as u32,
+                    gpu_len as u32,
+                )
+            }
+            .is_ok();
+
+        if !launched_ok {
+            run_cpu_slice(off, batch - off, qx_scratch, y_out);
+            return true;
+        }
+
+        ctx.flush_stream();
+        if cpu_len > 0 {
+            run_cpu_slice(off + gpu_len, cpu_len, qx_scratch, y_out);
+        }
+
+        let gpu_ok = ctx.synchronize().is_ok()
+            && p_arena
+                .read_y_slot(0, &mut y_out[off * rows..(off + gpu_len) * rows])
+                .is_ok();
+        if gpu_ok {
+            *dispatches += 1;
+        } else {
+            run_cpu_slice(off, gpu_len, qx_scratch, y_out);
+            let tail_off = off + gpu_len + cpu_len;
+            if tail_off < batch {
+                run_cpu_slice(tail_off, batch - tail_off, qx_scratch, y_out);
+            }
+            return true;
+        }
+        off += gpu_len + cpu_len;
+    }
+
+    true
+}
+
+fn collect_distinct_rocm_q4_shapes<'a>(bw: &'a BoundModelWeights) -> Vec<&'a CompactQ4Matrix> {
+    let mut seen: Vec<(usize, usize)> = Vec::new();
+    let mut reps: Vec<&'a CompactQ4Matrix> = Vec::new();
+    fn maybe_push<'a>(
+        seen: &mut Vec<(usize, usize)>,
+        reps: &mut Vec<&'a CompactQ4Matrix>,
+        w: Option<&'a DenseWeight>,
+        valid: bool,
+    ) {
+        if !valid {
+            return;
+        }
+        if let Some(DenseWeight::Q4(m)) = w {
+            if m.cols % 64 == 0 && m.cols <= 4096 && !seen.contains(&(m.rows, m.cols)) {
+                seen.push((m.rows, m.cols));
+                reps.push(m);
+            }
+        }
+    }
+    for l in &bw.layers {
+        match &l.mixer {
+            LayerMixerWeights::Gdn {
+                qkv_proj, out_proj, ..
+            } => {
+                maybe_push(
+                    &mut seen,
+                    &mut reps,
+                    qkv_proj.as_ref(),
+                    matches!(qkv_proj.as_ref(), Some(DenseWeight::Q4(m)) if m.rows <= 12288),
+                );
+                maybe_push(
+                    &mut seen,
+                    &mut reps,
+                    out_proj.as_ref(),
+                    matches!(out_proj.as_ref(), Some(DenseWeight::Q4(m)) if m.cols == 4096),
+                );
+            }
+            LayerMixerWeights::Qsa {
+                q_proj,
+                k_proj,
+                v_proj,
+                o_proj,
+                ..
+            } => {
+                maybe_push(
+                    &mut seen,
+                    &mut reps,
+                    q_proj.as_ref(),
+                    matches!(q_proj.as_ref(), Some(DenseWeight::Q4(m)) if m.rows == 8192 || m.rows == 4096),
+                );
+                maybe_push(
+                    &mut seen,
+                    &mut reps,
+                    k_proj.as_ref(),
+                    matches!(k_proj.as_ref(), Some(DenseWeight::Q4(m)) if m.rows == 512),
+                );
+                maybe_push(
+                    &mut seen,
+                    &mut reps,
+                    v_proj.as_ref(),
+                    matches!(v_proj.as_ref(), Some(DenseWeight::Q4(m)) if m.rows == 512),
+                );
+                maybe_push(
+                    &mut seen,
+                    &mut reps,
+                    o_proj.as_ref(),
+                    matches!(o_proj.as_ref(), Some(DenseWeight::Q4(m)) if m.cols == 4096),
+                );
+            }
+        }
+    }
+    reps
+}
+
+fn probe_rocm_shape_thresholds(
+    ctx: &RocmDriverContext,
+    bw: &BoundModelWeights,
+    p_arena: &mut RocmPrefillArena,
+    pool: &Zen5SpinPool,
+    force_rocm_prefill: bool,
+) -> Vec<((usize, usize), usize)> {
+    const N_ITERS: usize = 5;
+    let shapes = collect_distinct_rocm_q4_shapes(bw);
+    let mut thresholds = Vec::new();
+    if !ctx.is_wmma_prefill_ready() {
+        return thresholds;
+    }
+    for pm in shapes {
+        if force_rocm_prefill {
+            if pm.rows >= 2048 {
+                thresholds.push(((pm.rows, pm.cols), 64));
+            }
+            continue;
+        }
+        let Ok(pv) = ctx.register_zero_copy_view(&pm.panel_data) else {
+            continue;
+        };
+        for &b in &[64usize, 128usize] {
+            let x_p: Vec<f32> = (0..b * pm.cols)
+                .map(|i| (((i * 7 + 3) % 89) as f32 - 44.0) * 0.02)
+                .collect();
+            let nblk = pm.cols / 64;
+            let mut qx_p = vec![QuantActBlock64::default(); b * nblk];
+            for t in 0..b {
+                quantize_activations_even_odd_w4a8(
+                    &x_p[t * pm.cols..(t + 1) * pm.cols],
+                    &mut qx_p[t * nblk..(t + 1) * nblk],
+                );
+            }
+            let mut y_cpu = vec![0.0f32; b * pm.rows];
+            let mut y_gpu = vec![0.0f32; b * pm.rows];
+
+            // Warmup CPU (1x) and GPU (3x with flush_stream) so Radeon 880M SMU boosts out of idle sleep
+            q4_0_batched_gemm(pm, &qx_p, b, &mut y_cpu, pool);
+            for _ in 0..3 {
+                let _ = ctx.stage_wmma_activations(p_arena, &x_p, b, pm.cols);
+                let _ = unsafe {
+                    ctx.launch_q4_dense_wmma_prefill_async(
+                        pv.dev_ptr,
+                        p_arena,
+                        0,
+                        pm.rows as u32,
+                        pm.cols as u32,
+                        pm.panel_bytes as u32,
+                        pm.scales_bytes as u32,
+                        b as u32,
+                    )
+                };
+                ctx.flush_stream();
+                let _ = ctx.synchronize();
+            }
+
+            let mut cpu_samples = [0.0f64; N_ITERS];
+            for s in &mut cpu_samples {
+                let tc = Instant::now();
+                q4_0_batched_gemm(pm, &qx_p, b, &mut y_cpu, pool);
+                *s = tc.elapsed().as_secs_f64() * 1000.0;
+            }
+            cpu_samples.sort_by(|a, c| a.total_cmp(c));
+            let cpu_med = cpu_samples[N_ITERS / 2];
+
+            let mut gpu_samples = [0.0f64; N_ITERS];
+            let mut gpu_ok = true;
+            for s in &mut gpu_samples {
+                let tg = Instant::now();
+                let ok = ctx.stage_wmma_activations(p_arena, &x_p, b, pm.cols).is_ok()
+                    && unsafe {
+                        ctx.launch_q4_dense_wmma_prefill_async(
+                            pv.dev_ptr,
+                            p_arena,
+                            0,
+                            pm.rows as u32,
+                            pm.cols as u32,
+                            pm.panel_bytes as u32,
+                            pm.scales_bytes as u32,
+                            b as u32,
+                        )
+                    }
+                    .is_ok()
+                    && ctx.synchronize().is_ok()
+                    && p_arena.read_y_slot(0, &mut y_gpu).is_ok();
+                if !ok {
+                    gpu_ok = false;
+                    break;
+                }
+                *s = tg.elapsed().as_secs_f64() * 1000.0;
+            }
+            if gpu_ok {
+                gpu_samples.sort_by(|a, c| a.total_cmp(c));
+                let gpu_med = gpu_samples[N_ITERS / 2];
+                if gpu_med < cpu_med * 0.95 {
+                    thresholds.push(((pm.rows, pm.cols), b));
+                    break;
+                }
+                if b == 128 && pm.rows >= 2048 && gpu_med < cpu_med * 1.40 {
+                    thresholds.push(((pm.rows, pm.cols), 129));
+                    break;
+                }
+            }
+        }
+    }
+    thresholds
+}
+
+fn register_bound_rocm_views(
+    ctx: &RocmDriverContext,
+    bw: &BoundModelWeights,
+) -> (Vec<LayerRocmQ4Views>, usize) {
+    let mut views = Vec::with_capacity(bw.layers.len());
+    let mut reg_count = 0usize;
+    for l in &bw.layers {
+        let mut lv = LayerRocmQ4Views::default();
+        match &l.mixer {
+            LayerMixerWeights::Gdn {
+                qkv_proj, out_proj, ..
+            } => {
+                lv.gdn_qkv = register_q4_view_if_dense(ctx, qkv_proj.as_ref());
+                lv.gdn_out = register_q4_view_if_dense(ctx, out_proj.as_ref());
+                reg_count +=
+                    usize::from(lv.gdn_qkv.is_some()) + usize::from(lv.gdn_out.is_some());
+            }
+            LayerMixerWeights::Qsa {
+                q_proj,
+                k_proj,
+                v_proj,
+                o_proj,
+                ..
+            } => {
+                lv.qsa_q = register_q4_view_if_dense(ctx, q_proj.as_ref());
+                lv.qsa_k = register_q4_view_if_dense(ctx, k_proj.as_ref());
+                lv.qsa_v = register_q4_view_if_dense(ctx, v_proj.as_ref());
+                lv.qsa_o = register_q4_view_if_dense(ctx, o_proj.as_ref());
+                reg_count += usize::from(lv.qsa_q.is_some())
+                    + usize::from(lv.qsa_k.is_some())
+                    + usize::from(lv.qsa_v.is_some())
+                    + usize::from(lv.qsa_o.is_some());
+            }
+        }
+        views.push(lv);
+    }
+    (views, reg_count)
+}
+
 pub struct Qwen4BareMetalEngine {
     pub cfg: Qwen4MoeConfig,
     pub isa: CpuIsaCapabilities,
@@ -1791,6 +2965,10 @@ pub struct Qwen4BareMetalEngine {
     pub rocm: Option<RocmDriverContext>,
     pub rocm_prefill_active: bool,
     pub rocm_prefill_min_batch: usize,
+    pub rocm_shape_min_batch: Vec<((usize, usize), usize)>,
+    pub rocm_probed_on_battery: bool,
+    rocm_disable_prefill: bool,
+    rocm_force_prefill: bool,
     pub rocm_hsaco_path: Option<PathBuf>,
     pub rocm_kernel_dispatches: u64,
     pub pool: Zen5SpinPool,
@@ -1803,6 +2981,7 @@ pub struct Qwen4BareMetalEngine {
     pub qsa_caches: Vec<Int4QsaKvCache>,
     pub mtp_qsa_cache: Int4QsaKvCache,
     mtp_q4_mmap: Option<MtpQ4ExpertBankMmap>,
+    hot_moe_nf4_mmap: Option<HotMoeNf4BankMmap>,
     pub mtp_expert_gu_cache: Vec<Option<CompactQ4Matrix>>,
     pub mtp_expert_dn_cache: Vec<Option<CompactQ4Matrix>>,
     pub mtp_expert_cached_order: Vec<usize>,
@@ -1855,6 +3034,8 @@ impl Qwen4BareMetalEngine {
         let mut rocm_layer_views: Vec<LayerRocmQ4Views> = Vec::new();
         let mut rocm_prefill_active = false;
         let mut rocm_prefill_min_batch = 64usize;
+        let mut rocm_shape_min_batch: Vec<((usize, usize), usize)> = Vec::new();
+        let rocm_probed_on_battery = query_power_supply_telemetry().on_battery;
         let disable_rocm_prefill =
             std::env::var("TRIFORGE_DISABLE_ROCM_PREFILL").ok().as_deref() == Some("1");
         let force_rocm_prefill =
@@ -1954,172 +3135,64 @@ impl Qwen4BareMetalEngine {
             None
         };
 
-        // 长文本 Prefill (B >= 16..32) Radeon 880M WMMA ROI 自动门控探针：
-        // 仅当 hipHostRegister 成功且 GPU 端到端耗时严格快于 Zen 5 (或显式 TRIFORGE_FORCE_ROCM_PREFILL=1) 时启用。
+        let hot_moe_nf4_mmap = if let (Some(st), Some(bw)) = (safetensors.as_ref(), bound.as_ref())
+        {
+            Self::try_open_or_build_hot_moe_nf4_mmap(st, bw, cfg.text_config.num_experts, &pool)
+        } else {
+            None
+        };
+
+        // 长文本 Prefill Radeon 880M WMMA ROI 按矩阵形状中位数自动门控探针：
+        // 对每种稠密 Q4 形状分别取 5 次测速中位数，仅在 GPU 严格快于 Zen 5 (0.95x) 时启用该形状。
         if !disable_rocm_prefill {
             if let (Some(bw), Some(kp)) = (bound.as_ref(), rocm_hsaco_path.as_deref()) {
-                let probe_q4 = bw.layers.iter().find_map(|l| match &l.mixer {
-                    LayerMixerWeights::Gdn {
-                        qkv_proj: Some(DenseWeight::Q4(m)),
-                        ..
-                    } if m.cols % 64 == 0 && m.cols <= 4096 && m.rows <= 12288 => Some(m),
-                    LayerMixerWeights::Qsa {
-                        q_proj: Some(DenseWeight::Q4(m)),
-                        ..
-                    } if m.cols % 64 == 0 && m.cols <= 4096 && m.rows <= 8192 => Some(m),
-                    _ => None,
-                });
                 if kp.exists() {
-                    if let Some(pm) = probe_q4 {
-                        if rocm.is_none() {
-                            if let Ok(mut ctx) = RocmDriverContext::try_initialize(0) {
-                                if ctx.load_hsaco_kernels(kp).is_ok() {
-                                    rocm = Some(ctx);
-                                }
+                    if rocm.is_none() {
+                        if let Ok(mut ctx) = RocmDriverContext::try_initialize(0) {
+                            if ctx.load_hsaco_kernels(kp).is_ok() {
+                                rocm = Some(ctx);
                             }
                         }
-                        let probed_min_batch: Option<usize> = if let Some(ctx) = rocm.as_ref() {
-                            if ctx.is_wmma_prefill_ready() {
-                                if let (Ok(pv), Ok(mut p_arena)) = (
-                                    ctx.register_zero_copy_view(&pm.panel_data),
-                                    ctx.alloc_prefill_arena(128, 4096, 8 * 1024 * 1024),
-                                ) {
-                                    let chosen = if force_rocm_prefill {
-                                        Some(16usize)
-                                    } else {
-                                        let mut found = None;
-                                        for &b in &[64usize, 128usize] {
-                                            let x_p: Vec<f32> = (0..b * pm.cols)
-                                                .map(|i| (((i * 7 + 3) % 89) as f32 - 44.0) * 0.02)
-                                                .collect();
-                                            let nblk = pm.cols / 64;
-                                            let mut qx_p = vec![QuantActBlock64::default(); b * nblk];
-                                            for t in 0..b {
-                                                quantize_activations_even_odd_w4a8(
-                                                    &x_p[t * pm.cols..(t + 1) * pm.cols],
-                                                    &mut qx_p[t * nblk..(t + 1) * nblk],
-                                                );
-                                            }
-                                            let mut y_cpu = vec![0.0f32; b * pm.rows];
-                                            let mut y_gpu = vec![0.0f32; b * pm.rows];
-                                            q4_0_batched_gemm(pm, &qx_p, b, &mut y_cpu, &pool);
-                                            let tc = Instant::now();
-                                            q4_0_batched_gemm(pm, &qx_p, b, &mut y_cpu, &pool);
-                                            let cpu_ms = tc.elapsed().as_secs_f64() * 1000.0;
-
-                                            let _ = ctx.stage_wmma_activations(&mut p_arena, &x_p, b, pm.cols);
-                                            let _ = unsafe {
-                                                ctx.launch_q4_dense_wmma_prefill_async(
-                                                    pv.dev_ptr,
-                                                    &p_arena,
-                                                    0,
-                                                    pm.rows as u32,
-                                                    pm.cols as u32,
-                                                    pm.panel_bytes as u32,
-                                                    pm.scales_bytes as u32,
-                                                    b as u32,
-                                                )
-                                            };
-                                            let _ = ctx.synchronize();
-                                            let tg = Instant::now();
-                                            let ok_g = ctx
-                                                .stage_wmma_activations(&mut p_arena, &x_p, b, pm.cols)
-                                                .is_ok()
-                                                && unsafe {
-                                                    ctx.launch_q4_dense_wmma_prefill_async(
-                                                        pv.dev_ptr,
-                                                        &p_arena,
-                                                        0,
-                                                        pm.rows as u32,
-                                                        pm.cols as u32,
-                                                        pm.panel_bytes as u32,
-                                                        pm.scales_bytes as u32,
-                                                        b as u32,
-                                                    )
-                                                }
-                                                .is_ok()
-                                                && ctx.synchronize().is_ok()
-                                                && p_arena.read_y_slot(0, &mut y_gpu).is_ok();
-                                            let gpu_ms = tg.elapsed().as_secs_f64() * 1000.0;
-                                            if ok_g && gpu_ms < cpu_ms * 0.95 {
-                                                found = Some(b);
-                                                break;
-                                            }
-                                        }
-                                        found
-                                    };
-                                    drop(pv);
-                                    drop(p_arena);
-                                    chosen
-                                } else {
-                                    None
-                                }
-                            } else {
-                                None
+                    }
+                    let probed_thresholds = if let Some(ctx) = rocm.as_ref() {
+                        if let Ok(mut p_arena) =
+                            ctx.alloc_prefill_arena(128, 4096, 8 * 1024 * 1024)
+                        {
+                            let th = probe_rocm_shape_thresholds(
+                                ctx,
+                                bw,
+                                &mut p_arena,
+                                &pool,
+                                force_rocm_prefill,
+                            );
+                            if !th.is_empty() {
+                                rocm_prefill_arena = Some(p_arena);
                             }
+                            th
                         } else {
-                            None
-                        };
-
-                        if let Some(min_b) = probed_min_batch {
-                            if let Some(ctx) = rocm.as_ref() {
-                                if let Ok(p_arena) =
-                                    ctx.alloc_prefill_arena(128, 4096, 8 * 1024 * 1024)
-                                {
-                                    let mut views = Vec::with_capacity(bw.layers.len());
-                                    let mut reg_count = 0usize;
-                                    for l in &bw.layers {
-                                        let mut lv = LayerRocmQ4Views::default();
-                                        match &l.mixer {
-                                            LayerMixerWeights::Gdn {
-                                                qkv_proj, out_proj, ..
-                                            } => {
-                                                lv.gdn_qkv = register_q4_view_if_dense(
-                                                    ctx,
-                                                    qkv_proj.as_ref(),
-                                                );
-                                                lv.gdn_out = register_q4_view_if_dense(
-                                                    ctx,
-                                                    out_proj.as_ref(),
-                                                );
-                                                reg_count += usize::from(lv.gdn_qkv.is_some())
-                                                    + usize::from(lv.gdn_out.is_some());
-                                            }
-                                            LayerMixerWeights::Qsa {
-                                                q_proj,
-                                                k_proj,
-                                                v_proj,
-                                                o_proj,
-                                                ..
-                                            } => {
-                                                lv.qsa_q =
-                                                    register_q4_view_if_dense(ctx, q_proj.as_ref());
-                                                lv.qsa_k =
-                                                    register_q4_view_if_dense(ctx, k_proj.as_ref());
-                                                lv.qsa_v =
-                                                    register_q4_view_if_dense(ctx, v_proj.as_ref());
-                                                lv.qsa_o =
-                                                    register_q4_view_if_dense(ctx, o_proj.as_ref());
-                                                reg_count += usize::from(lv.qsa_q.is_some())
-                                                    + usize::from(lv.qsa_k.is_some())
-                                                    + usize::from(lv.qsa_v.is_some())
-                                                    + usize::from(lv.qsa_o.is_some());
-                                            }
-                                        }
-                                        views.push(lv);
-                                    }
-                                    if reg_count > 0 {
-                                        rocm_layer_views = views;
-                                        rocm_prefill_arena = Some(p_arena);
-                                        rocm_prefill_active = true;
-                                        rocm_prefill_min_batch = min_b;
-                                    }
-                                }
-                            }
-                        } else if !enable_legacy_rocm_init {
-                            // 自动门控判定 Zen 5 更快：不保留无收益的 pinned RAM 与常驻 DLL
-                            rocm = None;
+                            Vec::new()
                         }
+                    } else {
+                        Vec::new()
+                    };
+
+                    if !probed_thresholds.is_empty() {
+                        if let Some(ctx) = rocm.as_ref() {
+                            let (views, reg_count) = register_bound_rocm_views(ctx, bw);
+                            if reg_count > 0 {
+                                rocm_layer_views = views;
+                                rocm_prefill_active = true;
+                                rocm_prefill_min_batch = probed_thresholds
+                                    .iter()
+                                    .map(|&(_, b)| b)
+                                    .min()
+                                    .unwrap_or(64);
+                                rocm_shape_min_batch = probed_thresholds;
+                            }
+                        }
+                    } else if !enable_legacy_rocm_init {
+                        // 自动门控判定 Zen 5 更快：不保留无收益的 pinned RAM 与常驻 DLL
+                        rocm = None;
                     }
                 }
             }
@@ -2134,6 +3207,10 @@ impl Qwen4BareMetalEngine {
             rocm,
             rocm_prefill_active,
             rocm_prefill_min_batch,
+            rocm_shape_min_batch,
+            rocm_probed_on_battery,
+            rocm_disable_prefill: disable_rocm_prefill,
+            rocm_force_prefill: force_rocm_prefill,
             rocm_hsaco_path,
             rocm_kernel_dispatches: 0,
             pool,
@@ -2146,6 +3223,7 @@ impl Qwen4BareMetalEngine {
             qsa_caches,
             mtp_qsa_cache,
             mtp_q4_mmap,
+            hot_moe_nf4_mmap,
             mtp_expert_gu_cache,
             mtp_expert_dn_cache,
             mtp_expert_cached_order: Vec::with_capacity(MAX_MTP_CACHED_EXPERTS),
@@ -2156,7 +3234,7 @@ impl Qwen4BareMetalEngine {
             draft_ring: Arc::new(CrossSiliconDraftRingBuffer::new()),
             expert_tracker: ExpertWorkingSetTracker::new(num_layers),
             compact_dense_q8,
-            mtp_draft_depth: mtp_draft_depth.clamp(1, 8),
+            mtp_draft_depth: mtp_draft_depth.clamp(1, 16),
             bg_prefetch_inference_active: Arc::new(AtomicBool::new(false)),
             bg_moe_prefetcher: None,
             last_hot_cache_flush_routings: 0,
@@ -2716,6 +3794,76 @@ impl Qwen4BareMetalEngine {
         )
     }
 
+    fn try_open_or_build_hot_moe_nf4_mmap(
+        st: &MultiShardSafetensors,
+        bw: &BoundModelWeights,
+        default_num_experts: usize,
+        pool: &Zen5SpinPool,
+    ) -> Option<HotMoeNf4BankMmap> {
+        let is_q3 = resolve_hot_moe_bits() == 3;
+        let hot_k = resolve_hot_moe_k(default_num_experts, is_q3);
+        if hot_k == 0 {
+            return None;
+        }
+        let path = HotMoeNf4BankMmap::default_cache_path_for(is_q3)?;
+        let (num_layers, num_experts, gu_rows, gu_cols, dn_rows, dn_cols) =
+            HotMoeNf4BankMmap::extract_layer_shapes(st, bw, default_num_experts)?;
+        let hot_k = hot_k.min(num_experts);
+        let fp = HotMoeNf4BankMmap::compute_weight_fingerprint(st, bw)?;
+        let force_rebuild =
+            std::env::var("TRIFORGE_HOT_MOE_REBUILD").ok().as_deref() == Some("1");
+        if !force_rebuild && path.exists() {
+            if let Some(bank) = HotMoeNf4BankMmap::try_open_validated_fmt(
+                &path,
+                is_q3,
+                num_layers,
+                num_experts,
+                hot_k,
+                gu_rows,
+                gu_cols,
+                dn_rows,
+                dn_cols,
+                fp,
+            ) {
+                return Some(bank);
+            }
+        }
+        let hot_counts_path = ExpertWorkingSetTracker::default_hot_cache_path()?;
+        let hot_counts = ExpertWorkingSetTracker::load_hot_counts(&hot_counts_path, num_layers)?;
+        let has_nonzero = hot_counts.iter().any(|l| l.iter().any(|&c| c > 0));
+        if !has_nonzero {
+            return None;
+        }
+        let t0 = Instant::now();
+        match HotMoeNf4BankMmap::build_and_open(
+            &path,
+            is_q3,
+            st,
+            bw,
+            default_num_experts,
+            &hot_counts,
+            hot_k,
+            pool,
+        ) {
+            Ok(bank) => {
+                let gib = (bank.body_raw_range().1 as f64) / (1024.0 * 1024.0 * 1024.0);
+                let fmt = if is_q3 { "NF3_opt 3.25bpw" } else { "NF4 4.25bpw" };
+                eprintln!(
+                    "[HotMoE {fmt}] 已构建热专家紧凑面板缓存: {} (K={}/层, {:.2} GiB, {:.2} s)",
+                    path.display(),
+                    bank.hot_k,
+                    gib,
+                    t0.elapsed().as_secs_f64()
+                );
+                Some(bank)
+            }
+            Err(e) => {
+                eprintln!("[HotMoE] 缓存构建失败，回退原始 NF4: {e}");
+                None
+            }
+        }
+    }
+
     pub fn ensure_mtp_q4_mmap_ready(&mut self) -> bool {
         if self.mtp_q4_mmap.is_some() {
             return true;
@@ -2814,7 +3962,7 @@ impl Qwen4BareMetalEngine {
         let max_gib = std::env::var("TRIFORGE_BG_PREFETCH_MAX_GIB")
             .ok()
             .and_then(|v| v.parse::<f64>().ok())
-            .unwrap_or(8.0);
+            .unwrap_or(8.8);
         if max_gib <= 0.0 {
             return;
         }
@@ -2829,6 +3977,12 @@ impl Qwen4BareMetalEngine {
         } else {
             None
         };
+
+        let hot_moe_range_info: Option<(usize, usize, usize, Vec<Vec<u16>>)> =
+            self.hot_moe_nf4_mmap.as_ref().map(|b| {
+                let (base, _len) = b.body_raw_range();
+                (base, b.layer_stride_bytes, b.expert_stride_bytes, b.hot_ids.clone())
+            });
 
         let (Some(st), Some(bw)) = (self.safetensors.as_ref(), self.bound.as_ref()) else {
             return;
@@ -2969,24 +4123,56 @@ impl Qwen4BareMetalEngine {
                     true
                 };
 
-                // Tier 0: MTP Q4 mmap cache (only when TRIFORGE_MTP_K > 0)
-                let mut aborted_mtp = false;
-                if let Some((mtp_base, mtp_len)) = mtp_mmap_range {
-                    const CHUNK: usize = 16 * 1024 * 1024;
-                    let mut off = 0usize;
-                    while off < mtp_len {
-                        let len = (mtp_len - off).min(CHUNK);
-                        if !check_can_continue(prefetched_bytes, &mut bytes_since_mem_check) {
-                            aborted_mtp = true;
-                            break;
+                let warm_hot_moe_wave = |slot_start: usize,
+                                             slot_end: usize,
+                                             prefetched_bytes: &mut usize,
+                                             bytes_since_mem_check: &mut usize|
+                 -> bool {
+                    let Some((hm_base, hm_layer_stride, hm_exp_stride, ref hm_hot_ids)) =
+                        hot_moe_range_info
+                    else {
+                        return true;
+                    };
+                    let num_layers = hm_hot_ids.len();
+                    let mut prefetched_until = 0usize;
+                    let mut lookahead_ranges: [(*const u8, usize); 4] = [(std::ptr::null(), 0); 4];
+
+                    for l_idx in 0..num_layers {
+                        let layer_eids = &hm_hot_ids[l_idx];
+                        let s_end = slot_end.min(layer_eids.len());
+                        if slot_start >= s_end {
+                            continue;
                         }
-                        let ptr = (mtp_base + off) as *const u8;
-                        let ranges = [(ptr, len)];
-                        let _ = prefetch_memory_ranges(&ranges);
+                        if !check_can_continue(*prefetched_bytes, bytes_since_mem_check) {
+                            return false;
+                        }
+                        // 4-layer lookahead prefetch in one batch before touching current layer
+                        let target_until = (l_idx + 4).min(num_layers);
+                        if prefetched_until < target_until {
+                            let mut n_la = 0usize;
+                            for p_l in prefetched_until.max(l_idx)..target_until {
+                                let pe = slot_end.min(hm_hot_ids[p_l].len());
+                                if slot_start < pe {
+                                    let ptr = (hm_base
+                                        + p_l * hm_layer_stride
+                                        + slot_start * hm_exp_stride)
+                                        as *const u8;
+                                    let len = (pe - slot_start) * hm_exp_stride;
+                                    lookahead_ranges[n_la] = (ptr, len);
+                                    n_la += 1;
+                                }
+                            }
+                            if n_la > 0 {
+                                let _ = prefetch_memory_ranges(&lookahead_ranges[..n_la]);
+                            }
+                            prefetched_until = target_until;
+                        }
                         if !wait_if_paused() {
-                            aborted_mtp = true;
-                            break;
+                            return false;
                         }
+                        let ptr = (hm_base + l_idx * hm_layer_stride + slot_start * hm_exp_stride)
+                            as *const u8;
+                        let len = (s_end - slot_start) * hm_exp_stride;
                         let slice = unsafe { std::slice::from_raw_parts(ptr, len) };
                         let mut acc = 0u8;
                         let mut p = 0usize;
@@ -2998,14 +4184,103 @@ impl Qwen4BareMetalEngine {
                             acc ^= unsafe { std::ptr::read_volatile(&slice[len - 1]) };
                         }
                         std::hint::black_box(acc);
-                        prefetched_bytes = prefetched_bytes.saturating_add(len);
-                        bytes_since_mem_check = bytes_since_mem_check.saturating_add(len);
-                        off += len;
+                        for &eid in &layer_eids[slot_start..s_end] {
+                            ExpertWorkingSetTracker::mark_warm_atomic(
+                                &resident_bits,
+                                l_idx,
+                                eid as usize,
+                            );
+                        }
+                        warmed_t.fetch_add(s_end - slot_start, Ordering::Relaxed);
+                        *prefetched_bytes = prefetched_bytes.saturating_add(len);
+                        *bytes_since_mem_check = bytes_since_mem_check.saturating_add(len);
+                    }
+                    true
+                };
+
+                // Zipf-wave priority order:
+                // 1) Tier 0.5 Wave 1: slots 0..32 across ALL 40 layers (1.99 GiB -> 48.0% coverage everywhere)
+                let mut aborted_hot_moe = !warm_hot_moe_wave(
+                    0,
+                    32,
+                    &mut prefetched_bytes,
+                    &mut bytes_since_mem_check,
+                );
+
+                // 2) Tier 0: MTP Q4 mmap cache (only when TRIFORGE_MTP_K > 0)
+                let mut aborted_mtp = aborted_hot_moe;
+                if !aborted_mtp {
+                    if let Some((mtp_base, mtp_len)) = mtp_mmap_range {
+                        const CHUNK: usize = 16 * 1024 * 1024;
+                        let mut off = 0usize;
+                        while off < mtp_len {
+                            let len = (mtp_len - off).min(CHUNK);
+                            if !check_can_continue(prefetched_bytes, &mut bytes_since_mem_check) {
+                                aborted_mtp = true;
+                                break;
+                            }
+                            let ptr = (mtp_base + off) as *const u8;
+                            let ranges = [(ptr, len)];
+                            let _ = prefetch_memory_ranges(&ranges);
+                            if !wait_if_paused() {
+                                aborted_mtp = true;
+                                break;
+                            }
+                            let slice = unsafe { std::slice::from_raw_parts(ptr, len) };
+                            let mut acc = 0u8;
+                            let mut p = 0usize;
+                            while p < len {
+                                acc ^= unsafe { std::ptr::read_volatile(&slice[p]) };
+                                p += 4096;
+                            }
+                            if len > 0 {
+                                acc ^= unsafe { std::ptr::read_volatile(&slice[len - 1]) };
+                            }
+                            std::hint::black_box(acc);
+                            prefetched_bytes = prefetched_bytes.saturating_add(len);
+                            bytes_since_mem_check = bytes_since_mem_check.saturating_add(len);
+                            off += len;
+                        }
+                    }
+                }
+
+                // 3) Tier 0.5 Wave 2: slots 32..64 across ALL 40 layers (1.99 GiB -> 66.7% cumulative)
+                if !aborted_mtp && !aborted_hot_moe {
+                    aborted_hot_moe = !warm_hot_moe_wave(
+                        32,
+                        64,
+                        &mut prefetched_bytes,
+                        &mut bytes_since_mem_check,
+                    );
+                }
+
+                // 4) Tier 0.5 Wave 3: slots 64..128 across ALL 40 layers
+                if !aborted_mtp && !aborted_hot_moe {
+                    let max_hot_k = hot_moe_range_info
+                        .as_ref()
+                        .and_then(|(_, _, _, ids)| ids.iter().map(|v| v.len()).max())
+                        .unwrap_or(0);
+                    if max_hot_k > 64 {
+                        aborted_hot_moe = !warm_hot_moe_wave(
+                            64,
+                            max_hot_k.min(128),
+                            &mut prefetched_bytes,
+                            &mut bytes_since_mem_check,
+                        );
+                    }
+                    // 5) Tier 0.5 Wave 4: slots 128..max_hot_k (e.g., Q3 K=160 -> 92.76% coverage)
+                    if !aborted_hot_moe && max_hot_k > 128 {
+                        aborted_hot_moe = !warm_hot_moe_wave(
+                            128,
+                            max_hot_k,
+                            &mut prefetched_bytes,
+                            &mut bytes_since_mem_check,
+                        );
                     }
                 }
 
                 // Tier 1: Zipf hot experts persisted from prior runs
-                if !aborted_mtp {
+                if !aborted_mtp && !aborted_hot_moe {
                     if let Some(ref counts) = hot_counts {
                     let mut ranked: Vec<(usize, usize, u32)> = Vec::with_capacity(4096);
                     for (l_idx, layer_c) in counts.iter().enumerate() {
@@ -3148,6 +4423,63 @@ impl Qwen4BareMetalEngine {
         )
     }
 
+    fn reprobe_rocm_if_power_changed(&mut self) {
+        if self.rocm_disable_prefill || self.rocm_force_prefill {
+            return;
+        }
+        let cur_battery = query_power_supply_telemetry().on_battery;
+        if cur_battery == self.rocm_probed_on_battery {
+            return;
+        }
+        self.rocm_probed_on_battery = cur_battery;
+        let Some(bw) = self.bound.as_ref() else {
+            return;
+        };
+        let Some(kp) = self.rocm_hsaco_path.as_deref() else {
+            return;
+        };
+        if !kp.exists() {
+            return;
+        }
+        if self.rocm.is_none() {
+            if let Ok(mut ctx) = RocmDriverContext::try_initialize(0) {
+                if ctx.load_hsaco_kernels(kp).is_ok() {
+                    self.rocm = Some(ctx);
+                }
+            }
+        }
+        let Some(ctx) = self.rocm.as_ref() else {
+            return;
+        };
+        if self.rocm_prefill_arena.is_none() {
+            if let Ok(p_arena) = ctx.alloc_prefill_arena(128, 4096, 8 * 1024 * 1024) {
+                self.rocm_prefill_arena = Some(p_arena);
+            }
+        }
+        let thresholds = if let Some(p_arena) = self.rocm_prefill_arena.as_mut() {
+            probe_rocm_shape_thresholds(ctx, bw, p_arena, &self.pool, false)
+        } else {
+            Vec::new()
+        };
+        if !thresholds.is_empty() {
+            if self.rocm_layer_views.is_empty() {
+                let (views, reg_count) = register_bound_rocm_views(ctx, bw);
+                if reg_count > 0 {
+                    self.rocm_layer_views = views;
+                }
+            }
+            if !self.rocm_layer_views.is_empty() {
+                self.rocm_prefill_active = true;
+                self.rocm_prefill_min_batch =
+                    thresholds.iter().map(|&(_, b)| b).min().unwrap_or(64);
+                self.rocm_shape_min_batch = thresholds;
+                return;
+            }
+        }
+        self.rocm_prefill_active = false;
+        self.rocm_shape_min_batch.clear();
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn forward_span_bound_internal(
         &mut self,
@@ -3160,6 +4492,10 @@ impl Qwen4BareMetalEngine {
         mut capture_all_hc_out: Option<&mut Vec<f32>>,
         mut prof: Option<&mut DecodePhaseAccum>,
     ) -> Result<(), String> {
+        self.pool.ensure_caller_pinned();
+        if span_tokens.len() >= 64 {
+            self.reprobe_rocm_if_power_changed();
+        }
         let t_span_start = if prof.is_some() {
             Some(Instant::now())
         } else {
@@ -3177,13 +4513,14 @@ impl Qwen4BareMetalEngine {
         let mut span_ple_ms = 0.0f64;
         let batch = span_tokens.len();
         assert!(batch > 0 && batch <= MAX_SPAN_BATCH);
+        self.arena.ensure_batch_capacity(batch);
 
         let h_dim_cfg = self.cfg.text_config.hidden_size;
         if capture_verify_steps && batch > 1 {
             let ple_len = self.ple_conv_state.len();
             // 仅需 batch - 1 个回滚快照（尾槽 batch - 1 永不写入）
             self.verify_snaps.ensure_capacity(
-                (batch - 1).min(4),
+                (batch - 1).min(16),
                 &self.gdn_states,
                 ple_len,
                 4 * h_dim_cfg,
@@ -3213,14 +4550,21 @@ impl Qwen4BareMetalEngine {
             }
         }
 
-        // 阶段 1（Layer-0 前）：异步投递全部未命中 Engram 扇区到 Win32 IOCP，立即返回并与 Layer-0/1 计算重叠
+        // 阶段 1（Layer-0 前）：异步投递首批 ENGRAM_MAX_BATCH 未命中 Engram 扇区到 Win32 IOCP，与 Layer-0/1 计算重叠
         let t_ple_pre = if t_span_start.is_some() {
             Some(Instant::now())
         } else {
             None
         };
+        let first_engram_batch = batch.min(ENGRAM_MAX_BATCH);
+        let engram_hist_base = full_history_prefix.len().saturating_sub(batch);
         let mut pending_engram = if let Some(eng) = self.engram.as_mut() {
-            Some(eng.begin_prefetch_batch(full_history_prefix, batch, &mut self.arena.ple_batch)?)
+            let first_hist = &full_history_prefix[..engram_hist_base + first_engram_batch];
+            Some(eng.begin_prefetch_batch(
+                first_hist,
+                first_engram_batch,
+                &mut self.arena.ple_batch[..first_engram_batch * h_dim],
+            )?)
         } else {
             None
         };
@@ -3251,9 +4595,27 @@ impl Qwen4BareMetalEngine {
                     None
                 };
                 let ple_snap_before = span_snap_ms;
-                // 阶段 2（到达 Layer-2 消费点）：收割后台已完成 DMA 的 IOCP 扇区，走真实 PLE key/value/conv1d 门控融合
+                // 阶段 2（到达 Layer-2 消费点）：收割后台已完成 DMA 的 IOCP 扇区，超长 batch 按 ENGRAM_MAX_BATCH 分段续取
                 if let (Some(eng), Some(pend)) = (self.engram.as_mut(), pending_engram.take()) {
-                    eng.finish_prefetch_batch(pend, &mut self.arena.ple_batch)?;
+                    eng.finish_prefetch_batch(
+                        pend,
+                        &mut self.arena.ple_batch[..first_engram_batch * h_dim],
+                    )?;
+                    let mut off = first_engram_batch;
+                    while off < batch {
+                        let chunk = (batch - off).min(ENGRAM_MAX_BATCH);
+                        let sub_hist = &full_history_prefix[..engram_hist_base + off + chunk];
+                        let p2 = eng.begin_prefetch_batch(
+                            sub_hist,
+                            chunk,
+                            &mut self.arena.ple_batch[off * h_dim..(off + chunk) * h_dim],
+                        )?;
+                        eng.finish_prefetch_batch(
+                            p2,
+                            &mut self.arena.ple_batch[off * h_dim..(off + chunk) * h_dim],
+                        )?;
+                        off += chunk;
+                    }
                 }
                 if let Some(ref ple) = layer.ple_fusion {
                     for t in 0..batch {
@@ -3393,7 +4755,7 @@ impl Qwen4BareMetalEngine {
             } else {
                 None
             };
-            let mut attn_inj_scalars = [[1.0f32; 4]; MAX_SPAN_BATCH];
+            self.arena.attn_inj_scalars[..batch].fill([1.0f32; 4]);
             if let Some(ref hc) = layer.attn_hc {
                 prepare_gated_residual(
                     hc,
@@ -3405,7 +4767,7 @@ impl Qwen4BareMetalEngine {
                     &mut self.arena.hc_mix_weights_batch,
                     &mut self.arena.normed_batch,
                     Some(&mut self.arena.qx_hidden_batch),
-                    Some(&mut attn_inj_scalars),
+                    Some(&mut self.arena.attn_inj_scalars[..batch]),
                     batch,
                     h_dim,
                     tcfg.rms_norm_eps,
@@ -3457,7 +4819,8 @@ impl Qwen4BareMetalEngine {
                     let qx_in = &self.arena.qx_hidden_batch[..batch * h_blks];
                     let qkv_rows = qkv_proj.as_ref().map(|m| m.rows()).unwrap_or(8192);
                     let mut gpu_qkv_launched = false;
-                    if batch >= self.rocm_prefill_min_batch && self.rocm_prefill_active && h_dim % 64 == 0 {
+                    let mut gpu_qkv_tiled_done = false;
+                    if batch > 128 && self.rocm_prefill_active && h_dim % 64 == 0 {
                         if let (
                             Some(DenseWeight::Q4(qkv_q4)),
                             Some(ctx),
@@ -3470,34 +4833,73 @@ impl Qwen4BareMetalEngine {
                             self.rocm_layer_views.get(l_idx),
                         ) {
                             if let Some(vq) = lv.gdn_qkv.as_ref() {
-                                if ctx
-                                    .stage_wmma_activations(
-                                        p_arena,
-                                        &self.arena.normed_batch[..batch * h_dim],
-                                        batch,
-                                        h_dim,
-                                    )
-                                    .is_ok()
-                                    && unsafe {
-                                        ctx.launch_q4_dense_wmma_prefill_async(
-                                            vq.dev_ptr,
+                                if run_q4_tiled_gpu_cpu_gemm(
+                                    ctx,
+                                    p_arena,
+                                    vq,
+                                    qkv_q4,
+                                    &self.arena.normed_batch[..batch * h_dim],
+                                    h_dim,
+                                    Some(qx_in),
+                                    &mut self.arena.qx_inter_batch,
+                                    &mut self.arena.qkv_scratch[..batch * qkv_rows],
+                                    batch,
+                                    &self.pool,
+                                    self.rocm_shape_min_batch.as_slice(),
+                                    &mut self.rocm_kernel_dispatches,
+                                ) {
+                                    gpu_qkv_tiled_done = true;
+                                }
+                            }
+                        }
+                    } else if batch >= self.rocm_prefill_min_batch
+                        && batch <= 128
+                        && self.rocm_prefill_active
+                        && h_dim % 64 == 0
+                    {
+                        if let (
+                            Some(DenseWeight::Q4(qkv_q4)),
+                            Some(ctx),
+                            Some(p_arena),
+                            Some(lv),
+                        ) = (
+                            qkv_proj.as_ref(),
+                            self.rocm.as_ref(),
+                            self.rocm_prefill_arena.as_mut(),
+                            self.rocm_layer_views.get(l_idx),
+                        ) {
+                            if shape_allows_rocm(&self.rocm_shape_min_batch, batch, qkv_q4.rows, qkv_q4.cols) {
+                                if let Some(vq) = lv.gdn_qkv.as_ref() {
+                                    if ctx
+                                        .stage_wmma_activations(
                                             p_arena,
-                                            0,
-                                            qkv_q4.rows as u32,
-                                            qkv_q4.cols as u32,
-                                            qkv_q4.panel_bytes as u32,
-                                            qkv_q4.scales_bytes as u32,
-                                            batch as u32,
+                                            &self.arena.normed_batch[..batch * h_dim],
+                                            batch,
+                                            h_dim,
                                         )
+                                        .is_ok()
+                                        && unsafe {
+                                            ctx.launch_q4_dense_wmma_prefill_async(
+                                                vq.dev_ptr,
+                                                p_arena,
+                                                0,
+                                                qkv_q4.rows as u32,
+                                                qkv_q4.cols as u32,
+                                                qkv_q4.panel_bytes as u32,
+                                                qkv_q4.scales_bytes as u32,
+                                                batch as u32,
+                                            )
+                                        }
+                                        .is_ok()
+                                    {
+                                        ctx.flush_stream();
+                                        gpu_qkv_launched = true;
                                     }
-                                    .is_ok()
-                                {
-                                    gpu_qkv_launched = true;
                                 }
                             }
                         }
                     }
-                    if !gpu_qkv_launched {
+                    if !gpu_qkv_launched && !gpu_qkv_tiled_done {
                         if let Some(qkv_m) = qkv_proj {
                             qkv_m.batched_gemm(
                                 qx_in,
@@ -3520,14 +4922,14 @@ impl Qwen4BareMetalEngine {
                         }
                     }
 
-                    let mut a_batch = [0.0f32; MAX_SPAN_BATCH * 32];
-                    let mut b_batch = [0.0f32; MAX_SPAN_BATCH * 32];
+                    let a_batch = &mut self.arena.gdn_a_batch[..batch * 32];
+                    let b_batch = &mut self.arena.gdn_b_batch[..batch * 32];
                     let has_dyn_ab = in_proj_a.as_ref().map(|m| m.rows == 32).unwrap_or(false)
                         && in_proj_b.as_ref().map(|m| m.rows == 32).unwrap_or(false);
                     if let (Some(am), Some(bm)) = (in_proj_a.as_ref(), in_proj_b.as_ref()) {
                         if am.rows == 32 && bm.rows == 32 {
-                            q8_0_batched_gemm_st(am, qx_in, batch, &mut a_batch[..batch * 32]);
-                            q8_0_batched_gemm_st(bm, qx_in, batch, &mut b_batch[..batch * 32]);
+                            q8_0_batched_gemm_st(am, qx_in, batch, a_batch);
+                            q8_0_batched_gemm_st(bm, qx_in, batch, b_batch);
                         }
                     }
                     if gpu_qkv_launched {
@@ -3560,57 +4962,101 @@ impl Qwen4BareMetalEngine {
                     let q_inv_sqrt = 1.0f32 / (128.0f32).sqrt();
                     let use_silu_gate = tcfg.output_gate_type.eq_ignore_ascii_case("silu");
                     let out_norm_ref = out_norm.as_deref();
+                    let can_batch_gdn = batch >= 2
+                        && conv1d_weight
+                            .as_ref()
+                            .map(|cw| cw.len() == 8192 * 4)
+                            .unwrap_or(true);
 
-                    for t in 0..batch {
+                    if can_batch_gdn {
+                        let snap_count = if capture_verify_steps {
+                            (batch - 1)
+                                .min(self.verify_snaps.gdn_bf16.len())
+                                .min(self.verify_snaps.gdn_conv.len())
+                        } else {
+                            0
+                        };
                         let t_gdn_conv = if t_span_start.is_some() {
                             Some(Instant::now())
                         } else {
                             None
                         };
-                        let base = t * qkv_rows;
                         if let Some(ref cw) = conv1d_weight {
-                            if cw.len() == 8192 * 4 {
-                                causal_conv1d_silu_soa_zen5(
-                                    &mut self.arena.qkv_scratch[base..base + 8192],
+                            if snap_count > 0 {
+                                let mut conv_snaps: Vec<&mut [f32]> = Vec::with_capacity(snap_count);
+                                for st_row in &mut self.verify_snaps.gdn_conv[..snap_count] {
+                                    if let Some(s) = st_row.get_mut(gdn_cursor) {
+                                        conv_snaps.push(s.as_mut_slice());
+                                    }
+                                }
+                                causal_conv1d_silu_soa_batch_zen5(
+                                    &mut self.arena.qkv_scratch[..batch * qkv_rows],
+                                    qkv_rows,
+                                    8192,
+                                    batch,
                                     &mut self.gdn_states[gdn_cursor].conv_state,
                                     cw,
+                                    Some(&mut conv_snaps),
+                                    &self.pool,
                                 );
-                            } else if cw.len() >= 8192 * 4 {
-                                apply_causal_conv1d_silu(
-                                    &mut self.arena.qkv_scratch[base..base + 8192],
+                            } else {
+                                causal_conv1d_silu_soa_batch_zen5(
+                                    &mut self.arena.qkv_scratch[..batch * qkv_rows],
+                                    qkv_rows,
+                                    8192,
+                                    batch,
                                     &mut self.gdn_states[gdn_cursor].conv_state,
                                     cw,
+                                    None,
+                                    &self.pool,
                                 );
                             }
-                            l2_norm_heads_zen5(
-                                &mut self.arena.qkv_scratch[base..base + 2048],
-                                16,
-                                128,
-                                q_inv_sqrt,
-                                tcfg.rms_norm_eps,
-                            );
-                            l2_norm_heads_zen5(
-                                &mut self.arena.qkv_scratch[base + 2048..base + 4096],
-                                16,
-                                128,
-                                1.0f32,
-                                tcfg.rms_norm_eps,
-                            );
+                            if batch >= 4 && self.pool.num_threads() > 1 {
+                                let qkv_addr = self.arena.qkv_scratch.as_mut_ptr() as usize;
+                                let rms_eps = tcfg.rms_norm_eps;
+                                self.pool.parallel_for_dynamic(batch, 4, |t_start, t_end| {
+                                    for t in t_start..t_end {
+                                        let base = t * qkv_rows;
+                                        unsafe {
+                                            let q_sl = std::slice::from_raw_parts_mut(
+                                                (qkv_addr as *mut f32).add(base),
+                                                2048,
+                                            );
+                                            l2_norm_heads_zen5(q_sl, 16, 128, q_inv_sqrt, rms_eps);
+                                            let k_sl = std::slice::from_raw_parts_mut(
+                                                (qkv_addr as *mut f32).add(base + 2048),
+                                                2048,
+                                            );
+                                            l2_norm_heads_zen5(k_sl, 16, 128, 1.0f32, rms_eps);
+                                        }
+                                    }
+                                });
+                            } else {
+                                for t in 0..batch {
+                                    let base = t * qkv_rows;
+                                    l2_norm_heads_zen5(
+                                        &mut self.arena.qkv_scratch[base..base + 2048],
+                                        16,
+                                        128,
+                                        q_inv_sqrt,
+                                        tcfg.rms_norm_eps,
+                                    );
+                                    l2_norm_heads_zen5(
+                                        &mut self.arena.qkv_scratch[base + 2048..base + 4096],
+                                        16,
+                                        128,
+                                        1.0f32,
+                                        tcfg.rms_norm_eps,
+                                    );
+                                }
+                            }
                         }
-                        let q_sl = &self.arena.qkv_scratch[base..base + 2048];
-                        let k_sl = &self.arena.qkv_scratch[base + 2048..base + 4096];
-                        let v_sl = &self.arena.qkv_scratch[base + 4096..base + 8192];
-                        let gate_slice: &[f32] = if qkv_rows >= 12288 {
-                            &self.arena.qkv_scratch[base + 8192..base + 12288]
-                        } else {
-                            &self.arena.gdn_z_scratch[t * 4096..(t + 1) * 4096]
-                        };
 
-                        let mut alpha = [0.92f32; 32];
-                        let mut beta = [0.08f32; 32];
                         if has_dyn_ab {
+                            let mut dt_b_arr = [0.0f32; 32];
+                            let mut neg_exp_al = [0.0f32; 32];
                             for h in 0..32 {
-                                let dt_b = dt_bias
+                                dt_b_arr[h] = dt_bias
                                     .as_ref()
                                     .and_then(|v| v.get(h).copied())
                                     .unwrap_or(0.0);
@@ -3618,67 +5064,217 @@ impl Qwen4BareMetalEngine {
                                     .as_ref()
                                     .and_then(|v| v.get(h).copied())
                                     .unwrap_or(-2.5);
-                                let x_a = a_batch[t * 32 + h] + dt_b;
-                                let sp = if x_a > 20.0 {
-                                    x_a
-                                } else {
-                                    (1.0f32 + x_a.exp()).ln()
-                                };
-                                alpha[h] = (-(al.exp()) * sp).exp().clamp(0.0, 1.0);
-                                beta[h] = 1.0f32 / (1.0f32 + (-b_batch[t * 32 + h]).exp());
+                                neg_exp_al[h] = -al.exp();
                             }
+                            let a_buf = &mut self.arena.gdn_a_batch[..batch * 32];
+                            let b_buf = &mut self.arena.gdn_b_batch[..batch * 32];
+                            for t in 0..batch {
+                                let row_off = t * 32;
+                                for h in 0..32 {
+                                    let x_a = a_buf[row_off + h] + dt_b_arr[h];
+                                    let sp = if x_a > 20.0 {
+                                        x_a
+                                    } else {
+                                        (1.0f32 + x_a.exp()).ln()
+                                    };
+                                    a_buf[row_off + h] = (neg_exp_al[h] * sp).exp().clamp(0.0, 1.0);
+                                    b_buf[row_off + h] =
+                                        1.0f32 / (1.0f32 + (-b_buf[row_off + h]).exp());
+                                }
+                            }
+                        } else {
+                            self.arena.gdn_a_batch[..batch * 32].fill(0.92f32);
+                            self.arena.gdn_b_batch[..batch * 32].fill(0.08f32);
                         }
                         if let Some(tc) = t_gdn_conv {
                             span_gdn_conv_ms += tc.elapsed().as_secs_f64() * 1000.0;
                         }
 
+                        let (gate_batch_ref, gate_stride, gate_offset): (&[f32], usize, usize) =
+                            if qkv_rows >= 12288 {
+                                (&self.arena.qkv_scratch[..batch * qkv_rows], qkv_rows, 8192)
+                            } else {
+                                (&self.arena.gdn_z_scratch[..batch * 4096], 4096, 0)
+                            };
                         let t_gdn_core = if t_span_start.is_some() {
                             Some(Instant::now())
                         } else {
                             None
                         };
-                        self.gdn_states[gdn_cursor].step_zen5(
-                            q_sl,
-                            k_sl,
-                            v_sl,
-                            &alpha,
-                            &beta,
-                            gate_slice,
-                            out_norm_ref,
-                            tcfg.rms_norm_eps,
-                            use_silu_gate,
-                            &mut self.arena.gdn_y_scratch[t * 4096..(t + 1) * 4096],
-                            &self.pool,
-                        );
+                        if snap_count > 0 {
+                            let mut state_snaps: Vec<&mut [u16]> = Vec::with_capacity(snap_count);
+                            for st_row in &mut self.verify_snaps.gdn_bf16[..snap_count] {
+                                if let Some(s) = st_row.get_mut(gdn_cursor) {
+                                    state_snaps.push(s.as_mut_slice());
+                                }
+                            }
+                            gdn_recurrent_step_batch_zen5(
+                                &mut self.gdn_states[gdn_cursor].state_bf16,
+                                &self.arena.qkv_scratch[..batch * qkv_rows],
+                                qkv_rows,
+                                gate_batch_ref,
+                                gate_stride,
+                                gate_offset,
+                                &self.arena.gdn_a_batch[..batch * 32],
+                                &self.arena.gdn_b_batch[..batch * 32],
+                                batch,
+                                32,
+                                16,
+                                out_norm_ref,
+                                tcfg.rms_norm_eps,
+                                use_silu_gate,
+                                &mut self.arena.gdn_y_scratch[..batch * 4096],
+                                Some(&mut state_snaps),
+                                &self.pool,
+                            );
+                        } else {
+                            gdn_recurrent_step_batch_zen5(
+                                &mut self.gdn_states[gdn_cursor].state_bf16,
+                                &self.arena.qkv_scratch[..batch * qkv_rows],
+                                qkv_rows,
+                                gate_batch_ref,
+                                gate_stride,
+                                gate_offset,
+                                &self.arena.gdn_a_batch[..batch * 32],
+                                &self.arena.gdn_b_batch[..batch * 32],
+                                batch,
+                                32,
+                                16,
+                                out_norm_ref,
+                                tcfg.rms_norm_eps,
+                                use_silu_gate,
+                                &mut self.arena.gdn_y_scratch[..batch * 4096],
+                                None,
+                                &self.pool,
+                            );
+                        }
                         if let Some(tr) = t_gdn_core {
                             span_gdn_core_ms += tr.elapsed().as_secs_f64() * 1000.0;
                         }
-                        if capture_verify_steps && t + 1 < batch && t < self.verify_snaps.gdn_bf16.len() {
-                            let t_sn = if t_span_start.is_some() {
+                    } else {
+                        for t in 0..batch {
+                            let t_gdn_conv = if t_span_start.is_some() {
                                 Some(Instant::now())
                             } else {
                                 None
                             };
-                            let src = &self.gdn_states[gdn_cursor].state_bf16;
-                            let dst = &mut self.verify_snaps.gdn_bf16[t][gdn_cursor];
-                            let src_addr = src.as_ptr() as usize;
-                            let dst_addr = dst.as_mut_ptr() as usize;
-                            let total_len = src.len().min(dst.len());
-                            if total_len >= 65536 && self.pool.num_threads() > 1 {
-                                self.pool.parallel_for(total_len, move |s, e| unsafe {
-                                    std::ptr::copy_nonoverlapping(
-                                        (src_addr as *const u16).add(s),
-                                        (dst_addr as *mut u16).add(s),
-                                        e - s,
+                            let base = t * qkv_rows;
+                            if let Some(ref cw) = conv1d_weight {
+                                if cw.len() == 8192 * 4 {
+                                    causal_conv1d_silu_soa_zen5(
+                                        &mut self.arena.qkv_scratch[base..base + 8192],
+                                        &mut self.gdn_states[gdn_cursor].conv_state,
+                                        cw,
                                     );
-                                });
-                            } else {
-                                dst[..total_len].copy_from_slice(&src[..total_len]);
+                                } else if cw.len() >= 8192 * 4 {
+                                    apply_causal_conv1d_silu(
+                                        &mut self.arena.qkv_scratch[base..base + 8192],
+                                        &mut self.gdn_states[gdn_cursor].conv_state,
+                                        cw,
+                                    );
+                                }
+                                l2_norm_heads_zen5(
+                                    &mut self.arena.qkv_scratch[base..base + 2048],
+                                    16,
+                                    128,
+                                    q_inv_sqrt,
+                                    tcfg.rms_norm_eps,
+                                );
+                                l2_norm_heads_zen5(
+                                    &mut self.arena.qkv_scratch[base + 2048..base + 4096],
+                                    16,
+                                    128,
+                                    1.0f32,
+                                    tcfg.rms_norm_eps,
+                                );
                             }
-                            self.verify_snaps.gdn_conv[t][gdn_cursor]
-                                .copy_from_slice(&self.gdn_states[gdn_cursor].conv_state);
-                            if let Some(ts) = t_sn {
-                                span_snap_ms += ts.elapsed().as_secs_f64() * 1000.0;
+                            let q_sl = &self.arena.qkv_scratch[base..base + 2048];
+                            let k_sl = &self.arena.qkv_scratch[base + 2048..base + 4096];
+                            let v_sl = &self.arena.qkv_scratch[base + 4096..base + 8192];
+                            let gate_slice: &[f32] = if qkv_rows >= 12288 {
+                                &self.arena.qkv_scratch[base + 8192..base + 12288]
+                            } else {
+                                &self.arena.gdn_z_scratch[t * 4096..(t + 1) * 4096]
+                            };
+
+                            let mut alpha = [0.92f32; 32];
+                            let mut beta = [0.08f32; 32];
+                            if has_dyn_ab {
+                                for h in 0..32 {
+                                    let dt_b = dt_bias
+                                        .as_ref()
+                                        .and_then(|v| v.get(h).copied())
+                                        .unwrap_or(0.0);
+                                    let al = a_log
+                                        .as_ref()
+                                        .and_then(|v| v.get(h).copied())
+                                        .unwrap_or(-2.5);
+                                    let x_a = self.arena.gdn_a_batch[t * 32 + h] + dt_b;
+                                    let sp = if x_a > 20.0 {
+                                        x_a
+                                    } else {
+                                        (1.0f32 + x_a.exp()).ln()
+                                    };
+                                    alpha[h] = (-(al.exp()) * sp).exp().clamp(0.0, 1.0);
+                                    beta[h] = 1.0f32
+                                        / (1.0f32 + (-self.arena.gdn_b_batch[t * 32 + h]).exp());
+                                }
+                            }
+                            if let Some(tc) = t_gdn_conv {
+                                span_gdn_conv_ms += tc.elapsed().as_secs_f64() * 1000.0;
+                            }
+
+                            let t_gdn_core = if t_span_start.is_some() {
+                                Some(Instant::now())
+                            } else {
+                                None
+                            };
+                            self.gdn_states[gdn_cursor].step_zen5(
+                                q_sl,
+                                k_sl,
+                                v_sl,
+                                &alpha,
+                                &beta,
+                                gate_slice,
+                                out_norm_ref,
+                                tcfg.rms_norm_eps,
+                                use_silu_gate,
+                                &mut self.arena.gdn_y_scratch[t * 4096..(t + 1) * 4096],
+                                &self.pool,
+                            );
+                            if let Some(tr) = t_gdn_core {
+                                span_gdn_core_ms += tr.elapsed().as_secs_f64() * 1000.0;
+                            }
+                            if capture_verify_steps
+                                && t + 1 < batch
+                                && t < self.verify_snaps.gdn_bf16.len()
+                            {
+                                let t_sn = if t_span_start.is_some() {
+                                    Some(Instant::now())
+                                } else {
+                                    None
+                                };
+                                let src = &self.gdn_states[gdn_cursor].state_bf16;
+                                let dst = &mut self.verify_snaps.gdn_bf16[t][gdn_cursor];
+                                let src_addr = src.as_ptr() as usize;
+                                let dst_addr = dst.as_mut_ptr() as usize;
+                                let total_len = src.len().min(dst.len());
+                                if total_len >= 65536 && self.pool.num_threads() > 1 {
+                                    self.pool.parallel_for(total_len, move |s, e| unsafe {
+                                        std::ptr::copy_nonoverlapping(
+                                            (src_addr as *const u16).add(s),
+                                            (dst_addr as *mut u16).add(s),
+                                            e - s,
+                                        );
+                                    });
+                                } else {
+                                    dst[..total_len].copy_from_slice(&src[..total_len]);
+                                }
+                                self.verify_snaps.gdn_conv[t][gdn_cursor]
+                                    .copy_from_slice(&self.gdn_states[gdn_cursor].conv_state);
+                                if let Some(ts) = t_sn {
+                                    span_snap_ms += ts.elapsed().as_secs_f64() * 1000.0;
+                                }
                             }
                         }
                     }
@@ -3691,7 +5287,7 @@ impl Qwen4BareMetalEngine {
                     };
                     if let Some(om) = out_proj {
                         let mut gpu_out_done = false;
-                        if batch >= self.rocm_prefill_min_batch && self.rocm_prefill_active && om.cols() == 4096 {
+                        if batch > 128 && self.rocm_prefill_active && om.cols() == 4096 {
                             if let (
                                 DenseWeight::Q4(om_q4),
                                 Some(ctx),
@@ -3704,48 +5300,109 @@ impl Qwen4BareMetalEngine {
                                 self.rocm_layer_views.get(l_idx),
                             ) {
                                 if let Some(vo) = lv.gdn_out.as_ref() {
-                                    if ctx
-                                        .stage_wmma_activations(
-                                            p_arena,
-                                            &self.arena.gdn_y_scratch[..batch * 4096],
-                                            batch,
-                                            4096,
-                                        )
-                                        .is_ok()
-                                        && unsafe {
-                                            ctx.launch_q4_dense_wmma_prefill_async(
-                                                vo.dev_ptr,
+                                    if run_q4_tiled_gpu_cpu_gemm(
+                                        ctx,
+                                        p_arena,
+                                        vo,
+                                        om_q4,
+                                        &self.arena.gdn_y_scratch[..batch * 4096],
+                                        4096,
+                                        None,
+                                        &mut self.arena.qx_inter_batch,
+                                        &mut self.arena.mixer_out_batch[..batch * h_dim],
+                                        batch,
+                                        &self.pool,
+                                        self.rocm_shape_min_batch.as_slice(),
+                                        &mut self.rocm_kernel_dispatches,
+                                    ) {
+                                        gpu_out_done = true;
+                                    }
+                                }
+                            }
+                        } else if batch >= self.rocm_prefill_min_batch
+                            && batch <= 128
+                            && self.rocm_prefill_active
+                            && om.cols() == 4096
+                        {
+                            if let (
+                                DenseWeight::Q4(om_q4),
+                                Some(ctx),
+                                Some(p_arena),
+                                Some(lv),
+                            ) = (
+                                om,
+                                self.rocm.as_ref(),
+                                self.rocm_prefill_arena.as_mut(),
+                                self.rocm_layer_views.get(l_idx),
+                            ) {
+                                if shape_allows_rocm(&self.rocm_shape_min_batch, batch, om_q4.rows, om_q4.cols) {
+                                    if let Some(vo) = lv.gdn_out.as_ref() {
+                                        if ctx
+                                            .stage_wmma_activations(
                                                 p_arena,
-                                                0,
-                                                om_q4.rows as u32,
-                                                om_q4.cols as u32,
-                                                om_q4.panel_bytes as u32,
-                                                om_q4.scales_bytes as u32,
-                                                batch as u32,
-                                            )
-                                        }
-                                        .is_ok()
-                                        && ctx.synchronize().is_ok()
-                                        && p_arena
-                                            .read_y_slot(
-                                                0,
-                                                &mut self.arena.mixer_out_batch[..batch * h_dim],
+                                                &self.arena.gdn_y_scratch[..batch * 4096],
+                                                batch,
+                                                4096,
                                             )
                                             .is_ok()
-                                    {
-                                        self.rocm_kernel_dispatches += 1;
-                                        gpu_out_done = true;
+                                            && unsafe {
+                                                ctx.launch_q4_dense_wmma_prefill_async(
+                                                    vo.dev_ptr,
+                                                    p_arena,
+                                                    0,
+                                                    om_q4.rows as u32,
+                                                    om_q4.cols as u32,
+                                                    om_q4.panel_bytes as u32,
+                                                    om_q4.scales_bytes as u32,
+                                                    batch as u32,
+                                                )
+                                            }
+                                            .is_ok()
+                                            && ctx.synchronize().is_ok()
+                                            && p_arena
+                                                .read_y_slot(
+                                                    0,
+                                                    &mut self.arena.mixer_out_batch[..batch * h_dim],
+                                                )
+                                                .is_ok()
+                                        {
+                                            self.rocm_kernel_dispatches += 1;
+                                            gpu_out_done = true;
+                                        }
                                     }
                                 }
                             }
                         }
                         if !gpu_out_done {
                             let o_blks = om.cols() / 64;
-                            for t in 0..batch {
-                                quantize_activations_even_odd_w4a8(
-                                    &self.arena.gdn_y_scratch[t * 4096..t * 4096 + om.cols()],
-                                    &mut self.arena.qx_inter_batch[t * o_blks..(t + 1) * o_blks],
-                                );
+                            let o_cols = om.cols();
+                            if batch >= 16 && self.pool.num_threads() > 1 {
+                                let y_addr = self.arena.gdn_y_scratch.as_ptr() as usize;
+                                let qx_addr = self.arena.qx_inter_batch.as_mut_ptr() as usize;
+                                self.pool.parallel_for_dynamic(batch, 4, |t_start, t_end| {
+                                    for t in t_start..t_end {
+                                        let y_t = unsafe {
+                                            std::slice::from_raw_parts(
+                                                (y_addr as *const f32).add(t * 4096),
+                                                o_cols,
+                                            )
+                                        };
+                                        let qx_t = unsafe {
+                                            std::slice::from_raw_parts_mut(
+                                                (qx_addr as *mut QuantActBlock64).add(t * o_blks),
+                                                o_blks,
+                                            )
+                                        };
+                                        quantize_activations_even_odd_w4a8(y_t, qx_t);
+                                    }
+                                });
+                            } else {
+                                for t in 0..batch {
+                                    quantize_activations_even_odd_w4a8(
+                                        &self.arena.gdn_y_scratch[t * 4096..t * 4096 + o_cols],
+                                        &mut self.arena.qx_inter_batch[t * o_blks..(t + 1) * o_blks],
+                                    );
+                                }
                             }
                             om.batched_gemm(
                                 &self.arena.qx_inter_batch[..batch * o_blks],
@@ -3781,15 +5438,21 @@ impl Qwen4BareMetalEngine {
                     } else {
                         None
                     };
-                    let rocm_qsa_opt = if batch >= self.rocm_prefill_min_batch && self.rocm_prefill_active {
+                    let rocm_qsa_opt = if batch >= self.rocm_prefill_min_batch
+                        && self.rocm_prefill_active
+                    {
                         match (
                             self.rocm.as_ref(),
                             self.rocm_prefill_arena.as_mut(),
                             self.rocm_layer_views.get(l_idx),
                         ) {
-                            (Some(ctx), Some(p_arena), Some(lv)) => {
-                                Some((ctx, p_arena, lv, &mut self.rocm_kernel_dispatches))
-                            }
+                            (Some(ctx), Some(p_arena), Some(lv)) => Some((
+                                ctx,
+                                p_arena,
+                                lv,
+                                &mut self.rocm_kernel_dispatches,
+                                self.rocm_shape_min_batch.as_slice(),
+                            )),
                             _ => None,
                         }
                     } else {
@@ -3829,7 +5492,7 @@ impl Qwen4BareMetalEngine {
                     let st_t = &mut self.arena.hc_streams_batch[t * hc_width..(t + 1) * hc_width];
                     let sub_t = &self.arena.mixer_out_batch[t * h_dim..(t + 1) * h_dim];
                     for s in 0..4 {
-                        let inj = attn_inj_scalars[t][s];
+                        let inj = self.arena.attn_inj_scalars[t][s];
                         let s_sl = &mut st_t[s * h_dim..(s + 1) * h_dim];
                         weighted_accum_f32_zen5(s_sl, sub_t, inj);
                     }
@@ -3846,7 +5509,7 @@ impl Qwen4BareMetalEngine {
             } else {
                 None
             };
-            let mut mlp_inj_scalars = [[1.0f32; 4]; MAX_SPAN_BATCH];
+            self.arena.mlp_inj_scalars[..batch].fill([1.0f32; 4]);
             if let Some(ref hc) = layer.mlp_hc {
                 prepare_gated_residual(
                     hc,
@@ -3858,7 +5521,7 @@ impl Qwen4BareMetalEngine {
                     &mut self.arena.hc_mix_weights_batch,
                     &mut self.arena.normed_batch,
                     Some(&mut self.arena.qx_hidden_batch),
-                    Some(&mut mlp_inj_scalars),
+                    Some(&mut self.arena.mlp_inj_scalars[..batch]),
                     batch,
                     h_dim,
                     tcfg.rms_norm_eps,
@@ -3935,11 +5598,11 @@ impl Qwen4BareMetalEngine {
                     } else {
                         0
                     };
-                    let mut routed_items: [Option<(usize, Nf4QuantStateView<'_>, Nf4QuantStateView<'_>, usize)>; 256] =
+                    let mut routed_items: [Option<(usize, RoutedExpertPair<'_>, usize)>; 256] =
                         [None; 256];
                     let mut routed_slots = 0usize;
                     let mut truncated = false;
-                    let mut cold_ranges: [(*const u8, usize); 64] = [(std::ptr::null(), 0); 64];
+                    let mut cold_ranges: [(*const u8, usize); 128] = [(std::ptr::null(), 0); 128];
                     let mut n_cold = 0usize;
                     let mut cold_slots = [0usize; 8];
                     let mut n_cold_experts = 0usize;
@@ -3965,6 +5628,7 @@ impl Qwen4BareMetalEngine {
                         };
                     }
 
+                    let hot_bank_ref = self.hot_moe_nf4_mmap.as_ref();
                     if batch == 1 {
                         let mut sorted_top8 = single_top8;
                         sorted_top8.sort_unstable_by_key(|&(exp_id, _)| exp_id);
@@ -3973,13 +5637,32 @@ impl Qwen4BareMetalEngine {
                             if hits_len == 0 {
                                 continue;
                             }
-                            let gu_v = gu_rb.slice_expert(exp_id);
-                            let dn_v = dn_rb.slice_expert(exp_id);
-                            if exp_id < 256 && cold_flags[exp_id] && n_cold_experts < cold_slots.len() {
-                                cold_slots[n_cold_experts] = routed_slots;
-                                n_cold_experts += 1;
+                            if let Some(pair) = hot_bank_ref.and_then(|b| b.routed_pair(l_idx, exp_id))
+                            {
+                                if exp_id < 256
+                                    && cold_flags[exp_id]
+                                    && n_cold_experts < cold_slots.len()
+                                {
+                                    cold_slots[n_cold_experts] = routed_slots;
+                                    n_cold_experts += 1;
+                                }
+                                routed_items[routed_slots] = Some((exp_id, pair, next_out_vec));
+                            } else {
+                                let gu_v = gu_rb.slice_expert(exp_id);
+                                let dn_v = dn_rb.slice_expert(exp_id);
+                                if exp_id < 256
+                                    && cold_flags[exp_id]
+                                    && n_cold_experts < cold_slots.len()
+                                {
+                                    cold_slots[n_cold_experts] = routed_slots;
+                                    n_cold_experts += 1;
+                                }
+                                routed_items[routed_slots] = Some((
+                                    exp_id,
+                                    RoutedExpertPair::Nf4(gu_v, dn_v),
+                                    next_out_vec,
+                                ));
                             }
-                            routed_items[routed_slots] = Some((exp_id, gu_v, dn_v, next_out_vec));
                             next_out_vec += hits_len;
                             routed_slots += 1;
                         }
@@ -3993,10 +5676,41 @@ impl Qwen4BareMetalEngine {
                                 truncated = true;
                                 break;
                             }
-                            let gu_v = gu_rb.slice_expert(exp_id);
-                            let dn_v = dn_rb.slice_expert(exp_id);
-                            push_cold_expert!(exp_id, gu_v, dn_v);
-                            routed_items[routed_slots] = Some((exp_id, gu_v, dn_v, next_out_vec));
+                            if let Some(pair) = hot_bank_ref.and_then(|b| b.routed_pair(l_idx, exp_id))
+                            {
+                                if exp_id < 256
+                                    && cold_flags[exp_id]
+                                    && n_cold < cold_ranges.len()
+                                {
+                                    match pair {
+                                        RoutedExpertPair::CompactNf4(gu_m, dn_m) => {
+                                            cold_ranges[n_cold] = (
+                                                gu_m.panel_data.as_ptr(),
+                                                gu_m.panel_data.len() + dn_m.panel_data.len(),
+                                            );
+                                            n_cold += 1;
+                                        }
+                                        RoutedExpertPair::CompactNf3(gu_m, dn_m) => {
+                                            cold_ranges[n_cold] = (
+                                                gu_m.panel_data.as_ptr(),
+                                                gu_m.panel_data.len() + dn_m.panel_data.len(),
+                                            );
+                                            n_cold += 1;
+                                        }
+                                        RoutedExpertPair::Nf4(_, _) => {}
+                                    }
+                                }
+                                routed_items[routed_slots] = Some((exp_id, pair, next_out_vec));
+                            } else {
+                                let gu_v = gu_rb.slice_expert(exp_id);
+                                let dn_v = dn_rb.slice_expert(exp_id);
+                                push_cold_expert!(exp_id, gu_v, dn_v);
+                                routed_items[routed_slots] = Some((
+                                    exp_id,
+                                    RoutedExpertPair::Nf4(gu_v, dn_v),
+                                    next_out_vec,
+                                ));
+                            }
                             next_out_vec += hits_len;
                             routed_slots += 1;
                         }
@@ -4013,41 +5727,83 @@ impl Qwen4BareMetalEngine {
                                 if ci >= cold_ref.len() {
                                     break;
                                 }
-                                if let Some((_, gu_v, dn_v, _)) = routed_ref[cold_ref[ci]] {
-                                    let mut cnt = 0usize;
-                                    er[cnt] = (gu_v.packed_weights.as_ptr(), gu_v.packed_weights.len());
-                                    cnt += 1;
-                                    if let Some(qa) = gu_v.q_absmax_u8 {
-                                        er[cnt] = (qa.as_ptr(), qa.len());
-                                        cnt += 1;
+                                match routed_ref[cold_ref[ci]] {
+                                    Some((_, RoutedExpertPair::CompactNf4(gu_m, dn_m), _)) => {
+                                        er[0] = (
+                                            gu_m.panel_data.as_ptr(),
+                                            gu_m.panel_data.len() + dn_m.panel_data.len(),
+                                        );
+                                        prefetch_memory_ranges(&er[..1]);
                                     }
-                                    er[cnt] = (dn_v.packed_weights.as_ptr(), dn_v.packed_weights.len());
-                                    cnt += 1;
-                                    if let Some(qa) = dn_v.q_absmax_u8 {
-                                        er[cnt] = (qa.as_ptr(), qa.len());
-                                        cnt += 1;
+                                    Some((_, RoutedExpertPair::CompactNf3(gu_m, dn_m), _)) => {
+                                        er[0] = (
+                                            gu_m.panel_data.as_ptr(),
+                                            gu_m.panel_data.len() + dn_m.panel_data.len(),
+                                        );
+                                        prefetch_memory_ranges(&er[..1]);
                                     }
-                                    prefetch_memory_ranges(&er[..cnt]);
+                                    Some((_, RoutedExpertPair::Nf4(gu_v, dn_v), _)) => {
+                                        let mut cnt = 0usize;
+                                        er[cnt] = (
+                                            gu_v.packed_weights.as_ptr(),
+                                            gu_v.packed_weights.len(),
+                                        );
+                                        cnt += 1;
+                                        if let Some(qa) = gu_v.q_absmax_u8 {
+                                            er[cnt] = (qa.as_ptr(), qa.len());
+                                            cnt += 1;
+                                        }
+                                        er[cnt] = (
+                                            dn_v.packed_weights.as_ptr(),
+                                            dn_v.packed_weights.len(),
+                                        );
+                                        cnt += 1;
+                                        if let Some(qa) = dn_v.q_absmax_u8 {
+                                            er[cnt] = (qa.as_ptr(), qa.len());
+                                            cnt += 1;
+                                        }
+                                        prefetch_memory_ranges(&er[..cnt]);
+                                    }
+                                    None => {}
                                 }
                             }
                         });
                     } else if batch == 1 && n_cold_experts == 1 {
-                        if let Some((_, gu_v, dn_v, _)) = routed_items[cold_slots[0]] {
-                            let mut er: [(*const u8, usize); 4] = [(std::ptr::null(), 0); 4];
-                            let mut cnt = 0usize;
-                            er[cnt] = (gu_v.packed_weights.as_ptr(), gu_v.packed_weights.len());
-                            cnt += 1;
-                            if let Some(qa) = gu_v.q_absmax_u8 {
-                                er[cnt] = (qa.as_ptr(), qa.len());
-                                cnt += 1;
+                        match routed_items[cold_slots[0]] {
+                            Some((_, RoutedExpertPair::CompactNf4(gu_m, dn_m), _)) => {
+                                let er = [(
+                                    gu_m.panel_data.as_ptr(),
+                                    gu_m.panel_data.len() + dn_m.panel_data.len(),
+                                )];
+                                prefetch_memory_ranges(&er);
                             }
-                            er[cnt] = (dn_v.packed_weights.as_ptr(), dn_v.packed_weights.len());
-                            cnt += 1;
-                            if let Some(qa) = dn_v.q_absmax_u8 {
-                                er[cnt] = (qa.as_ptr(), qa.len());
-                                cnt += 1;
+                            Some((_, RoutedExpertPair::CompactNf3(gu_m, dn_m), _)) => {
+                                let er = [(
+                                    gu_m.panel_data.as_ptr(),
+                                    gu_m.panel_data.len() + dn_m.panel_data.len(),
+                                )];
+                                prefetch_memory_ranges(&er);
                             }
-                            prefetch_memory_ranges(&er[..cnt]);
+                            Some((_, RoutedExpertPair::Nf4(gu_v, dn_v), _)) => {
+                                let mut er: [(*const u8, usize); 4] = [(std::ptr::null(), 0); 4];
+                                let mut cnt = 0usize;
+                                er[cnt] =
+                                    (gu_v.packed_weights.as_ptr(), gu_v.packed_weights.len());
+                                cnt += 1;
+                                if let Some(qa) = gu_v.q_absmax_u8 {
+                                    er[cnt] = (qa.as_ptr(), qa.len());
+                                    cnt += 1;
+                                }
+                                er[cnt] =
+                                    (dn_v.packed_weights.as_ptr(), dn_v.packed_weights.len());
+                                cnt += 1;
+                                if let Some(qa) = dn_v.q_absmax_u8 {
+                                    er[cnt] = (qa.as_ptr(), qa.len());
+                                    cnt += 1;
+                                }
+                                prefetch_memory_ranges(&er[..cnt]);
+                            }
+                            None => {}
                         }
                     } else if n_cold > 0 {
                         prefetch_memory_ranges(&cold_ranges[..n_cold]);
@@ -4058,7 +5814,7 @@ impl Qwen4BareMetalEngine {
                         && total_tasks > 0
                         && next_out_vec * h_dim <= self.arena.expert_parallel_out.len()
                     {
-                        let mut shared_scales = [1.0f32; MAX_SPAN_BATCH];
+                        self.arena.shared_scales[..batch].fill(1.0f32);
                         if has_shared {
                             if let Some(ref gw) = layer.shared_expert_gate {
                                 let gw_len = h_dim.min(gw.len());
@@ -4069,10 +5825,11 @@ impl Qwen4BareMetalEngine {
                                     for d in 0..gw_len {
                                         dot = x_n[d].mul_add(gw[d], dot);
                                     }
-                                    shared_scales[t] = 1.0f32 / (1.0f32 + (-dot).exp());
+                                    self.arena.shared_scales[t] = 1.0f32 / (1.0f32 + (-dot).exp());
                                 }
                             }
                         }
+                        let shared_scales = &self.arena.shared_scales[..batch];
 
                         if run_shared_before_pool {
                             if let (Some(s_gu), Some(s_dn)) =
@@ -4143,7 +5900,7 @@ impl Qwen4BareMetalEngine {
                             let routed_slice = &routed_items[..routed_slots];
                             let mut routed_weights = [0.0f32; 8];
                             for (slot, item) in routed_slice.iter().enumerate() {
-                                if let Some((exp_id, _, _, _)) = *item {
+                                if let Some((exp_id, _, _)) = *item {
                                     routed_weights[slot] = self.arena.expert_buckets[exp_id][0].1;
                                 }
                             }
@@ -4164,7 +5921,7 @@ impl Qwen4BareMetalEngine {
                                     }
                                     let slot = task_idx / gu_tiles_per_exp;
                                     let tile = task_idx % gu_tiles_per_exp;
-                                    if let Some((_, gu_v, _, _)) = routed_slice[slot] {
+                                    if let Some((_, pair, _)) = routed_slice[slot] {
                                         let r_start = tile * gu_tile;
                                         let r_end = (r_start + gu_tile).min(gu_rows);
                                         let dst_tile = unsafe {
@@ -4173,13 +5930,31 @@ impl Qwen4BareMetalEngine {
                                                 r_end - r_start,
                                             )
                                         };
-                                        nf4_w4a8_gemv_rows_st(
-                                            &gu_v,
-                                            qx_in_ref,
-                                            r_start,
-                                            r_end,
-                                            dst_tile,
-                                        );
+                                        match pair {
+                                            RoutedExpertPair::CompactNf4(gu_m, _) => {
+                                                if let Some(view) =
+                                                    gu_m.row_range_view(r_start, r_end)
+                                                {
+                                                    nf4_panel_batched_gemm_view_st(
+                                                        view, qx_in_ref, 1, dst_tile,
+                                                    );
+                                                }
+                                            }
+                                            RoutedExpertPair::CompactNf3(gu_m, _) => {
+                                                if let Some(view) =
+                                                    gu_m.row_range_view(r_start, r_end)
+                                                {
+                                                    nf3_panel_batched_gemm_view_st(
+                                                        view, qx_in_ref, 1, dst_tile,
+                                                    );
+                                                }
+                                            }
+                                            RoutedExpertPair::Nf4(gu_v, _) => {
+                                                nf4_w4a8_gemv_rows_st(
+                                                    &gu_v, qx_in_ref, r_start, r_end, dst_tile,
+                                                );
+                                            }
+                                        }
                                     }
                                 }
                             });
@@ -4216,7 +5991,7 @@ impl Qwen4BareMetalEngine {
                                     }
                                     let slot = task_idx / dn_tiles_per_exp;
                                     let tile = task_idx % dn_tiles_per_exp;
-                                    if let Some((_, _, dn_v, _)) = routed_slice[slot] {
+                                    if let Some((_, pair, _)) = routed_slice[slot] {
                                         let r_start = tile * dn_tile;
                                         let r_end = (r_start + dn_tile).min(h_dim);
                                         let dst_tile = unsafe {
@@ -4225,14 +6000,44 @@ impl Qwen4BareMetalEngine {
                                                 r_end - r_start,
                                             )
                                         };
-                                        nf4_w4a8_gemv_rows_st(
-                                            &dn_v,
-                                            &qx_inter_ref
-                                                [slot * inter_blks..(slot + 1) * inter_blks],
-                                            r_start,
-                                            r_end,
-                                            dst_tile,
-                                        );
+                                        match pair {
+                                            RoutedExpertPair::CompactNf4(_, dn_m) => {
+                                                if let Some(view) =
+                                                    dn_m.row_range_view(r_start, r_end)
+                                                {
+                                                    nf4_panel_batched_gemm_view_st(
+                                                        view,
+                                                        &qx_inter_ref[slot * inter_blks
+                                                            ..(slot + 1) * inter_blks],
+                                                        1,
+                                                        dst_tile,
+                                                    );
+                                                }
+                                            }
+                                            RoutedExpertPair::CompactNf3(_, dn_m) => {
+                                                if let Some(view) =
+                                                    dn_m.row_range_view(r_start, r_end)
+                                                {
+                                                    nf3_panel_batched_gemm_view_st(
+                                                        view,
+                                                        &qx_inter_ref[slot * inter_blks
+                                                            ..(slot + 1) * inter_blks],
+                                                        1,
+                                                        dst_tile,
+                                                    );
+                                                }
+                                            }
+                                            RoutedExpertPair::Nf4(_, dn_v) => {
+                                                nf4_w4a8_gemv_rows_st(
+                                                    &dn_v,
+                                                    &qx_inter_ref[slot * inter_blks
+                                                        ..(slot + 1) * inter_blks],
+                                                    r_start,
+                                                    r_end,
+                                                    dst_tile,
+                                                );
+                                            }
+                                        }
                                     }
                                 }
                             });
@@ -4248,62 +6053,24 @@ impl Qwen4BareMetalEngine {
                             }
                             ran_fused_st = true;
                         } else if tiled_small_batch {
-                            // batch = 2..=4 (MTP K=1..3 verify): 动态行分片窃取，消除全专家任务在 Zen 5c 上的长尾等待
-                            if has_shared && !run_shared_before_pool {
-                                if let (Some(s_gu), Some(s_dn)) =
-                                    (&layer.shared_gate_up, &layer.shared_down)
-                                {
-                                    let s_inter = s_dn.cols();
-                                    let s_gu_rows = s_gu.rows();
-                                    let s_inter_blks = s_inter / 64;
-                                    s_gu.batched_gemm(
-                                        &self.arena.qx_hidden_batch[..batch * h_blks],
-                                        batch,
-                                        &mut self.arena.expert_gu_scratch[..batch * s_gu_rows],
-                                        &self.pool,
-                                    );
-                                    for t in 0..batch {
-                                        let gu_sl = &self.arena.expert_gu_scratch
-                                            [t * s_gu_rows..(t + 1) * s_gu_rows];
-                                        let act_sl = &mut self.arena.expert_act_scratch
-                                            [t * s_inter..(t + 1) * s_inter];
-                                        if s_gu_rows >= s_inter * 2 {
-                                            swiglu_zen5(
-                                                &gu_sl[..s_inter],
-                                                &gu_sl[s_inter..2 * s_inter],
-                                                act_sl,
-                                            );
-                                        } else {
-                                            for k in 0..s_inter.min(s_gu_rows) {
-                                                let g = gu_sl[k];
-                                                act_sl[k] = g / (1.0f32 + (-g).exp());
-                                            }
-                                        }
-                                        quantize_activations_even_odd_w4a8(
-                                            act_sl,
-                                            &mut self.arena.qx_inter_batch
-                                                [t * s_inter_blks..(t + 1) * s_inter_blks],
-                                        );
-                                    }
-                                    s_dn.batched_gemm(
-                                        &self.arena.qx_inter_batch[..batch * s_inter_blks],
-                                        batch,
-                                        &mut self.arena.expert_down_scratch[..batch * h_dim],
-                                        &self.pool,
-                                    );
-                                    for t in 0..batch {
-                                        let g_scale = shared_scales[t];
-                                        let src = &self.arena.expert_down_scratch
-                                            [t * h_dim..(t + 1) * h_dim];
-                                        let dst = &mut self.arena.moe_accum_batch
-                                            [t * h_dim..(t + 1) * h_dim];
-                                        for d in 0..h_dim {
-                                            dst[d] = g_scale * src[d];
-                                        }
-                                    }
-                                }
-                            }
-
+                            // batch = 2..=4 (MTP K=1..3 verify): LPT 排序 + 单命中零拷贝直写 + 合并 Q4 共享专家
+                            routed_items[..routed_slots].sort_unstable_by(|a, b| {
+                                let la = a
+                                    .as_ref()
+                                    .map(|&(eid, _, _)| self.arena.expert_buckets[eid].len())
+                                    .unwrap_or(0);
+                                let lb = b
+                                    .as_ref()
+                                    .map(|&(eid, _, _)| self.arena.expert_buckets[eid].len())
+                                    .unwrap_or(0);
+                                lb.cmp(&la).then_with(|| {
+                                    let ea =
+                                        a.as_ref().map(|&(eid, _, _)| eid).unwrap_or(usize::MAX);
+                                    let eb =
+                                        b.as_ref().map(|&(eid, _, _)| eid).unwrap_or(usize::MAX);
+                                    ea.cmp(&eb)
+                                })
+                            });
                             let routed_slice = &routed_items[..routed_slots];
                             let buckets_ref = &self.arena.expert_buckets;
                             let qx_in_ref = &self.arena.qx_hidden_batch[..batch * h_blks];
@@ -4316,9 +6083,77 @@ impl Qwen4BareMetalEngine {
                             let mut gathered_qx = [QuantActBlock64::default(); 32 * 32];
                             let mut slot_meta = [(0usize, 0usize); 32]; // (hit_base, hits_len)
                             if total_hits <= 32 {
+                                let shared_q4_pair = if has_shared && !run_shared_before_pool {
+                                    match (&layer.shared_gate_up, &layer.shared_down) {
+                                        (Some(DenseWeight::Q4(s_gu)), Some(DenseWeight::Q4(s_dn)))
+                                            if s_gu.rows <= 1024 && s_dn.cols <= 512 =>
+                                        {
+                                            Some((s_gu, s_dn))
+                                        }
+                                        _ => None,
+                                    }
+                                } else {
+                                    None
+                                };
+
+                                if has_shared && !run_shared_before_pool && shared_q4_pair.is_none() {
+                                    if let (Some(s_gu), Some(s_dn)) =
+                                        (&layer.shared_gate_up, &layer.shared_down)
+                                    {
+                                        let s_inter = s_dn.cols();
+                                        let s_gu_rows = s_gu.rows();
+                                        let s_inter_blks = s_inter / 64;
+                                        s_gu.batched_gemm(
+                                            qx_in_ref,
+                                            batch,
+                                            &mut self.arena.expert_gu_scratch[..batch * s_gu_rows],
+                                            &self.pool,
+                                        );
+                                        for t in 0..batch {
+                                            let gu_sl = &self.arena.expert_gu_scratch
+                                                [t * s_gu_rows..(t + 1) * s_gu_rows];
+                                            let act_sl = &mut self.arena.expert_act_scratch
+                                                [t * s_inter..(t + 1) * s_inter];
+                                            if s_gu_rows >= s_inter * 2 {
+                                                swiglu_zen5(
+                                                    &gu_sl[..s_inter],
+                                                    &gu_sl[s_inter..2 * s_inter],
+                                                    act_sl,
+                                                );
+                                            } else {
+                                                for k in 0..s_inter.min(s_gu_rows) {
+                                                    let g = gu_sl[k];
+                                                    act_sl[k] = g / (1.0f32 + (-g).exp());
+                                                }
+                                            }
+                                            quantize_activations_even_odd_w4a8(
+                                                act_sl,
+                                                &mut self.arena.qx_inter_batch
+                                                    [t * s_inter_blks..(t + 1) * s_inter_blks],
+                                            );
+                                        }
+                                        s_dn.batched_gemm(
+                                            &self.arena.qx_inter_batch[..batch * s_inter_blks],
+                                            batch,
+                                            &mut self.arena.expert_down_scratch[..batch * h_dim],
+                                            &self.pool,
+                                        );
+                                        for t in 0..batch {
+                                            let g_scale = shared_scales[t];
+                                            let src = &self.arena.expert_down_scratch
+                                                [t * h_dim..(t + 1) * h_dim];
+                                            let dst = &mut self.arena.moe_accum_batch
+                                                [t * h_dim..(t + 1) * h_dim];
+                                            for d in 0..h_dim {
+                                                dst[d] = g_scale * src[d];
+                                            }
+                                        }
+                                    }
+                                }
+
                                 let mut g_off = 0usize;
                                 for (slot, item) in routed_slice.iter().enumerate() {
-                                    if let Some((exp_id, _, _, _)) = *item {
+                                    if let Some((exp_id, _, _)) = *item {
                                         let hits = &buckets_ref[exp_id];
                                         slot_meta[slot] = (g_off, hits.len());
                                         for (hi, &(tok_idx, _)) in hits.iter().enumerate() {
@@ -4331,47 +6166,200 @@ impl Qwen4BareMetalEngine {
                                     }
                                 }
                                 let out_addr = self.arena.expert_parallel_out.as_mut_ptr() as usize;
+                                let s_gu_tile = 256usize;
+                                let s_gu_tiles = shared_q4_pair
+                                    .map(|(s_gu, _)| (s_gu.rows + s_gu_tile - 1) / s_gu_tile)
+                                    .unwrap_or(0);
+                                let shared_gu_addr =
+                                    self.arena.expert_gu_scratch.as_mut_ptr() as usize;
                                 let gu_tile = 256usize;
                                 let gu_tiles_per_exp = (gu_rows + gu_tile - 1) / gu_tile;
-                                let total_gu_tasks = routed_slots * gu_tiles_per_exp;
+                                let total_gu_tasks = s_gu_tiles + routed_slots * gu_tiles_per_exp;
                                 let next_gu = AtomicUsize::new(0);
                                 let meta_ref = &slot_meta[..routed_slots];
                                 let gqx_ref = &gathered_qx[..total_hits * h_blks];
 
                                 self.pool.parallel_for_workers(|_w, _nw| {
                                     let out_base = out_addr as *mut f32;
+                                    let shared_gu_base = shared_gu_addr as *mut f32;
+                                    let mut tile_buf = [0.0f32; 4 * 256];
                                     loop {
                                         let task_idx = next_gu.fetch_add(1, Ordering::Relaxed);
                                         if task_idx >= total_gu_tasks {
                                             break;
                                         }
-                                        let slot = task_idx / gu_tiles_per_exp;
-                                        let tile = task_idx % gu_tiles_per_exp;
-                                        if let Some((_, gu_v, _, _)) = routed_slice[slot] {
+                                        if task_idx < s_gu_tiles {
+                                            let (s_gu, _) = shared_q4_pair.unwrap();
+                                            let r_start = task_idx * s_gu_tile;
+                                            let r_end = (r_start + s_gu_tile).min(s_gu.rows);
+                                            let tile_rows = r_end - r_start;
+                                            if let Some(view) = s_gu.row_range_view(r_start, r_end) {
+                                                q4_0_batched_gemm_view_st(
+                                                    view,
+                                                    qx_in_ref,
+                                                    batch,
+                                                    &mut tile_buf[..batch * tile_rows],
+                                                );
+                                                for t in 0..batch {
+                                                    unsafe {
+                                                        std::ptr::copy_nonoverlapping(
+                                                            tile_buf.as_ptr().add(t * tile_rows),
+                                                            shared_gu_base
+                                                                .add(t * s_gu.rows + r_start),
+                                                            tile_rows,
+                                                        );
+                                                    }
+                                                }
+                                            }
+                                            continue;
+                                        }
+                                        let rt_idx = task_idx - s_gu_tiles;
+                                        let slot = rt_idx / gu_tiles_per_exp;
+                                        let tile = rt_idx % gu_tiles_per_exp;
+                                        if let Some((_, pair, _)) = routed_slice[slot] {
                                             let (hit_base, hits_len) = meta_ref[slot];
                                             if hits_len == 0 {
                                                 continue;
                                             }
                                             let r_start = tile * gu_tile;
                                             let r_end = (r_start + gu_tile).min(gu_rows);
-                                            let y_sl = unsafe {
-                                                std::slice::from_raw_parts_mut(
-                                                    out_base.add(hit_base * gu_rows),
-                                                    hits_len * gu_rows,
-                                                )
-                                            };
-                                            nf4_w4a8_batched_gemm_rows_st(
-                                                &gu_v,
-                                                &gqx_ref[hit_base * h_blks
-                                                    ..(hit_base + hits_len) * h_blks],
-                                                hits_len,
-                                                r_start,
-                                                r_end,
-                                                y_sl,
-                                            );
+                                            let qx_sl = &gqx_ref[hit_base * h_blks
+                                                ..(hit_base + hits_len) * h_blks];
+                                            match pair {
+                                                RoutedExpertPair::CompactNf3(gu_m, _) => {
+                                                    let tile_rows = r_end - r_start;
+                                                    if let Some(view) =
+                                                        gu_m.row_range_view(r_start, r_end)
+                                                    {
+                                                        if hits_len == 1 {
+                                                            let dst_tile = unsafe {
+                                                                std::slice::from_raw_parts_mut(
+                                                                    out_base.add(
+                                                                        hit_base * gu_rows
+                                                                            + r_start,
+                                                                    ),
+                                                                    tile_rows,
+                                                                )
+                                                            };
+                                                            nf3_panel_batched_gemm_view_st(
+                                                                view, qx_sl, 1, dst_tile,
+                                                            );
+                                                        } else {
+                                                            nf3_panel_batched_gemm_view_st(
+                                                                view,
+                                                                qx_sl,
+                                                                hits_len,
+                                                                &mut tile_buf
+                                                                    [..hits_len * tile_rows],
+                                                            );
+                                                            for hi in 0..hits_len {
+                                                                unsafe {
+                                                                    std::ptr::copy_nonoverlapping(
+                                                                        tile_buf
+                                                                            .as_ptr()
+                                                                            .add(hi * tile_rows),
+                                                                        out_base.add(
+                                                                            (hit_base + hi)
+                                                                                * gu_rows
+                                                                                + r_start,
+                                                                        ),
+                                                                        tile_rows,
+                                                                    );
+                                                                }
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                                RoutedExpertPair::CompactNf4(gu_m, _) => {
+                                                    let tile_rows = r_end - r_start;
+                                                    if let Some(view) =
+                                                        gu_m.row_range_view(r_start, r_end)
+                                                    {
+                                                        if hits_len == 1 {
+                                                            let dst_tile = unsafe {
+                                                                std::slice::from_raw_parts_mut(
+                                                                    out_base.add(
+                                                                        hit_base * gu_rows
+                                                                            + r_start,
+                                                                    ),
+                                                                    tile_rows,
+                                                                )
+                                                            };
+                                                            nf4_panel_batched_gemm_view_st(
+                                                                view, qx_sl, 1, dst_tile,
+                                                            );
+                                                        } else {
+                                                            nf4_panel_batched_gemm_view_st(
+                                                                view,
+                                                                qx_sl,
+                                                                hits_len,
+                                                                &mut tile_buf
+                                                                    [..hits_len * tile_rows],
+                                                            );
+                                                            for hi in 0..hits_len {
+                                                                unsafe {
+                                                                    std::ptr::copy_nonoverlapping(
+                                                                        tile_buf
+                                                                            .as_ptr()
+                                                                            .add(hi * tile_rows),
+                                                                        out_base.add(
+                                                                            (hit_base + hi)
+                                                                                * gu_rows
+                                                                                + r_start,
+                                                                        ),
+                                                                        tile_rows,
+                                                                    );
+                                                                }
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                                RoutedExpertPair::Nf4(gu_v, _) => {
+                                                    let y_sl = unsafe {
+                                                        std::slice::from_raw_parts_mut(
+                                                            out_base.add(hit_base * gu_rows),
+                                                            hits_len * gu_rows,
+                                                        )
+                                                    };
+                                                    nf4_w4a8_batched_gemm_rows_st(
+                                                        &gu_v, qx_sl, hits_len, r_start, r_end,
+                                                        y_sl,
+                                                    );
+                                                }
+                                            }
                                         }
                                     }
                                 });
+
+                                let mut shared_qx_inter = [QuantActBlock64::default(); 4 * 8];
+                                let mut s_inter_blks = 0usize;
+                                if let Some((s_gu, s_dn)) = shared_q4_pair {
+                                    let s_inter = s_dn.cols;
+                                    let s_gu_rows = s_gu.rows;
+                                    s_inter_blks = s_inter / 64;
+                                    for t in 0..batch {
+                                        let gu_sl = &self.arena.expert_gu_scratch
+                                            [t * s_gu_rows..(t + 1) * s_gu_rows];
+                                        if s_gu_rows >= s_inter * 2 {
+                                            swiglu_zen5(
+                                                &gu_sl[..s_inter],
+                                                &gu_sl[s_inter..2 * s_inter],
+                                                &mut self.arena.expert_act_scratch[..s_inter],
+                                            );
+                                        } else {
+                                            for k in 0..s_inter.min(s_gu_rows) {
+                                                let g = gu_sl[k];
+                                                self.arena.expert_act_scratch[k] =
+                                                    g / (1.0f32 + (-g).exp());
+                                            }
+                                        }
+                                        quantize_activations_even_odd_w4a8(
+                                            &self.arena.expert_act_scratch[..s_inter],
+                                            &mut shared_qx_inter
+                                                [t * s_inter_blks..(t + 1) * s_inter_blks],
+                                        );
+                                    }
+                                }
 
                                 for hv in 0..total_hits {
                                     let gu_sl = &self.arena.expert_parallel_out
@@ -4388,50 +6376,173 @@ impl Qwen4BareMetalEngine {
                                     );
                                 }
 
+                                let s_dn_tile = 512usize;
+                                let s_dn_tiles = shared_q4_pair
+                                    .map(|_| (h_dim + s_dn_tile - 1) / s_dn_tile)
+                                    .unwrap_or(0);
+                                let moe_accum_addr =
+                                    self.arena.moe_accum_batch.as_mut_ptr() as usize;
                                 let dn_tile = 512usize;
                                 let dn_tiles_per_exp = (h_dim + dn_tile - 1) / dn_tile;
-                                let total_dn_tasks = routed_slots * dn_tiles_per_exp;
+                                let total_dn_tasks = s_dn_tiles + routed_slots * dn_tiles_per_exp;
                                 let qx_inter_ref =
                                     &self.arena.qx_inter_batch[..total_hits * inter_blks];
+                                let shared_qx_inter_ref = &shared_qx_inter[..batch * s_inter_blks];
                                 let next_dn = AtomicUsize::new(0);
 
                                 self.pool.parallel_for_workers(|_w, _nw| {
                                     let out_base = out_addr as *mut f32;
+                                    let moe_accum_base = moe_accum_addr as *mut f32;
+                                    let mut dn_tile_buf = [0.0f32; 4 * 512];
                                     loop {
                                         let task_idx = next_dn.fetch_add(1, Ordering::Relaxed);
                                         if task_idx >= total_dn_tasks {
                                             break;
                                         }
-                                        let slot = task_idx / dn_tiles_per_exp;
-                                        let tile = task_idx % dn_tiles_per_exp;
-                                        if let Some((_, _, dn_v, _)) = routed_slice[slot] {
+                                        if task_idx < s_dn_tiles {
+                                            let (_, s_dn) = shared_q4_pair.unwrap();
+                                            let r_start = task_idx * s_dn_tile;
+                                            let r_end = (r_start + s_dn_tile).min(h_dim);
+                                            let tile_rows = r_end - r_start;
+                                            if let Some(view) = s_dn.row_range_view(r_start, r_end) {
+                                                q4_0_batched_gemm_view_st(
+                                                    view,
+                                                    shared_qx_inter_ref,
+                                                    batch,
+                                                    &mut dn_tile_buf[..batch * tile_rows],
+                                                );
+                                                for t in 0..batch {
+                                                    let g_scale = shared_scales[t];
+                                                    let dst_base = unsafe {
+                                                        moe_accum_base.add(t * h_dim + r_start)
+                                                    };
+                                                    let src_off = t * tile_rows;
+                                                    for d in 0..tile_rows {
+                                                        unsafe {
+                                                            *dst_base.add(d) =
+                                                                g_scale * dn_tile_buf[src_off + d];
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                            continue;
+                                        }
+                                        let rt_idx = task_idx - s_dn_tiles;
+                                        let slot = rt_idx / dn_tiles_per_exp;
+                                        let tile = rt_idx % dn_tiles_per_exp;
+                                        if let Some((_, pair, _)) = routed_slice[slot] {
                                             let (hit_base, hits_len) = meta_ref[slot];
                                             if hits_len == 0 {
                                                 continue;
                                             }
                                             let r_start = tile * dn_tile;
                                             let r_end = (r_start + dn_tile).min(h_dim);
-                                            let y_sl = unsafe {
-                                                std::slice::from_raw_parts_mut(
-                                                    out_base.add(hit_base * h_dim),
-                                                    hits_len * h_dim,
-                                                )
-                                            };
-                                            nf4_w4a8_batched_gemm_rows_st(
-                                                &dn_v,
-                                                &qx_inter_ref[hit_base * inter_blks
-                                                    ..(hit_base + hits_len) * inter_blks],
-                                                hits_len,
-                                                r_start,
-                                                r_end,
-                                                y_sl,
-                                            );
+                                            let qx_sl = &qx_inter_ref[hit_base * inter_blks
+                                                ..(hit_base + hits_len) * inter_blks];
+                                            match pair {
+                                                RoutedExpertPair::CompactNf3(_, dn_m) => {
+                                                    let tile_rows = r_end - r_start;
+                                                    if let Some(view) =
+                                                        dn_m.row_range_view(r_start, r_end)
+                                                    {
+                                                        if hits_len == 1 {
+                                                            let dst_tile = unsafe {
+                                                                std::slice::from_raw_parts_mut(
+                                                                    out_base.add(
+                                                                        hit_base * h_dim + r_start,
+                                                                    ),
+                                                                    tile_rows,
+                                                                )
+                                                            };
+                                                            nf3_panel_batched_gemm_view_st(
+                                                                view, qx_sl, 1, dst_tile,
+                                                            );
+                                                        } else {
+                                                            nf3_panel_batched_gemm_view_st(
+                                                                view,
+                                                                qx_sl,
+                                                                hits_len,
+                                                                &mut dn_tile_buf
+                                                                    [..hits_len * tile_rows],
+                                                            );
+                                                            for hi in 0..hits_len {
+                                                                unsafe {
+                                                                    std::ptr::copy_nonoverlapping(
+                                                                        dn_tile_buf
+                                                                            .as_ptr()
+                                                                            .add(hi * tile_rows),
+                                                                        out_base.add(
+                                                                            (hit_base + hi) * h_dim
+                                                                                + r_start,
+                                                                        ),
+                                                                        tile_rows,
+                                                                    );
+                                                                }
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                                RoutedExpertPair::CompactNf4(_, dn_m) => {
+                                                    let tile_rows = r_end - r_start;
+                                                    if let Some(view) =
+                                                        dn_m.row_range_view(r_start, r_end)
+                                                    {
+                                                        if hits_len == 1 {
+                                                            let dst_tile = unsafe {
+                                                                std::slice::from_raw_parts_mut(
+                                                                    out_base.add(
+                                                                        hit_base * h_dim + r_start,
+                                                                    ),
+                                                                    tile_rows,
+                                                                )
+                                                            };
+                                                            nf4_panel_batched_gemm_view_st(
+                                                                view, qx_sl, 1, dst_tile,
+                                                            );
+                                                        } else {
+                                                            nf4_panel_batched_gemm_view_st(
+                                                                view,
+                                                                qx_sl,
+                                                                hits_len,
+                                                                &mut dn_tile_buf
+                                                                    [..hits_len * tile_rows],
+                                                            );
+                                                            for hi in 0..hits_len {
+                                                                unsafe {
+                                                                    std::ptr::copy_nonoverlapping(
+                                                                        dn_tile_buf
+                                                                            .as_ptr()
+                                                                            .add(hi * tile_rows),
+                                                                        out_base.add(
+                                                                            (hit_base + hi) * h_dim
+                                                                                + r_start,
+                                                                        ),
+                                                                        tile_rows,
+                                                                    );
+                                                                }
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                                RoutedExpertPair::Nf4(_, dn_v) => {
+                                                    let y_sl = unsafe {
+                                                        std::slice::from_raw_parts_mut(
+                                                            out_base.add(hit_base * h_dim),
+                                                            hits_len * h_dim,
+                                                        )
+                                                    };
+                                                    nf4_w4a8_batched_gemm_rows_st(
+                                                        &dn_v, qx_sl, hits_len, r_start, r_end,
+                                                        y_sl,
+                                                    );
+                                                }
+                                            }
                                         }
                                     }
                                 });
 
                                 for (slot, item) in routed_slice.iter().enumerate() {
-                                    if let Some((exp_id, _, _, _)) = *item {
+                                    if let Some((exp_id, _, _)) = *item {
                                         let (hit_base, _) = meta_ref[slot];
                                         let hits = &self.arena.expert_buckets[exp_id];
                                         for (hi, &(tok_idx, exp_w)) in hits.iter().enumerate() {
@@ -4451,95 +6562,151 @@ impl Qwen4BareMetalEngine {
                             }
                         }
                         if !ran_fused_st {
-                        let has_shared_in_pool = has_shared && !run_shared_before_pool;
-                        let next_task = AtomicUsize::new(0);
-                        let qx_in_ref = &self.arena.qx_hidden_batch[..batch * h_blks];
-                        let buckets_ref = &self.arena.expert_buckets;
-                        let routed_slice = &routed_items[..routed_slots];
-                        let out_addr = self.arena.expert_parallel_out.as_mut_ptr() as usize;
-                        let s_gu_opt = layer.shared_gate_up.as_ref();
-                        let s_dn_opt = layer.shared_down.as_ref();
+                        // Prefill / speculative verify (batch > 4):
+                        // 1) Shared expert stays in `expert_down_scratch` (no copy into `expert_parallel_out`).
+                        if has_shared && !run_shared_before_pool {
+                            if let (Some(s_gu), Some(s_dn)) =
+                                (&layer.shared_gate_up, &layer.shared_down)
+                            {
+                                let s_inter = s_dn.cols();
+                                let s_gu_rows = s_gu.rows();
+                                let s_inter_blks = s_inter / 64;
+                                s_gu.batched_gemm(
+                                    &self.arena.qx_hidden_batch[..batch * h_blks],
+                                    batch,
+                                    &mut self.arena.expert_gu_scratch[..batch * s_gu_rows],
+                                    &self.pool,
+                                );
+                                if batch >= 16 && self.pool.num_threads() > 1 {
+                                    let gu_addr = self.arena.expert_gu_scratch.as_ptr() as usize;
+                                    let qx_addr = self.arena.qx_inter_batch.as_mut_ptr() as usize;
+                                    self.pool.parallel_for_dynamic(batch, 4, |t_start, t_end| {
+                                        let mut act_tmp = [0.0f32; 512];
+                                        for t in t_start..t_end {
+                                            let gu_sl = unsafe {
+                                                std::slice::from_raw_parts(
+                                                    (gu_addr as *const f32).add(t * s_gu_rows),
+                                                    s_gu_rows,
+                                                )
+                                            };
+                                            let act_sl = &mut act_tmp[..s_inter];
+                                            if s_gu_rows >= s_inter * 2 {
+                                                swiglu_zen5(
+                                                    &gu_sl[..s_inter],
+                                                    &gu_sl[s_inter..2 * s_inter],
+                                                    act_sl,
+                                                );
+                                            } else {
+                                                for k in 0..s_inter.min(s_gu_rows) {
+                                                    let g = gu_sl[k];
+                                                    act_sl[k] = g / (1.0f32 + (-g).exp());
+                                                }
+                                            }
+                                            let qx_sl = unsafe {
+                                                std::slice::from_raw_parts_mut(
+                                                    (qx_addr as *mut QuantActBlock64)
+                                                        .add(t * s_inter_blks),
+                                                    s_inter_blks,
+                                                )
+                                            };
+                                            quantize_activations_even_odd_w4a8(act_sl, qx_sl);
+                                        }
+                                    });
+                                } else {
+                                    for t in 0..batch {
+                                        let gu_sl = &self.arena.expert_gu_scratch
+                                            [t * s_gu_rows..(t + 1) * s_gu_rows];
+                                        let act_sl = &mut self.arena.expert_act_scratch[..s_inter];
+                                        if s_gu_rows >= s_inter * 2 {
+                                            swiglu_zen5(
+                                                &gu_sl[..s_inter],
+                                                &gu_sl[s_inter..2 * s_inter],
+                                                act_sl,
+                                            );
+                                        } else {
+                                            for k in 0..s_inter.min(s_gu_rows) {
+                                                let g = gu_sl[k];
+                                                act_sl[k] = g / (1.0f32 + (-g).exp());
+                                            }
+                                        }
+                                        quantize_activations_even_odd_w4a8(
+                                            act_sl,
+                                            &mut self.arena.qx_inter_batch
+                                                [t * s_inter_blks..(t + 1) * s_inter_blks],
+                                        );
+                                    }
+                                }
+                                s_dn.batched_gemm(
+                                    &self.arena.qx_inter_batch[..batch * s_inter_blks],
+                                    batch,
+                                    &mut self.arena.expert_down_scratch[..batch * h_dim],
+                                    &self.pool,
+                                );
+                            }
+                        }
 
-                        self.pool.parallel_for_workers(|_worker_idx, _num_workers| {
-                            let out_base = out_addr as *mut f32;
-                            let mut qx_chunk = [QuantActBlock64::default(); 4 * 32];
-                            let mut gu_chunk = [0.0f32; 4 * 1024];
-                            let mut act_chunk = [0.0f32; 4 * 512];
-                            let mut qx_inter_chunk = [QuantActBlock64::default(); 4 * 8];
-                            let mut dn_chunk = [0.0f32; 4 * 2048];
+                        // 2) LPT scheduling: sort routed experts by descending hit count (tie-break exp_id)
+                        routed_items[..routed_slots].sort_unstable_by(|a, b| {
+                            let la = a
+                                .as_ref()
+                                .map(|&(eid, _, _)| self.arena.expert_buckets[eid].len())
+                                .unwrap_or(0);
+                            let lb = b
+                                .as_ref()
+                                .map(|&(eid, _, _)| self.arena.expert_buckets[eid].len())
+                                .unwrap_or(0);
+                            lb.cmp(&la).then_with(|| {
+                                let ea = a.as_ref().map(|&(eid, _, _)| eid).unwrap_or(usize::MAX);
+                                let eb = b.as_ref().map(|&(eid, _, _)| eid).unwrap_or(usize::MAX);
+                                ea.cmp(&eb)
+                            })
+                        });
 
+                        // 3) Build per-token reduction table for parallel AVX-512 accumulation
+                        self.arena.tok_moe_counts[..batch].fill(0);
+                        for item in routed_items[..routed_slots].iter().flatten() {
+                            let &(exp_id, _, out_off) = item;
+                            let hits = &self.arena.expert_buckets[exp_id];
+                            for (h_i, &(tok_slot, exp_w)) in hits.iter().enumerate() {
+                                let cnt = self.arena.tok_moe_counts[tok_slot] as usize;
+                                if cnt < 8 {
+                                    self.arena.tok_moe_slots[tok_slot * 8 + cnt] =
+                                        (out_off + h_i, exp_w);
+                                    self.arena.tok_moe_counts[tok_slot] = (cnt + 1) as u8;
+                                }
+                            }
+                        }
+
+                        #[allow(clippy::too_many_arguments)]
+                        fn run_moe_worker_loop(
+                            routed_next_task: &AtomicUsize,
+                            routed_slice: &[Option<(usize, RoutedExpertPair<'_>, usize)>],
+                            buckets_ref: &[Vec<(usize, f32)>],
+                            qx_in_ref: &[QuantActBlock64],
+                            out_base: *mut f32,
+                            batch: usize,
+                            chunk_cap: usize,
+                            h_dim: usize,
+                            h_blks: usize,
+                            gu_rows: usize,
+                            inter: usize,
+                            inter_blks: usize,
+                            qx_chunk: &mut [QuantActBlock64],
+                            gu_chunk: &mut [f32],
+                            act_chunk: &mut [f32],
+                            qx_inter_chunk: &mut [QuantActBlock64],
+                        ) {
+                            let routed_slots = routed_slice.len();
                             loop {
-                                let task_idx = next_task.fetch_add(1, Ordering::Relaxed);
-                                if task_idx >= total_tasks {
+                                let rt_idx = routed_next_task.fetch_add(1, Ordering::Relaxed);
+                                if rt_idx >= routed_slots {
                                     break;
                                 }
-                                if has_shared_in_pool && task_idx == 0 {
-                                    if let (Some(s_gu), Some(s_dn)) = (s_gu_opt, s_dn_opt) {
-                                        let s_inter = s_dn.cols();
-                                        let s_gu_rows = s_gu.rows();
-                                        let s_inter_blks = s_inter / 64;
-                                        let mut c_start = 0usize;
-                                        while c_start < batch {
-                                            let c_len = (batch - c_start).min(4);
-                                            s_gu.batched_gemm_st(
-                                                &qx_in_ref[c_start * h_blks
-                                                    ..(c_start + c_len) * h_blks],
-                                                c_len,
-                                                &mut gu_chunk[..c_len * s_gu_rows],
-                                            );
-                                            for t_off in 0..c_len {
-                                                let gu_sl = &gu_chunk
-                                                    [t_off * s_gu_rows..(t_off + 1) * s_gu_rows];
-                                                let act_sl = &mut act_chunk
-                                                    [t_off * s_inter..(t_off + 1) * s_inter];
-                                                if s_gu_rows >= s_inter * 2 {
-                                                    swiglu_zen5(
-                                                        &gu_sl[..s_inter],
-                                                        &gu_sl[s_inter..2 * s_inter],
-                                                        act_sl,
-                                                    );
-                                                } else {
-                                                    for k in 0..s_inter.min(s_gu_rows) {
-                                                        let g = gu_sl[k];
-                                                        act_sl[k] = g / (1.0f32 + (-g).exp());
-                                                    }
-                                                }
-                                                quantize_activations_even_odd_w4a8(
-                                                    act_sl,
-                                                    &mut qx_inter_chunk[t_off * s_inter_blks
-                                                        ..(t_off + 1) * s_inter_blks],
-                                                );
-                                            }
-                                            s_dn.batched_gemm_st(
-                                                &qx_inter_chunk[..c_len * s_inter_blks],
-                                                c_len,
-                                                &mut dn_chunk[..c_len * h_dim],
-                                            );
-                                            for t_off in 0..c_len {
-                                                let tok_slot = c_start + t_off;
-                                                let g_scale = shared_scales[tok_slot];
-                                                let src =
-                                                    &dn_chunk[t_off * h_dim..(t_off + 1) * h_dim];
-                                                let dst = unsafe {
-                                                    std::slice::from_raw_parts_mut(
-                                                        out_base.add(tok_slot * h_dim),
-                                                        h_dim,
-                                                    )
-                                                };
-                                                for d in 0..h_dim {
-                                                    dst[d] = g_scale * src[d];
-                                                }
-                                            }
-                                            c_start += c_len;
-                                        }
-                                    }
-                                } else if let Some((exp_id, gu_v, dn_v, out_off)) =
-                                    routed_slice[task_idx - shared_offset]
-                                {
+                                if let Some((exp_id, pair, out_off)) = routed_slice[rt_idx] {
                                     let hits = &buckets_ref[exp_id];
                                     let mut c_start = 0usize;
                                     while c_start < hits.len() {
-                                        let c_len = (hits.len() - c_start).min(4);
+                                        let c_len = (hits.len() - c_start).min(chunk_cap);
                                         let qx_slice = if c_len == 1 && batch == 1 {
                                             qx_in_ref
                                         } else {
@@ -4553,33 +6720,90 @@ impl Qwen4BareMetalEngine {
                                             }
                                             &qx_chunk[..c_len * h_blks]
                                         };
-                                        nf4_w4a8_batched_gemm_st(
-                                            &gu_v,
-                                            qx_slice,
-                                            c_len,
-                                            &mut gu_chunk[..c_len * gu_rows],
-                                        );
-                                        // 跨矩阵预取：在执行 SwiGLU 与激活量化期间提前将 dn_v 首部流式拉入 L1/L2
-                                        #[cfg(target_arch = "x86_64")]
-                                        unsafe {
-                                            use std::arch::x86_64::{_mm_prefetch, _MM_HINT_T0};
-                                            let dp = dn_v.packed_weights.as_ptr();
-                                            let dp_end = dn_v.packed_weights.len().min(512);
-                                            let mut off = 0usize;
-                                            while off < dp_end {
-                                                _mm_prefetch(dp.add(off) as *const i8, _MM_HINT_T0);
-                                                off += 64;
+                                        match pair {
+                                            RoutedExpertPair::CompactNf3(gu_m, dn_m) => {
+                                                nf3_panel_batched_gemm_view_st(
+                                                    gu_m,
+                                                    qx_slice,
+                                                    c_len,
+                                                    &mut gu_chunk[..c_len * gu_rows],
+                                                );
+                                                #[cfg(target_arch = "x86_64")]
+                                                unsafe {
+                                                    use std::arch::x86_64::{
+                                                        _mm_prefetch, _MM_HINT_T0,
+                                                    };
+                                                    let dp = dn_m.panel_data.as_ptr();
+                                                    let dp_end = dn_m.panel_data.len().min(512);
+                                                    let mut off = 0usize;
+                                                    while off < dp_end {
+                                                        _mm_prefetch(
+                                                            dp.add(off) as *const i8,
+                                                            _MM_HINT_T0,
+                                                        );
+                                                        off += 64;
+                                                    }
+                                                }
                                             }
-                                            if let Some(qa) = dn_v.q_absmax_u8 {
-                                                let qp = qa.as_ptr();
-                                                let qa_end = qa.len().min(128);
-                                                let mut qoff = 0usize;
-                                                while qoff < qa_end {
-                                                    _mm_prefetch(
-                                                        qp.add(qoff) as *const i8,
-                                                        _MM_HINT_T0,
-                                                    );
-                                                    qoff += 64;
+                                            RoutedExpertPair::CompactNf4(gu_m, dn_m) => {
+                                                nf4_panel_batched_gemm_view_st(
+                                                    gu_m,
+                                                    qx_slice,
+                                                    c_len,
+                                                    &mut gu_chunk[..c_len * gu_rows],
+                                                );
+                                                #[cfg(target_arch = "x86_64")]
+                                                unsafe {
+                                                    use std::arch::x86_64::{
+                                                        _mm_prefetch, _MM_HINT_T0,
+                                                    };
+                                                    let dp = dn_m.panel_data.as_ptr();
+                                                    let dp_end = dn_m.panel_data.len().min(512);
+                                                    let mut off = 0usize;
+                                                    while off < dp_end {
+                                                        _mm_prefetch(
+                                                            dp.add(off) as *const i8,
+                                                            _MM_HINT_T0,
+                                                        );
+                                                        off += 64;
+                                                    }
+                                                }
+                                            }
+                                            RoutedExpertPair::Nf4(gu_v, dn_v) => {
+                                                nf4_w4a8_batched_gemm_st(
+                                                    &gu_v,
+                                                    qx_slice,
+                                                    c_len,
+                                                    &mut gu_chunk[..c_len * gu_rows],
+                                                );
+                                                #[cfg(target_arch = "x86_64")]
+                                                unsafe {
+                                                    use std::arch::x86_64::{
+                                                        _mm_prefetch, _MM_HINT_T0,
+                                                    };
+                                                    let dp = dn_v.packed_weights.as_ptr();
+                                                    let dp_end =
+                                                        dn_v.packed_weights.len().min(512);
+                                                    let mut off = 0usize;
+                                                    while off < dp_end {
+                                                        _mm_prefetch(
+                                                            dp.add(off) as *const i8,
+                                                            _MM_HINT_T0,
+                                                        );
+                                                        off += 64;
+                                                    }
+                                                    if let Some(qa) = dn_v.q_absmax_u8 {
+                                                        let qp = qa.as_ptr();
+                                                        let qa_end = qa.len().min(128);
+                                                        let mut qoff = 0usize;
+                                                        while qoff < qa_end {
+                                                            _mm_prefetch(
+                                                                qp.add(qoff) as *const i8,
+                                                                _MM_HINT_T0,
+                                                            );
+                                                            qoff += 64;
+                                                        }
+                                                    }
                                                 }
                                             }
                                         }
@@ -4599,52 +6823,156 @@ impl Qwen4BareMetalEngine {
                                                     ..(h_i + 1) * inter_blks],
                                             );
                                         }
-                                        nf4_w4a8_batched_gemm_st(
-                                            &dn_v,
-                                            &qx_inter_chunk[..c_len * inter_blks],
-                                            c_len,
-                                            &mut dn_chunk[..c_len * h_dim],
-                                        );
-                                        for h_i in 0..c_len {
-                                            let (_, exp_w) = hits[c_start + h_i];
-                                            let src = &dn_chunk[h_i * h_dim..(h_i + 1) * h_dim];
-                                            let dst = unsafe {
-                                                std::slice::from_raw_parts_mut(
-                                                    out_base.add((out_off + c_start + h_i) * h_dim),
-                                                    h_dim,
-                                                )
-                                            };
-                                            for d in 0..h_dim {
-                                                dst[d] = exp_w * src[d];
+                                        let dn_out_slice = unsafe {
+                                            std::slice::from_raw_parts_mut(
+                                                out_base.add((out_off + c_start) * h_dim),
+                                                c_len * h_dim,
+                                            )
+                                        };
+                                        match pair {
+                                            RoutedExpertPair::CompactNf3(_, dn_m) => {
+                                                nf3_panel_batched_gemm_view_st(
+                                                    dn_m,
+                                                    &qx_inter_chunk[..c_len * inter_blks],
+                                                    c_len,
+                                                    dn_out_slice,
+                                                );
+                                            }
+                                            RoutedExpertPair::CompactNf4(_, dn_m) => {
+                                                nf4_panel_batched_gemm_view_st(
+                                                    dn_m,
+                                                    &qx_inter_chunk[..c_len * inter_blks],
+                                                    c_len,
+                                                    dn_out_slice,
+                                                );
+                                            }
+                                            RoutedExpertPair::Nf4(_, dn_v) => {
+                                                nf4_w4a8_batched_gemm_st(
+                                                    &dn_v,
+                                                    &qx_inter_chunk[..c_len * inter_blks],
+                                                    c_len,
+                                                    dn_out_slice,
+                                                );
                                             }
                                         }
                                         c_start += c_len;
                                     }
                                 }
                             }
+                        }
+
+                        let routed_next_task = AtomicUsize::new(0);
+                        let qx_in_ref = &self.arena.qx_hidden_batch[..batch * h_blks];
+                        let buckets_ref = &self.arena.expert_buckets;
+                        let routed_slice = &routed_items[..routed_slots];
+                        let out_addr = self.arena.expert_parallel_out.as_mut_ptr() as usize;
+                        let max_hits = routed_slice
+                            .iter()
+                            .flatten()
+                            .map(|&(eid, _, _)| buckets_ref[eid].len())
+                            .max()
+                            .unwrap_or(1);
+                        let chunk_cap = max_hits.clamp(4, 64);
+                        let use_stack = chunk_cap <= 8
+                            && h_blks <= 32
+                            && gu_rows <= 1024
+                            && inter <= 512
+                            && inter_blks <= 8;
+
+                        self.pool.parallel_for_workers(|_worker_idx, _num_workers| {
+                            let out_base = out_addr as *mut f32;
+                            if use_stack {
+                                let mut qx_buf = [QuantActBlock64::default(); 8 * 32];
+                                let mut gu_buf = [0.0f32; 8 * 1024];
+                                let mut act_buf = [0.0f32; 8 * 512];
+                                let mut qxi_buf = [QuantActBlock64::default(); 8 * 8];
+                                run_moe_worker_loop(
+                                    &routed_next_task,
+                                    routed_slice,
+                                    buckets_ref,
+                                    qx_in_ref,
+                                    out_base,
+                                    batch,
+                                    chunk_cap,
+                                    h_dim,
+                                    h_blks,
+                                    gu_rows,
+                                    inter,
+                                    inter_blks,
+                                    &mut qx_buf[..chunk_cap * h_blks],
+                                    &mut gu_buf[..chunk_cap * gu_rows],
+                                    &mut act_buf[..chunk_cap * inter],
+                                    &mut qxi_buf[..chunk_cap * inter_blks],
+                                );
+                            } else {
+                                let mut qx_chunk =
+                                    vec![QuantActBlock64::default(); chunk_cap * h_blks];
+                                let mut gu_chunk = vec![0.0f32; chunk_cap * gu_rows];
+                                let mut act_chunk = vec![0.0f32; chunk_cap * inter];
+                                let mut qx_inter_chunk =
+                                    vec![QuantActBlock64::default(); chunk_cap * inter_blks];
+                                run_moe_worker_loop(
+                                    &routed_next_task,
+                                    routed_slice,
+                                    buckets_ref,
+                                    qx_in_ref,
+                                    out_base,
+                                    batch,
+                                    chunk_cap,
+                                    h_dim,
+                                    h_blks,
+                                    gu_rows,
+                                    inter,
+                                    inter_blks,
+                                    &mut qx_chunk,
+                                    &mut gu_chunk,
+                                    &mut act_chunk,
+                                    &mut qx_inter_chunk,
+                                );
+                            }
                         });
 
-                        for item in routed_items[..routed_slots].iter().flatten() {
-                            let &(exp_id, _, _, out_off) = item;
-                            let hits = &self.arena.expert_buckets[exp_id];
-                            for (h_i, &(tok_slot, _)) in hits.iter().enumerate() {
-                                let src = &self.arena.expert_parallel_out
-                                    [(out_off + h_i) * h_dim..(out_off + h_i + 1) * h_dim];
-                                let dst = &mut self.arena.moe_accum_batch
-                                    [tok_slot * h_dim..(tok_slot + 1) * h_dim];
-                                for d in 0..h_dim {
-                                    dst[d] += src[d];
+                        // 4) Parallel AVX-512 reduction per token (routed + shared_expert)
+                        let add_shared_tail = has_shared && !run_shared_before_pool;
+                        let out_ref = &self.arena.expert_parallel_out;
+                        let shared_dn_ref = &self.arena.expert_down_scratch;
+                        let sc_ref = &self.arena.shared_scales[..batch];
+                        let counts_ref = &self.arena.tok_moe_counts[..batch];
+                        let slots_ref = &self.arena.tok_moe_slots[..batch * 8];
+                        if batch >= 8 && self.pool.num_threads() > 1 {
+                            let accum_addr = self.arena.moe_accum_batch.as_mut_ptr() as usize;
+                            self.pool.parallel_for_dynamic(batch, 4, |t_start, t_end| {
+                                for t in t_start..t_end {
+                                    let dst_t = unsafe {
+                                        std::slice::from_raw_parts_mut(
+                                            (accum_addr as *mut f32).add(t * h_dim),
+                                            h_dim,
+                                        )
+                                    };
+                                    let cnt = counts_ref[t] as usize;
+                                    for k in 0..cnt {
+                                        let (slot_idx, exp_w) = slots_ref[t * 8 + k];
+                                        let src = &out_ref[slot_idx * h_dim..(slot_idx + 1) * h_dim];
+                                        weighted_accum_f32_zen5(dst_t, src, exp_w);
+                                    }
+                                    if add_shared_tail {
+                                        let s_src = &shared_dn_ref[t * h_dim..(t + 1) * h_dim];
+                                        weighted_accum_f32_zen5(dst_t, s_src, sc_ref[t]);
+                                    }
                                 }
-                            }
-                        }
-                        if has_shared_in_pool {
-                            for tok_slot in 0..batch {
-                                let src = &self.arena.expert_parallel_out
-                                    [tok_slot * h_dim..(tok_slot + 1) * h_dim];
-                                let dst = &mut self.arena.moe_accum_batch
-                                    [tok_slot * h_dim..(tok_slot + 1) * h_dim];
-                                for d in 0..h_dim {
-                                    dst[d] += src[d];
+                            });
+                        } else {
+                            for t in 0..batch {
+                                let dst_t = &mut self.arena.moe_accum_batch[t * h_dim..(t + 1) * h_dim];
+                                let cnt = counts_ref[t] as usize;
+                                for k in 0..cnt {
+                                    let (slot_idx, exp_w) = slots_ref[t * 8 + k];
+                                    let src = &out_ref[slot_idx * h_dim..(slot_idx + 1) * h_dim];
+                                    weighted_accum_f32_zen5(dst_t, src, exp_w);
+                                }
+                                if add_shared_tail {
+                                    let s_src = &shared_dn_ref[t * h_dim..(t + 1) * h_dim];
+                                    weighted_accum_f32_zen5(dst_t, s_src, sc_ref[t]);
                                 }
                             }
                         }
@@ -4782,7 +7110,7 @@ impl Qwen4BareMetalEngine {
                     let st_t = &mut self.arena.hc_streams_batch[t * hc_width..(t + 1) * hc_width];
                     let sub_t = &self.arena.moe_accum_batch[t * h_dim..(t + 1) * h_dim];
                     for s in 0..4 {
-                        let inj = mlp_inj_scalars[t][s];
+                        let inj = self.arena.mlp_inj_scalars[t][s];
                         let s_sl = &mut st_t[s * h_dim..(s + 1) * h_dim];
                         weighted_accum_f32_zen5(s_sl, sub_t, inj);
                     }
@@ -4976,6 +7304,7 @@ impl Qwen4BareMetalEngine {
         hc_in_batch: &[f32],
         start_pos: usize,
         compute_last_logits: bool,
+        vocab_bucket_mask: u8,
         hc_out_last: &mut [f32],
         logits_out: &mut [f32],
         mut prof: Option<&mut DecodePhaseAccum>,
@@ -4990,6 +7319,7 @@ impl Qwen4BareMetalEngine {
         if batch == 0 || batch > MAX_SPAN_BATCH {
             return Err(format!("mtp_forward_span invalid batch={batch}"));
         }
+        self.arena.ensure_batch_capacity(batch);
 
         let st = self.safetensors.as_ref().ok_or("未挂载 Safetensors 分片")?;
         let bw = self.bound.as_ref().ok_or("未完成 Safetensors 权重绑定")?;
@@ -5083,7 +7413,7 @@ impl Qwen4BareMetalEngine {
         }
 
         // 3. `mtp.layers.0` QSA Self-Attention + attn_hyper_connection
-        let mut attn_inj = [[1.0f32; 4]; MAX_SPAN_BATCH];
+        self.arena.attn_inj_scalars[..batch].fill([1.0f32; 4]);
         if let Some(ref ahc) = mtp.attn_hc {
             prepare_gated_residual(
                 ahc,
@@ -5095,7 +7425,7 @@ impl Qwen4BareMetalEngine {
                 &mut self.arena.hc_mix_weights_batch,
                 &mut self.arena.normed_batch,
                 Some(&mut self.arena.qx_hidden_batch),
-                Some(&mut attn_inj),
+                Some(&mut self.arena.attn_inj_scalars[..batch]),
                 batch,
                 h_dim,
                 eps,
@@ -5128,7 +7458,7 @@ impl Qwen4BareMetalEngine {
                 let st_t = &mut self.arena.hc_streams_batch[t * hc_width..(t + 1) * hc_width];
                 let sub_t = &self.arena.mixer_out_batch[t * h_dim..(t + 1) * h_dim];
                 for s in 0..4 {
-                    let inj = attn_inj[t][s];
+                    let inj = self.arena.attn_inj_scalars[t][s];
                     let s_sl = &mut st_t[s * h_dim..(s + 1) * h_dim];
                     weighted_accum_f32_zen5(s_sl, sub_t, inj);
                 }
@@ -5136,7 +7466,7 @@ impl Qwen4BareMetalEngine {
         }
 
         // 4. `mtp.layers.0` MoE (256 路由专家按命中惰性 Q4 缓存 + 共享专家) + mlp_hyper_connection
-        let mut mlp_inj = [[1.0f32; 4]; MAX_SPAN_BATCH];
+        self.arena.mlp_inj_scalars[..batch].fill([1.0f32; 4]);
         if let (Some(ref mhc), Some(ref router)) = (&mtp.mlp_hc, &mtp.router_weight) {
             prepare_gated_residual(
                 mhc,
@@ -5148,7 +7478,7 @@ impl Qwen4BareMetalEngine {
                 &mut self.arena.hc_mix_weights_batch,
                 &mut self.arena.normed_batch,
                 Some(&mut self.arena.qx_hidden_batch),
-                Some(&mut mlp_inj),
+                Some(&mut self.arena.mlp_inj_scalars[..batch]),
                 batch,
                 h_dim,
                 eps,
@@ -5337,7 +7667,7 @@ impl Qwen4BareMetalEngine {
                     && total_tasks > 0
                     && next_out_vec * h_dim <= self.arena.expert_parallel_out.len()
                 {
-                    let mut shared_scales = [1.0f32; MAX_SPAN_BATCH];
+                    self.arena.shared_scales[..batch].fill(1.0f32);
                     if has_shared {
                         if let Some(ref gw) = mtp.shared_expert_gate {
                             let gw_len = h_dim.min(gw.len());
@@ -5347,10 +7677,11 @@ impl Qwen4BareMetalEngine {
                                 for d in 0..gw_len {
                                     dot = x_n[d].mul_add(gw[d], dot);
                                 }
-                                shared_scales[t] = 1.0f32 / (1.0f32 + (-dot).exp());
+                                self.arena.shared_scales[t] = 1.0f32 / (1.0f32 + (-dot).exp());
                             }
                         }
                     }
+                    let shared_scales = &self.arena.shared_scales[..batch];
 
                     let next_task = AtomicUsize::new(0);
                     let qx_in_ref = &self.arena.qx_hidden_batch[..batch * h_blks];
@@ -5454,87 +7785,91 @@ impl Qwen4BareMetalEngine {
                             }
                         });
                     } else {
-                    self.pool.parallel_for_workers(|_worker_idx, _num_workers| {
-                        let out_base = out_addr as *mut f32;
-                        let mut qx_chunk = [QuantActBlock64::default(); 4 * 32];
-                        let mut gu_chunk = [0.0f32; 4 * 1024];
-                        let mut act_chunk = [0.0f32; 4 * 512];
-                        let mut qx_inter_chunk = [QuantActBlock64::default(); 4 * 8];
-                        let mut dn_chunk = [0.0f32; 4 * 2048];
-
-                        loop {
-                            let task_idx = next_task.fetch_add(1, Ordering::Relaxed);
-                            if task_idx >= total_tasks {
-                                break;
-                            }
-                            if has_shared && task_idx == 0 {
-                                if let (Some(s_gu), Some(s_dn)) = (s_gu_opt, s_dn_opt) {
-                                    let s_inter = s_dn.cols();
-                                    let s_gu_rows = s_gu.rows();
-                                    let s_inter_blks = s_inter / 64;
-                                    let mut c_start = 0usize;
-                                    while c_start < batch {
-                                        let c_len = (batch - c_start).min(4);
-                                        s_gu.batched_gemm_st(
-                                            &qx_in_ref
-                                                [c_start * h_blks..(c_start + c_len) * h_blks],
-                                            c_len,
-                                            &mut gu_chunk[..c_len * s_gu_rows],
-                                        );
-                                        for t_off in 0..c_len {
-                                            let gu_sl = &gu_chunk
-                                                [t_off * s_gu_rows..(t_off + 1) * s_gu_rows];
-                                            let act_sl = &mut act_chunk
-                                                [t_off * s_inter..(t_off + 1) * s_inter];
-                                            if s_gu_rows >= s_inter * 2 {
-                                                swiglu_zen5(
-                                                    &gu_sl[..s_inter],
-                                                    &gu_sl[s_inter..2 * s_inter],
-                                                    act_sl,
-                                                );
-                                            } else {
-                                                for k in 0..s_inter.min(s_gu_rows) {
-                                                    let g = gu_sl[k];
-                                                    act_sl[k] = g / (1.0f32 + (-g).exp());
-                                                }
-                                            }
-                                            quantize_activations_even_odd_w4a8(
-                                                act_sl,
-                                                &mut qx_inter_chunk[t_off * s_inter_blks
-                                                    ..(t_off + 1) * s_inter_blks],
-                                            );
-                                        }
-                                        s_dn.batched_gemm_st(
-                                            &qx_inter_chunk[..c_len * s_inter_blks],
-                                            c_len,
-                                            &mut dn_chunk[..c_len * h_dim],
-                                        );
-                                        for t_off in 0..c_len {
-                                            let tok_slot = c_start + t_off;
-                                            let g_scale = shared_scales[tok_slot];
-                                            let src =
-                                                &dn_chunk[t_off * h_dim..(t_off + 1) * h_dim];
-                                            let dst = unsafe {
-                                                std::slice::from_raw_parts_mut(
-                                                    out_base.add(tok_slot * h_dim),
-                                                    h_dim,
-                                                )
-                                            };
-                                            for d in 0..h_dim {
-                                                dst[d] = g_scale * src[d];
-                                            }
-                                        }
-                                        c_start += c_len;
+                    if has_shared {
+                        if let (Some(s_gu), Some(s_dn)) = (s_gu_opt, s_dn_opt) {
+                            let s_inter = s_dn.cols();
+                            let s_gu_rows = s_gu.rows();
+                            let s_inter_blks = s_inter / 64;
+                            s_gu.batched_gemm(
+                                qx_in_ref,
+                                batch,
+                                &mut self.arena.expert_gu_scratch[..batch * s_gu_rows],
+                                &self.pool,
+                            );
+                            for t in 0..batch {
+                                let gu_sl = &self.arena.expert_gu_scratch
+                                    [t * s_gu_rows..(t + 1) * s_gu_rows];
+                                let act_sl = &mut self.arena.expert_act_scratch[..s_inter];
+                                if s_gu_rows >= s_inter * 2 {
+                                    swiglu_zen5(
+                                        &gu_sl[..s_inter],
+                                        &gu_sl[s_inter..2 * s_inter],
+                                        act_sl,
+                                    );
+                                } else {
+                                    for k in 0..s_inter.min(s_gu_rows) {
+                                        let g = gu_sl[k];
+                                        act_sl[k] = g / (1.0f32 + (-g).exp());
                                     }
                                 }
-                            } else if let Some((exp_id, gu_m, dn_m, out_off)) =
-                                routed_slice[task_idx - shared_offset]
-                            {
+                                quantize_activations_even_odd_w4a8(
+                                    act_sl,
+                                    &mut self.arena.qx_inter_batch
+                                        [t * s_inter_blks..(t + 1) * s_inter_blks],
+                                );
+                            }
+                            s_dn.batched_gemm(
+                                &self.arena.qx_inter_batch[..batch * s_inter_blks],
+                                batch,
+                                &mut self.arena.expert_down_scratch[..batch * h_dim],
+                                &self.pool,
+                            );
+                            for t in 0..batch {
+                                let g_scale = shared_scales[t];
+                                let src =
+                                    &self.arena.expert_down_scratch[t * h_dim..(t + 1) * h_dim];
+                                let dst = &mut self.arena.expert_parallel_out
+                                    [t * h_dim..(t + 1) * h_dim];
+                                for d in 0..h_dim {
+                                    dst[d] = g_scale * src[d];
+                                }
+                            }
+                        }
+                    }
+                    let max_hits = routed_slice
+                        .iter()
+                        .flatten()
+                        .map(|&(eid, _, _, _)| buckets_ref[eid].len())
+                        .max()
+                        .unwrap_or(1);
+                    let chunk_cap = max_hits.clamp(4, 64);
+                    let max_gu_rows = routed_slice
+                        .iter()
+                        .flatten()
+                        .map(|&(_, gu_m, _, _)| gu_m.rows)
+                        .max()
+                        .unwrap_or(inter * 2);
+                    let rt_next = AtomicUsize::new(0);
+                    self.pool.parallel_for_workers(|_worker_idx, _num_workers| {
+                        let out_base = out_addr as *mut f32;
+                        let mut qx_chunk = vec![QuantActBlock64::default(); chunk_cap * h_blks];
+                        let mut gu_chunk = vec![0.0f32; chunk_cap * max_gu_rows];
+                        let mut act_chunk = vec![0.0f32; chunk_cap * inter];
+                        let mut qx_inter_chunk =
+                            vec![QuantActBlock64::default(); chunk_cap * inter_blks];
+                        let mut dn_chunk = vec![0.0f32; chunk_cap * h_dim];
+
+                        loop {
+                            let rt_idx = rt_next.fetch_add(1, Ordering::Relaxed);
+                            if rt_idx >= routed_slots {
+                                break;
+                            }
+                            if let Some((exp_id, gu_m, dn_m, out_off)) = routed_slice[rt_idx] {
                                 let hits = &buckets_ref[exp_id];
                                 let gu_rows = gu_m.rows;
                                 let mut c_start = 0usize;
                                 while c_start < hits.len() {
-                                    let c_len = (hits.len() - c_start).min(4);
+                                    let c_len = (hits.len() - c_start).min(chunk_cap);
                                     let qx_slice = if c_len == 1 && batch == 1 {
                                         qx_in_ref
                                     } else {
@@ -5733,7 +8068,7 @@ impl Qwen4BareMetalEngine {
                 let st_t = &mut self.arena.hc_streams_batch[t * hc_width..(t + 1) * hc_width];
                 let sub_t = &self.arena.moe_accum_batch[t * h_dim..(t + 1) * h_dim];
                 for s in 0..4 {
-                    let inj = mlp_inj[t][s];
+                    let inj = self.arena.mlp_inj_scalars[t][s];
                     let s_sl = &mut st_t[s * h_dim..(s + 1) * h_dim];
                     weighted_accum_f32_zen5(s_sl, sub_t, inj);
                 }
@@ -5770,12 +8105,59 @@ impl Qwen4BareMetalEngine {
                 } else {
                     None
                 };
-                lm.batched_gemm(
-                    &self.arena.qx_hidden_batch[..h_blks],
-                    1,
-                    &mut logits_out[..lm_rows],
-                    &self.pool,
-                );
+                if vocab_bucket_mask != 0xFF && lm_rows >= 163_840 {
+                    if let DenseWeight::Q4(q4) = lm {
+                        logits_out[..lm_rows].fill(f32::NEG_INFINITY);
+                        let mut b = 0usize;
+                        while b < 8 {
+                            if (vocab_bucket_mask & (1u8 << b)) != 0 {
+                                let r_start = b * 32_768;
+                                let mut b_end = b + 1;
+                                while b_end < 8 && (vocab_bucket_mask & (1u8 << b_end)) != 0 {
+                                    b_end += 1;
+                                }
+                                let r_end = (b_end * 32_768).min(lm_rows);
+                                if let Some(view) = q4.row_range_view(r_start, r_end) {
+                                    q4_0_batched_gemm_view(
+                                        view,
+                                        &self.arena.qx_hidden_batch[..h_blks],
+                                        1,
+                                        &mut logits_out[r_start..r_end],
+                                        &self.pool,
+                                    );
+                                }
+                                b = b_end;
+                            } else {
+                                b += 1;
+                            }
+                        }
+                        if (vocab_bucket_mask & (1u8 << 7)) == 0 && 248_044 < lm_rows {
+                            if let Some(view) = q4.row_range_view(248_044, lm_rows) {
+                                q4_0_batched_gemm_view(
+                                    view,
+                                    &self.arena.qx_hidden_batch[..h_blks],
+                                    1,
+                                    &mut logits_out[248_044..lm_rows],
+                                    &self.pool,
+                                );
+                            }
+                        }
+                    } else {
+                        lm.batched_gemm(
+                            &self.arena.qx_hidden_batch[..h_blks],
+                            1,
+                            &mut logits_out[..lm_rows],
+                            &self.pool,
+                        );
+                    }
+                } else {
+                    lm.batched_gemm(
+                        &self.arena.qx_hidden_batch[..h_blks],
+                        1,
+                        &mut logits_out[..lm_rows],
+                        &self.pool,
+                    );
+                }
                 if let Some(tl) = t_lm {
                     mtp_lm_head_ms += tl.elapsed().as_secs_f64() * 1000.0;
                 }
@@ -5818,6 +8200,9 @@ impl Qwen4BareMetalEngine {
     }
 
     fn maybe_trim_cold_working_set(&mut self, threshold_gib: f64) {
+        if threshold_gib <= 0.0 {
+            return;
+        }
         if let Ok(m) = query_memory_telemetry() {
             let avail_gib = (m.available_ram_bytes as f64) / (1024.0 * 1024.0 * 1024.0);
             if avail_gib < threshold_gib {
@@ -5825,6 +8210,15 @@ impl Qwen4BareMetalEngine {
                 self.expert_tracker.mark_all_cold();
                 if let Some(ref bw) = self.bound {
                     bw.warm_private_working_set(&self.pool);
+                }
+                if let Some(ref hot) = self.hot_moe_nf4_mmap {
+                    if let Ok(m2) = query_memory_telemetry() {
+                        let post_avail_gib =
+                            (m2.available_ram_bytes as f64) / (1024.0 * 1024.0 * 1024.0);
+                        if post_avail_gib >= 5.0 {
+                            hot.prefetch_all();
+                        }
+                    }
                 }
             }
         }
@@ -5882,7 +8276,8 @@ impl Qwen4BareMetalEngine {
                     && m.final_hc_mixer.is_some()
             })
             .unwrap_or(false);
-        let mtp_max_k = resolve_mtp_max_k();
+        let (mtp_max_k, mtp_adaptive, mtp_margin_k2, mtp_margin_k3) =
+            resolve_mtp_adaptive_config();
         let use_mtp_draft = has_full_mtp && mtp_max_k > 0;
         if use_mtp_draft && self.mtp_q4_mmap.is_none() {
             let _ = self.ensure_mtp_q4_mmap_ready();
@@ -5890,7 +8285,7 @@ impl Qwen4BareMetalEngine {
 
         // 1. 查询 RadixPrefixCache 恢复已缓存的最长 32-Token 对齐前缀快照，并在请求前按需回收冷 mmap 页
         self.reset_sequence_state();
-        self.maybe_trim_cold_working_set(1.5);
+        self.maybe_trim_cold_working_set(resolve_trim_avail_gib(0.65));
         let engram_hits_start = self.engram.as_ref().map(|e| e.cache_hits).unwrap_or(0);
         let engram_reads_start = self.engram.as_ref().map(|e| e.nvme_fetches).unwrap_or(0);
         let rocm_dispatches_start = self.rocm_kernel_dispatches;
@@ -5924,7 +8319,8 @@ impl Qwen4BareMetalEngine {
         let mut history = Vec::with_capacity(prompt_ids.len() + max_new_tokens + 16);
         history.extend_from_slice(&prompt_ids[..cursor]);
 
-        let mut logits_buf = vec![0.0f32; (self.mtp_draft_depth + 1).max(2) * vocab];
+        let pld_max_k = resolve_pld_max_k(self.mtp_draft_depth.max(16));
+        let mut logits_buf = vec![0.0f32; (pld_max_k + 1).max(2) * vocab];
         let mut span_hc_buf = Vec::with_capacity(MAX_SPAN_BATCH * hc_width);
         let mut mtp_hc_pair_buf = Vec::with_capacity(MAX_SPAN_BATCH * hc_width);
         let mut mtp_cur_hc = vec![0.0f32; hc_width];
@@ -5967,6 +8363,7 @@ impl Qwen4BareMetalEngine {
                             &span_hc_buf[..mtp_cnt * hc_width],
                             1,
                             false,
+                            0xFF,
                             &mut mtp_cur_hc,
                             &mut [],
                             None,
@@ -5984,6 +8381,7 @@ impl Qwen4BareMetalEngine {
                         &mtp_hc_pair_buf,
                         cursor,
                         false,
+                        0xFF,
                         &mut mtp_cur_hc,
                         &mut [],
                         None,
@@ -6112,6 +8510,7 @@ impl Qwen4BareMetalEngine {
 
         let mut mtp_synced = false;
         let mut mtp_cur_draft0: Option<u32> = None;
+        let mut mtp_cur_draft0_margin: f32 = 0.0;
         if !aborted_by_client && use_mtp_draft && max_new_tokens > 1 {
             if let Some(ref p_hc) = prev_prefill_hc {
                 if self
@@ -6120,6 +8519,7 @@ impl Qwen4BareMetalEngine {
                         p_hc,
                         prompt_ids.len(),
                         true,
+                        compute_mtp_vocab_bucket_mask(&history, vocab),
                         &mut mtp_cur_hc,
                         &mut logits_buf[..vocab],
                         Some(&mut decode_prof),
@@ -6134,9 +8534,11 @@ impl Qwen4BareMetalEngine {
                         &seen_bits,
                         sampling.presence_penalty,
                     );
-                    let d0 = self.sample_next_token(&logits_buf[..vocab], sampling, &mut rng);
+                    let (d0, m0) =
+                        self.sample_next_token_with_margin(&logits_buf[..vocab], sampling, &mut rng);
                     decode_prof.sample_ms += t_sp.elapsed().as_secs_f64() * 1000.0;
                     mtp_cur_draft0 = Some(d0);
+                    mtp_cur_draft0_margin = m0;
                     mtp_synced = true;
                 }
             }
@@ -6231,6 +8633,7 @@ impl Qwen4BareMetalEngine {
                                         &span_hc_buf[..force_span.len() * hc_width],
                                         mtp_kv_base_turn + 1,
                                         true,
+                                        compute_mtp_vocab_bucket_mask(&history, vocab),
                                         &mut mtp_cur_hc,
                                         &mut logits_buf[..vocab],
                                         Some(&mut decode_prof),
@@ -6245,20 +8648,23 @@ impl Qwen4BareMetalEngine {
                                         &seen_bits,
                                         sampling.presence_penalty,
                                     );
-                                    let d0 = self.sample_next_token(
+                                    let (d0, m0) = self.sample_next_token_with_margin(
                                         &logits_buf[..vocab],
                                         sampling,
                                         &mut rng,
                                     );
                                     decode_prof.sample_ms += t_sp.elapsed().as_secs_f64() * 1000.0;
                                     mtp_cur_draft0 = Some(d0);
+                                    mtp_cur_draft0_margin = m0;
                                 } else {
                                     mtp_synced = false;
                                     mtp_cur_draft0 = None;
+                                    mtp_cur_draft0_margin = 0.0;
                                 }
                             } else {
                                 mtp_synced = false;
                                 mtp_cur_draft0 = None;
+                                mtp_cur_draft0_margin = 0.0;
                             }
                             continue;
                         }
@@ -6267,21 +8673,24 @@ impl Qwen4BareMetalEngine {
             }
             decode_prof.turns += 1;
             if generated.len() > 0 && generated.len() % 256 == 0 {
-                self.maybe_trim_cold_working_set(1.5);
+                self.maybe_trim_cold_working_set(resolve_trim_avail_gib(0.65));
             }
             let max_rem = max_new_tokens - generated.len();
             let draft_budget = self.mtp_draft_depth.min(max_rem.saturating_sub(1));
+            let pld_budget = pld_max_k.min(max_rem.saturating_sub(1));
             let mtp_kv_base_turn = self.mtp_qsa_cache.seq_len();
 
-            // 优先级：1) XDNA 2 NPU 跨硅环形缓冲区 -> 2) PromptLookup 0ms 后缀匹配 -> 3) 原生完整 mtp.layers.0 多步草稿
-            let mut draft = Vec::with_capacity(draft_budget);
+            // 优先级：1) XDNA 2 NPU 跨硅环形缓冲区 -> 2) PromptLookup 0ms 深度后缀匹配 (最高 K=16) -> 3) 原生完整 mtp.layers.0 多步草稿
+            let mut draft = Vec::with_capacity(pld_budget);
             let from_npu_ring = self.draft_ring.pop_batch(draft_budget, &mut draft) > 0;
             let mut from_mtp_head = false;
-            if !from_npu_ring && draft_budget > 0 {
+            if !from_npu_ring && pld_budget > 0 {
                 if spec_cooldown > 0 {
                     spec_cooldown -= 1;
+                } else if use_mtp_draft && mtp_synced && mtp_cooldown == 0 {
+                    draft = self.pld_drafter.propose_draft_min_ngram(&history, pld_budget, 3);
                 } else {
-                    draft = self.pld_drafter.propose_draft(&history, draft_budget);
+                    draft = self.pld_drafter.propose_draft(&history, pld_budget);
                 }
                 if draft.is_empty() && use_mtp_draft && mtp_synced {
                     if mtp_cooldown > 0 {
@@ -6292,7 +8701,18 @@ impl Qwen4BareMetalEngine {
                         let k_mtp = draft_budget.min(mtp_max_k);
                         if !is_qwen4_stop_token(d0) && k_mtp > 1 {
                             let mut hc_step = mtp_cur_hc.clone();
+                            let mut prev_margin = mtp_cur_draft0_margin;
                             for step in 1..k_mtp {
+                                if mtp_adaptive {
+                                    let req = if step == 1 {
+                                        mtp_margin_k2
+                                    } else {
+                                        mtp_margin_k3
+                                    };
+                                    if prev_margin < req {
+                                        break;
+                                    }
+                                }
                                 let prev_d = *draft.last().unwrap();
                                 if self
                                     .mtp_forward_span(
@@ -6300,6 +8720,7 @@ impl Qwen4BareMetalEngine {
                                         &hc_step,
                                         mtp_kv_base_turn + step,
                                         true,
+                                        compute_mtp_vocab_bucket_mask(&history, vocab),
                                         &mut mtp_next_hc,
                                         &mut logits_buf[..vocab],
                                         Some(&mut decode_prof),
@@ -6317,9 +8738,13 @@ impl Qwen4BareMetalEngine {
                                     &seen_bits,
                                     sampling.presence_penalty,
                                 );
-                                let d_next =
-                                    self.sample_next_token(&logits_buf[..vocab], sampling, &mut rng);
+                                let (d_next, next_margin) = self.sample_next_token_with_margin(
+                                    &logits_buf[..vocab],
+                                    sampling,
+                                    &mut rng,
+                                );
                                 decode_prof.sample_ms += t_sp.elapsed().as_secs_f64() * 1000.0;
+                                prev_margin = next_margin;
                                 draft.push(d_next);
                                 if is_qwen4_stop_token(d_next) {
                                     break;
@@ -6379,6 +8804,7 @@ impl Qwen4BareMetalEngine {
                             &span_hc_buf[..hc_width],
                             history.len() - 1,
                             generated.len() < max_new_tokens,
+                            compute_mtp_vocab_bucket_mask(&history, vocab),
                             &mut mtp_cur_hc,
                             &mut logits_buf[..vocab],
                             Some(&mut decode_prof),
@@ -6394,16 +8820,22 @@ impl Qwen4BareMetalEngine {
                                 &seen_bits,
                                 sampling.presence_penalty,
                             );
-                            let d0 =
-                                self.sample_next_token(&logits_buf[..vocab], sampling, &mut rng);
+                            let (d0, m0) = self.sample_next_token_with_margin(
+                                &logits_buf[..vocab],
+                                sampling,
+                                &mut rng,
+                            );
                             decode_prof.sample_ms += t_sp.elapsed().as_secs_f64() * 1000.0;
+                            mtp_cur_draft0_margin = m0;
                             Some(d0)
                         } else {
+                            mtp_cur_draft0_margin = 0.0;
                             None
                         };
                     } else {
                         mtp_synced = false;
                         mtp_cur_draft0 = None;
+                        mtp_cur_draft0_margin = 0.0;
                     }
                 }
             } else {
@@ -6420,6 +8852,9 @@ impl Qwen4BareMetalEngine {
                 }
 
                 // 单次权重扫描并行算出全部 verify_len 个位置的精确 35B Logits，同时捕获步间轻快照以支持 0 重算回滚！
+                if logits_buf.len() < verify_len * vocab {
+                    logits_buf.resize(verify_len * vocab, 0.0);
+                }
                 self.forward_span_bound_internal(
                     &verify_span,
                     base_pos,
@@ -6537,6 +8972,7 @@ impl Qwen4BareMetalEngine {
                                 &sync_hc_flat,
                                 mtp_kv_base_turn + 1,
                                 true,
+                                compute_mtp_vocab_bucket_mask(&history, vocab),
                                 &mut mtp_cur_hc,
                                 &mut logits_buf[..vocab],
                                 Some(&mut decode_prof),
@@ -6551,16 +8987,22 @@ impl Qwen4BareMetalEngine {
                                 &seen_bits,
                                 sampling.presence_penalty,
                             );
-                            let d0 =
-                                self.sample_next_token(&logits_buf[..vocab], sampling, &mut rng);
+                            let (d0, m0) = self.sample_next_token_with_margin(
+                                &logits_buf[..vocab],
+                                sampling,
+                                &mut rng,
+                            );
                             decode_prof.sample_ms += t_sp.elapsed().as_secs_f64() * 1000.0;
                             mtp_cur_draft0 = Some(d0);
+                            mtp_cur_draft0_margin = m0;
                         } else {
                             mtp_synced = false;
                             mtp_cur_draft0 = None;
+                            mtp_cur_draft0_margin = 0.0;
                         }
                     } else {
                         mtp_cur_draft0 = None;
+                        mtp_cur_draft0_margin = 0.0;
                     }
                 }
 
@@ -6777,6 +9219,89 @@ impl Qwen4BareMetalEngine {
     pub fn sample_next_token(&self, logits: &[f32], params: SamplingParams, rng_state: &mut u64) -> u32 {
         sample_next_token_impl(logits, params, rng_state)
     }
+
+    pub fn sample_next_token_with_margin(
+        &self,
+        logits: &[f32],
+        params: SamplingParams,
+        rng_state: &mut u64,
+    ) -> (u32, f32) {
+        sample_next_token_with_margin_impl(logits, params, rng_state)
+    }
+}
+
+fn sample_next_token_with_margin_impl(
+    logits: &[f32],
+    params: SamplingParams,
+    rng_state: &mut u64,
+) -> (u32, f32) {
+    if logits.is_empty() {
+        return (0, 0.0);
+    }
+    if params.temperature <= 1e-5 {
+        let mut best_idx = 0usize;
+        let mut best_val = f32::NEG_INFINITY;
+        let mut second_val = f32::NEG_INFINITY;
+        for (i, &l) in logits.iter().enumerate() {
+            if l > best_val {
+                second_val = best_val;
+                best_val = l;
+                best_idx = i;
+            } else if l > second_val {
+                second_val = l;
+            }
+        }
+        let margin = if second_val.is_finite() {
+            (best_val - second_val).max(0.0)
+        } else {
+            100.0
+        };
+        return (best_idx as u32, margin);
+    }
+    let tok = sample_next_token_impl(logits, params, rng_state);
+    let mut best_val = f32::NEG_INFINITY;
+    let mut second_val = f32::NEG_INFINITY;
+    for &l in logits {
+        if l > best_val {
+            second_val = best_val;
+            best_val = l;
+        } else if l > second_val {
+            second_val = l;
+        }
+    }
+    let margin = if second_val.is_finite() {
+        ((best_val - second_val) / params.temperature).max(0.0)
+    } else {
+        100.0
+    };
+    (tok, margin)
+}
+
+/// 按最近上下文自适配裁剪 MTP 草稿头的 248K `lm_head` 词表桶（32,768 行/桶）。
+/// 数学上完全无损：主模型仍严格全 248K 词表验证。
+fn compute_mtp_vocab_bucket_mask(history: &[u32], lm_rows: usize) -> u8 {
+    if lm_rows < 163_840
+        || std::env::var("TRIFORGE_MTP_FULL_LM_HEAD").ok().as_deref() == Some("1")
+    {
+        return 0xFF;
+    }
+    let start = history.len().saturating_sub(512);
+    let mut mask: u8 = 1u8; // Bucket 0 [0..32768): 核心英文/ASCII/代码
+    for &tid in &history[start..] {
+        if tid < 248_044 {
+            let b = ((tid as usize) / 32_768).min(7);
+            mask |= 1u8 << b;
+        }
+    }
+    // 纯英文/代码时保留 Bucket 1 [32768..65536) 完整 64K 覆盖
+    if (mask & 0b1111_1000) == 0 {
+        mask |= 1u8 << 1;
+    }
+    // 命中任意 CJK 桶 (3 或 4) 时保证核心 CJK 桶 3 始终开启
+    if (mask & 0b0001_1000) != 0 {
+        mask |= 1u8 << 3;
+    }
+    mask
 }
 
 fn apply_presence_penalty_inplace(
@@ -7223,5 +9748,253 @@ mod tests {
         // Zero penalty is a strict no-op
         apply_presence_penalty_inplace(&mut logits, &unique_seen, &extra_draft, &seen_bits, 0.0);
         assert_eq!(logits[5], 8.5);
+    }
+
+    #[test]
+    fn test_mtp_vocab_bucket_mask_and_neg_inf_sampling() {
+        // Small vocab (< 163840) keeps full mask
+        assert_eq!(compute_mtp_vocab_bucket_mask(&[1, 2, 3], 32000), 0xFF);
+        // English/code only -> buckets 0 & 1
+        assert_eq!(compute_mtp_vocab_bucket_mask(&[100, 1000, 40000], 248_320), 0b0000_0011);
+        // Core CJK (bucket 3) -> buckets 0 & 3 (no bucket 1 fallback)
+        assert_eq!(compute_mtp_vocab_bucket_mask(&[100, 100_000], 248_320), 0b0000_1001);
+        // Extended CJK (bucket 4) -> buckets 0, 3, and 4
+        assert_eq!(compute_mtp_vocab_bucket_mask(&[100, 140_000], 248_320), 0b0001_1001);
+
+        // NEG_INFINITY entries must never be selected or produce NaN in greedy or sampled mode
+        let mut logits = vec![f32::NEG_INFINITY; 128];
+        logits[3] = 2.0;
+        logits[7] = 5.0;
+        let seen_bits = vec![0u64; 2];
+        apply_presence_penalty_inplace(&mut logits, &[0, 7], &[1], &seen_bits, 1.5);
+        assert!(logits[0].is_infinite() && logits[0].is_sign_negative());
+        assert!(logits[1].is_infinite() && logits[1].is_sign_negative());
+        let mut rng = 42u64;
+        assert_eq!(
+            sample_next_token_impl(
+                &logits,
+                SamplingParams {
+                    temperature: 0.0,
+                    ..SamplingParams::for_effort(crate::ReasoningEffort::Off)
+                },
+                &mut rng
+            ),
+            7
+        );
+        let picked = sample_next_token_impl(
+            &logits,
+            SamplingParams {
+                temperature: 0.8,
+                top_p: 0.95,
+                top_k: 16,
+                presence_penalty: 0.0,
+                ..SamplingParams::for_effort(crate::ReasoningEffort::Off)
+            },
+            &mut rng,
+        );
+        assert!(picked == 3 || picked == 7, "picked masked token {picked}");
+    }
+
+    #[test]
+    fn test_hot_moe_nf4_bank_build_reload_and_lookup() {
+        let num_layers = 2usize;
+        let num_experts = 4usize;
+        let hot_k = 2usize;
+        let gu_rows = 128usize;
+        let gu_cols = 256usize;
+        let dn_rows = 128usize;
+        let dn_cols = 256usize;
+        let nested_bs = 256usize;
+
+        let mut nested_code = [0.0f32; 256];
+        for i in 0..256 {
+            nested_code[i] = ((i as f32) - 127.5) / 128.0;
+        }
+        let make_bank = |rows: usize, cols: usize, seed: usize| {
+            let nblk_exp = (rows * cols) / 64;
+            let packed_stride = (rows * cols) / 2;
+            let qabs_stride = nblk_exp;
+            let nabs_stride = (nblk_exp + nested_bs - 1) / nested_bs;
+            let packed: Vec<u8> = (0..num_experts * packed_stride)
+                .map(|i| (((((i + seed) * 7 + 3) & 0x0f) << 4) | (((i + seed) * 11 + 5) & 0x0f)) as u8)
+                .collect();
+            let q_abs: Vec<u8> = (0..num_experts * qabs_stride)
+                .map(|i| (((i + seed) * 13 + 9) & 0xff) as u8)
+                .collect();
+            let nested_abs: Vec<f32> = (0..num_experts * nabs_stride)
+                .map(|i| 0.14 + ((i + seed) % 7) as f32 * 0.02)
+                .collect();
+            (packed, q_abs, nested_abs)
+        };
+
+        let (gu_pk, gu_qa, gu_na) = make_bank(gu_rows, gu_cols, 1);
+        let (dn_pk, dn_qa, dn_na) = make_bank(dn_rows, dn_cols, 5);
+        let pool = Zen5SpinPool::new(2, false);
+
+        // Manually exercise HotMoeNf4BankMmap file format + try_open_validated + expert_views
+        let path = std::env::temp_dir().join(format!(
+            "triforge_hot_moe_test_{}.bin",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&path);
+        let (gu_pb, gu_sb, gu_eb) = CompactQ4Matrix::layout_for(gu_rows, gu_cols);
+        let (dn_pb, dn_sb, dn_eb) = CompactQ4Matrix::layout_for(dn_rows, dn_cols);
+        let exp_stride = gu_eb + dn_eb;
+        let ids_bytes = num_layers * hot_k * 2;
+        let body_offset = (HOT_MOE_CACHE_HEADER_BYTES + ids_bytes + 4095) & !4095;
+        let hot_ids: [[u16; 2]; 2] = [[3, 1], [2, 0]];
+        let fp = 0x1234_5678_9abc_def0u64;
+
+        let mut file_bytes = vec![0u8; body_offset + num_layers * hot_k * exp_stride];
+        file_bytes[0..8].copy_from_slice(HOT_MOE_CACHE_MAGIC);
+        file_bytes[8..16].copy_from_slice(&(num_layers as u64).to_le_bytes());
+        file_bytes[16..24].copy_from_slice(&(num_experts as u64).to_le_bytes());
+        file_bytes[24..32].copy_from_slice(&(hot_k as u64).to_le_bytes());
+        file_bytes[32..40].copy_from_slice(&(gu_rows as u64).to_le_bytes());
+        file_bytes[40..48].copy_from_slice(&(gu_cols as u64).to_le_bytes());
+        file_bytes[48..56].copy_from_slice(&(dn_rows as u64).to_le_bytes());
+        file_bytes[56..64].copy_from_slice(&(dn_cols as u64).to_le_bytes());
+        file_bytes[64..72].copy_from_slice(&(gu_pb as u64).to_le_bytes());
+        file_bytes[72..80].copy_from_slice(&(gu_sb as u64).to_le_bytes());
+        file_bytes[80..88].copy_from_slice(&(gu_eb as u64).to_le_bytes());
+        file_bytes[88..96].copy_from_slice(&(dn_pb as u64).to_le_bytes());
+        file_bytes[96..104].copy_from_slice(&(dn_sb as u64).to_le_bytes());
+        file_bytes[104..112].copy_from_slice(&(dn_eb as u64).to_le_bytes());
+        file_bytes[112..120].copy_from_slice(&(body_offset as u64).to_le_bytes());
+        file_bytes[120..128].copy_from_slice(&fp.to_le_bytes());
+
+        let gu_pk_s = (gu_rows * gu_cols) / 2;
+        let gu_qa_s = (gu_rows * gu_cols) / 64;
+        let gu_na_s = (gu_qa_s + nested_bs - 1) / nested_bs;
+        let dn_pk_s = (dn_rows * dn_cols) / 2;
+        let dn_qa_s = (dn_rows * dn_cols) / 64;
+        let dn_na_s = (dn_qa_s + nested_bs - 1) / nested_bs;
+
+        let mut id_off = HOT_MOE_CACHE_HEADER_BYTES;
+        for (l_idx, layer_ids) in hot_ids.iter().enumerate() {
+            for (s, &eid_u16) in layer_ids.iter().enumerate() {
+                file_bytes[id_off..id_off + 2].copy_from_slice(&eid_u16.to_le_bytes());
+                id_off += 2;
+                let eid = eid_u16 as usize;
+                let gu_v = Nf4QuantStateView {
+                    packed_weights: &gu_pk[eid * gu_pk_s..(eid + 1) * gu_pk_s],
+                    q_absmax_u8: Some(&gu_qa[eid * gu_qa_s..(eid + 1) * gu_qa_s]),
+                    raw_absmax_f32: None,
+                    nested_code: &nested_code,
+                    nested_absmax: &gu_na[eid * gu_na_s..(eid + 1) * gu_na_s],
+                    nested_offset: 0.25,
+                    blocksize: 64,
+                    nested_blocksize: nested_bs,
+                    out_rows: gu_rows,
+                    in_cols: gu_cols,
+                };
+                let dn_v = Nf4QuantStateView {
+                    packed_weights: &dn_pk[eid * dn_pk_s..(eid + 1) * dn_pk_s],
+                    q_absmax_u8: Some(&dn_qa[eid * dn_qa_s..(eid + 1) * dn_qa_s]),
+                    raw_absmax_f32: None,
+                    nested_code: &nested_code,
+                    nested_absmax: &dn_na[eid * dn_na_s..(eid + 1) * dn_na_s],
+                    nested_offset: 0.25,
+                    blocksize: 64,
+                    nested_blocksize: nested_bs,
+                    out_rows: dn_rows,
+                    in_cols: dn_cols,
+                };
+                let dst_base = body_offset + (l_idx * hot_k + s) * exp_stride;
+                pack_nf4_view_into_panels(&gu_v, &mut file_bytes[dst_base..dst_base + gu_eb]);
+                pack_nf4_view_into_panels(
+                    &dn_v,
+                    &mut file_bytes[dst_base + gu_eb..dst_base + exp_stride],
+                );
+            }
+        }
+        std::fs::write(&path, &file_bytes).unwrap();
+
+        let bank = HotMoeNf4BankMmap::try_open_validated(
+            &path,
+            num_layers,
+            num_experts,
+            hot_k,
+            gu_rows,
+            gu_cols,
+            dn_rows,
+            dn_cols,
+            fp,
+        )
+        .expect("reopen HotMoE test bank");
+        assert!(bank.expert_views(0, 0).is_none());
+        assert!(bank.expert_views(0, 2).is_none());
+        assert!(bank.expert_views(0, 3).is_some());
+        assert!(bank.expert_views(1, 2).is_some());
+        assert!(bank.expert_views(1, 1).is_none());
+        assert_eq!(bank.body_raw_range().1, num_layers * hot_k * exp_stride);
+
+        // Wrong fingerprint must be rejected
+        assert!(HotMoeNf4BankMmap::try_open_validated(
+            &path,
+            num_layers,
+            num_experts,
+            hot_k,
+            gu_rows,
+            gu_cols,
+            dn_rows,
+            dn_cols,
+            fp ^ 1,
+        )
+        .is_none());
+
+        let _ = pool;
+        let (gm, _dm) = bank.expert_views(0, 3).unwrap();
+        let eid = 3usize;
+        let gu_ref_v = Nf4QuantStateView {
+            packed_weights: &gu_pk[eid * gu_pk_s..(eid + 1) * gu_pk_s],
+            q_absmax_u8: Some(&gu_qa[eid * gu_qa_s..(eid + 1) * gu_qa_s]),
+            raw_absmax_f32: None,
+            nested_code: &nested_code,
+            nested_absmax: &gu_na[eid * gu_na_s..(eid + 1) * gu_na_s],
+            nested_offset: 0.25,
+            blocksize: 64,
+            nested_blocksize: nested_bs,
+            out_rows: gu_rows,
+            in_cols: gu_cols,
+        };
+        let x: Vec<f32> = (0..gu_cols).map(|c| ((c % 73) as f32 - 36.0) * 0.03).collect();
+        let mut qx = vec![QuantActBlock64::default(); gu_cols / 64];
+        quantize_activations_even_odd_w4a8(&x, &mut qx);
+        let mut y_ref = vec![0.0f32; gu_rows];
+        let mut y_hot = vec![0.0f32; gu_rows];
+        nf4_w4a8_batched_gemm_st(&gu_ref_v, &qx, 1, &mut y_ref);
+        nf4_panel_batched_gemm_view_st(gm, &qx, 1, &mut y_hot);
+        let mut dot = 0.0f64;
+        let mut n1 = 0.0f64;
+        let mut n2 = 0.0f64;
+        for i in 0..gu_rows {
+            dot += (y_ref[i] as f64) * (y_hot[i] as f64);
+            n1 += (y_ref[i] as f64) * (y_ref[i] as f64);
+            n2 += (y_hot[i] as f64) * (y_hot[i] as f64);
+        }
+        let cos = dot / (n1.sqrt() * n2.sqrt());
+        assert!(cos > 0.99995, "hot bank expert view cosine={cos}");
+
+        drop(bank);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn test_sample_next_token_with_margin_greedy_exact() {
+        let logits = vec![-1.0f32, 2.5, 4.75, 0.25, 3.0];
+        let p = SamplingParams {
+            temperature: 0.0,
+            ..SamplingParams::for_effort(crate::ReasoningEffort::Off)
+        };
+        let mut rng = 1u64;
+        let (tok, margin) = sample_next_token_with_margin_impl(&logits, p, &mut rng);
+        assert_eq!(tok, 2);
+        assert!((margin - 1.75).abs() < 1e-6, "margin={margin}");
+
+        let only_one = vec![f32::NEG_INFINITY, 1.0, f32::NEG_INFINITY];
+        let (tok1, m1) = sample_next_token_with_margin_impl(&only_one, p, &mut rng);
+        assert_eq!(tok1, 1);
+        assert!((m1 - 100.0).abs() < 1e-6, "m1={m1}");
     }
 }

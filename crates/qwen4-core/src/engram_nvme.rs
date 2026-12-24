@@ -13,12 +13,12 @@ use std::path::Path;
 use qwen4_hal_win32::{Aligned4KBuffer, DirectNvmeIocpReader, IocpScatterWorkspace};
 use qwen4_kernels_zen5::{bf16_to_f32, f32_to_bf16, fp8_e4m3_to_f32};
 
-use crate::arena::MAX_SPAN_BATCH;
 use crate::safetensors::{MultiShardSafetensors, TensorDtype};
 use crate::tokenizer::QWEN4_EOS_TOKEN_ID;
 
 const PLE_ROW_DIM: usize = 128;
-const SECTOR_DEDUP_CAP: usize = 16384; // power-of-2; holds up to 2x MAX_SPAN_BATCH(128) * 16 * 2 sectors at <=25% load
+pub const ENGRAM_MAX_BATCH: usize = 128;
+const SECTOR_DEDUP_CAP: usize = 16384; // power-of-2; holds up to 2x ENGRAM_MAX_BATCH(128) * 16 * 2 sectors at <=25% load
 
 #[derive(Clone, Copy)]
 struct EngramShardDescriptor {
@@ -165,8 +165,8 @@ impl AsyncNvmeEngramEngine {
             cap
         ];
 
-        // 预分配足以容纳整批 MAX_SPAN_BATCH * total_heads * 2 个 4 KiB 扇区的 DMA 对齐缓冲（4 MiB）与零分配工作区
-        let max_sector_reqs = MAX_SPAN_BATCH * total_heads * 2;
+        // 预分配足以容纳整批 ENGRAM_MAX_BATCH * total_heads * 2 个 4 KiB 扇区的 DMA 对齐缓冲与零分配工作区
+        let max_sector_reqs = ENGRAM_MAX_BATCH * total_heads * 2;
         let scratch_4k = Aligned4KBuffer::new(max_sector_reqs * 4096)
             .map_err(|e| format!("分配 4K DMA 缓冲失败: {e}"))?;
 
@@ -183,7 +183,7 @@ impl AsyncNvmeEngramEngine {
             cache,
             scratch_4k,
             iocp_ws: IocpScatterWorkspace::new(max_sector_reqs),
-            scratch_misses: Vec::with_capacity(MAX_SPAN_BATCH * total_heads),
+            scratch_misses: Vec::with_capacity(ENGRAM_MAX_BATCH * total_heads),
             scratch_sector_reqs: Vec::with_capacity(max_sector_reqs),
             dedup_keys: vec![0u64; SECTOR_DEDUP_CAP],
             dedup_vals: vec![0u32; SECTOR_DEDUP_CAP],

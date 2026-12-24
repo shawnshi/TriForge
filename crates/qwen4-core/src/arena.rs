@@ -17,84 +17,167 @@ use std::sync::Arc;
 
 use qwen4_kernels_zen5::{QuantActBlock64, Zen5SpinPool};
 
-pub const MAX_SPAN_BATCH: usize = 128;
+pub const MAX_SPAN_BATCH: usize = 1024;
+pub const INIT_SPAN_BATCH: usize = 128;
 
 pub struct AlignedExecutionWorkspace {
-    pub hidden_batch: Vec<f32>,         // [MAX_SPAN_BATCH * hidden]
-    pub normed_batch: Vec<f32>,         // [MAX_SPAN_BATCH * hidden]
-    pub qx_hidden_batch: Vec<QuantActBlock64>, // [MAX_SPAN_BATCH * (hidden / 64)]
-    pub qx_inter_batch: Vec<QuantActBlock64>,  // [MAX_SPAN_BATCH * (max_inter / 64)]
-    pub mixer_out_batch: Vec<f32>,      // [MAX_SPAN_BATCH * hidden]
-    pub moe_accum_batch: Vec<f32>,      // [MAX_SPAN_BATCH * hidden]
-    pub qkv_scratch: Vec<f32>,          // [MAX_SPAN_BATCH * 12288]
-    pub gdn_z_scratch: Vec<f32>,        // [MAX_SPAN_BATCH * 4096]
-    pub gdn_y_scratch: Vec<f32>,        // [MAX_SPAN_BATCH * 4096]
-    pub qsa_q_scratch: Vec<f32>,        // [MAX_SPAN_BATCH * 8192] (Q + Attn Gate)
-    pub qsa_iqk_scratch: Vec<f32>,      // [MAX_SPAN_BATCH * 640] (unified index_qk_proj)
-    pub qsa_k_scratch: Vec<f32>,        // [MAX_SPAN_BATCH * 512]
-    pub qsa_v_scratch: Vec<f32>,        // [MAX_SPAN_BATCH * 512]
-    pub qsa_iq_scratch: Vec<f32>,       // [MAX_SPAN_BATCH * 512] (4 indexer Q heads * 128)
-    pub qsa_ik_scratch: Vec<f32>,       // [MAX_SPAN_BATCH * 128]
-    pub router_logits_batch: Vec<f32>,  // [MAX_SPAN_BATCH * num_experts]
-    pub expert_gu_scratch: Vec<f32>,    // [MAX_SPAN_BATCH * (moe_inter * 2)]
-    pub expert_act_scratch: Vec<f32>,   // [MAX_SPAN_BATCH * moe_inter]
-    pub expert_down_scratch: Vec<f32>,  // [MAX_SPAN_BATCH * hidden]
-    pub expert_parallel_out: Vec<f32>,  // [MAX_SPAN_BATCH * 9 * hidden] (per-worker fused dynamic MoE accum, up to batch=32 * (8 routed + 1 shared))
-    pub ple_batch: Vec<f32>,            // [MAX_SPAN_BATCH * hidden]
-    pub ple_key_scratch: Vec<f32>,      // [MAX_SPAN_BATCH * 4 * hidden]
-    pub ple_val_scratch: Vec<f32>,      // [MAX_SPAN_BATCH * hidden]
-    pub hc_streams_batch: Vec<f32>,     // [MAX_SPAN_BATCH * 4 * hidden]
-    pub hc_normed_batch: Vec<f32>,      // [MAX_SPAN_BATCH * 4 * hidden]
-    pub hc_mix_weights_batch: Vec<f32>, // [MAX_SPAN_BATCH * 4 * hidden]
-    pub hc_lowrank_batch: Vec<f32>,     // [MAX_SPAN_BATCH * 256]
-    pub qx_hc_batch: Vec<QuantActBlock64>,      // [MAX_SPAN_BATCH * (4 * hidden / 64)]
-    pub qx_lowrank_batch: Vec<QuantActBlock64>, // [MAX_SPAN_BATCH * 4]
+    batch_cap: usize,
+    hidden: usize,
+    moe_inter: usize,
+    num_experts: usize,
+    pub hidden_batch: Vec<f32>,         // [cap * hidden]
+    pub normed_batch: Vec<f32>,         // [cap * hidden]
+    pub qx_hidden_batch: Vec<QuantActBlock64>, // [cap * (hidden / 64)]
+    pub qx_inter_batch: Vec<QuantActBlock64>,  // [cap * (max_inter / 64)]
+    pub mixer_out_batch: Vec<f32>,      // [cap * hidden]
+    pub moe_accum_batch: Vec<f32>,      // [cap * hidden]
+    pub qkv_scratch: Vec<f32>,          // [cap * 12288]
+    pub gdn_z_scratch: Vec<f32>,        // [cap * 4096]
+    pub gdn_y_scratch: Vec<f32>,        // [cap * 4096]
+    pub qsa_q_scratch: Vec<f32>,        // [cap * 8192] (Q + Attn Gate)
+    pub qsa_iqk_scratch: Vec<f32>,      // [cap * 640] (unified index_qk_proj)
+    pub qsa_k_scratch: Vec<f32>,        // [cap * 512]
+    pub qsa_v_scratch: Vec<f32>,        // [cap * 512]
+    pub qsa_iq_scratch: Vec<f32>,       // [cap * 512] (4 indexer Q heads * 128)
+    pub qsa_ik_scratch: Vec<f32>,       // [cap * 128]
+    pub router_logits_batch: Vec<f32>,  // [cap * num_experts]
+    pub expert_gu_scratch: Vec<f32>,    // [cap * (moe_inter * 2)]
+    pub expert_act_scratch: Vec<f32>,   // [cap * moe_inter]
+    pub expert_down_scratch: Vec<f32>,  // [cap * hidden]
+    pub expert_parallel_out: Vec<f32>,  // [cap * 9 * hidden] (per-worker fused dynamic MoE accum)
+    pub ple_batch: Vec<f32>,            // [cap * hidden]
+    pub ple_key_scratch: Vec<f32>,      // [cap * 4 * hidden]
+    pub ple_val_scratch: Vec<f32>,      // [cap * hidden]
+    pub hc_streams_batch: Vec<f32>,     // [cap * 4 * hidden]
+    pub hc_normed_batch: Vec<f32>,      // [cap * 4 * hidden]
+    pub hc_mix_weights_batch: Vec<f32>, // [cap * 4 * hidden]
+    pub hc_lowrank_batch: Vec<f32>,     // [cap * 256]
+    pub qx_hc_batch: Vec<QuantActBlock64>,      // [cap * (4 * hidden / 64)]
+    pub qx_lowrank_batch: Vec<QuantActBlock64>, // [cap * 4]
+    pub attn_inj_scalars: Vec<[f32; 4]>,        // [cap]
+    pub mlp_inj_scalars: Vec<[f32; 4]>,         // [cap]
+    pub shared_scales: Vec<f32>,                // [cap]
+    pub gdn_a_batch: Vec<f32>,                  // [cap * 32]
+    pub gdn_b_batch: Vec<f32>,                  // [cap * 32]
+    pub tok_moe_slots: Vec<(usize, f32)>,       // [cap * 8]
+    pub tok_moe_counts: Vec<u8>,                // [cap]
     /// Inverted expert buckets: `buckets[expert_id]` stores `(token_slot_in_span, routing_weight)`
     pub expert_buckets: Vec<Vec<(usize, f32)>>,
 }
 
 impl AlignedExecutionWorkspace {
     pub fn new(hidden: usize, moe_inter: usize, num_experts: usize) -> Self {
+        let cap = INIT_SPAN_BATCH;
         let h_blks = (hidden + 63) / 64;
         let i_blks = (4096usize + 63) / 64;
         let hc_blks = (4 * hidden + 63) / 64;
         let mut expert_buckets = Vec::with_capacity(num_experts);
         for _ in 0..num_experts {
-            expert_buckets.push(Vec::with_capacity(MAX_SPAN_BATCH));
+            expert_buckets.push(Vec::with_capacity(cap));
         }
 
         Self {
-            hidden_batch: vec![0.0; MAX_SPAN_BATCH * hidden],
-            normed_batch: vec![0.0; MAX_SPAN_BATCH * hidden],
-            qx_hidden_batch: vec![QuantActBlock64::default(); MAX_SPAN_BATCH * h_blks],
-            qx_inter_batch: vec![QuantActBlock64::default(); MAX_SPAN_BATCH * i_blks],
-            mixer_out_batch: vec![0.0; MAX_SPAN_BATCH * hidden],
-            moe_accum_batch: vec![0.0; MAX_SPAN_BATCH * hidden],
-            qkv_scratch: vec![0.0; MAX_SPAN_BATCH * 12288],
-            gdn_z_scratch: vec![0.0; MAX_SPAN_BATCH * 4096],
-            gdn_y_scratch: vec![0.0; MAX_SPAN_BATCH * 4096],
-            qsa_q_scratch: vec![0.0; MAX_SPAN_BATCH * 8192],
-            qsa_iqk_scratch: vec![0.0; MAX_SPAN_BATCH * 640],
-            qsa_k_scratch: vec![0.0; MAX_SPAN_BATCH * 512],
-            qsa_v_scratch: vec![0.0; MAX_SPAN_BATCH * 512],
-            qsa_iq_scratch: vec![0.0; MAX_SPAN_BATCH * 512],
-            qsa_ik_scratch: vec![0.0; MAX_SPAN_BATCH * 128],
-            router_logits_batch: vec![0.0; MAX_SPAN_BATCH * num_experts],
-            expert_gu_scratch: vec![0.0; MAX_SPAN_BATCH * moe_inter * 2],
-            expert_act_scratch: vec![0.0; MAX_SPAN_BATCH * moe_inter],
-            expert_down_scratch: vec![0.0; MAX_SPAN_BATCH * hidden],
-            expert_parallel_out: vec![0.0; MAX_SPAN_BATCH * 9 * hidden],
-            ple_batch: vec![0.0; MAX_SPAN_BATCH * hidden],
-            ple_key_scratch: vec![0.0; MAX_SPAN_BATCH * 4 * hidden],
-            ple_val_scratch: vec![0.0; MAX_SPAN_BATCH * hidden],
-            hc_streams_batch: vec![0.0; MAX_SPAN_BATCH * 4 * hidden],
-            hc_normed_batch: vec![0.0; MAX_SPAN_BATCH * 4 * hidden],
-            hc_mix_weights_batch: vec![0.0; MAX_SPAN_BATCH * 4 * hidden],
-            hc_lowrank_batch: vec![0.0; MAX_SPAN_BATCH * 256],
-            qx_hc_batch: vec![QuantActBlock64::default(); MAX_SPAN_BATCH * hc_blks],
-            qx_lowrank_batch: vec![QuantActBlock64::default(); MAX_SPAN_BATCH * 4],
+            batch_cap: cap,
+            hidden,
+            moe_inter,
+            num_experts,
+            hidden_batch: vec![0.0; cap * hidden],
+            normed_batch: vec![0.0; cap * hidden],
+            qx_hidden_batch: vec![QuantActBlock64::default(); cap * h_blks],
+            qx_inter_batch: vec![QuantActBlock64::default(); cap * i_blks],
+            mixer_out_batch: vec![0.0; cap * hidden],
+            moe_accum_batch: vec![0.0; cap * hidden],
+            qkv_scratch: vec![0.0; cap * 12288],
+            gdn_z_scratch: vec![0.0; cap * 4096],
+            gdn_y_scratch: vec![0.0; cap * 4096],
+            qsa_q_scratch: vec![0.0; cap * 8192],
+            qsa_iqk_scratch: vec![0.0; cap * 640],
+            qsa_k_scratch: vec![0.0; cap * 512],
+            qsa_v_scratch: vec![0.0; cap * 512],
+            qsa_iq_scratch: vec![0.0; cap * 512],
+            qsa_ik_scratch: vec![0.0; cap * 128],
+            router_logits_batch: vec![0.0; cap * num_experts],
+            expert_gu_scratch: vec![0.0; cap * moe_inter * 2],
+            expert_act_scratch: vec![0.0; cap * moe_inter],
+            expert_down_scratch: vec![0.0; cap * hidden],
+            expert_parallel_out: vec![0.0; cap * 9 * hidden],
+            ple_batch: vec![0.0; cap * hidden],
+            ple_key_scratch: vec![0.0; cap * 4 * hidden],
+            ple_val_scratch: vec![0.0; cap * hidden],
+            hc_streams_batch: vec![0.0; cap * 4 * hidden],
+            hc_normed_batch: vec![0.0; cap * 4 * hidden],
+            hc_mix_weights_batch: vec![0.0; cap * 4 * hidden],
+            hc_lowrank_batch: vec![0.0; cap * 256],
+            qx_hc_batch: vec![QuantActBlock64::default(); cap * hc_blks],
+            qx_lowrank_batch: vec![QuantActBlock64::default(); cap * 4],
+            attn_inj_scalars: vec![[1.0f32; 4]; cap],
+            mlp_inj_scalars: vec![[1.0f32; 4]; cap],
+            shared_scales: vec![1.0f32; cap],
+            gdn_a_batch: vec![0.0f32; cap * 32],
+            gdn_b_batch: vec![0.0f32; cap * 32],
+            tok_moe_slots: vec![(0usize, 0.0f32); cap * 8],
+            tok_moe_counts: vec![0u8; cap],
             expert_buckets,
         }
+    }
+
+    pub fn ensure_batch_capacity(&mut self, batch: usize) {
+        if batch <= self.batch_cap {
+            return;
+        }
+        let new_cap = batch.next_power_of_two().min(MAX_SPAN_BATCH).max(batch);
+        let hidden = self.hidden;
+        let moe_inter = self.moe_inter;
+        let num_experts = self.num_experts;
+        let h_blks = (hidden + 63) / 64;
+        let i_blks = (4096usize + 63) / 64;
+        let hc_blks = (4 * hidden + 63) / 64;
+        self.hidden_batch.resize(new_cap * hidden, 0.0);
+        self.normed_batch.resize(new_cap * hidden, 0.0);
+        self.qx_hidden_batch
+            .resize(new_cap * h_blks, QuantActBlock64::default());
+        self.qx_inter_batch
+            .resize(new_cap * i_blks, QuantActBlock64::default());
+        self.mixer_out_batch.resize(new_cap * hidden, 0.0);
+        self.moe_accum_batch.resize(new_cap * hidden, 0.0);
+        self.qkv_scratch.resize(new_cap * 12288, 0.0);
+        self.gdn_z_scratch.resize(new_cap * 4096, 0.0);
+        self.gdn_y_scratch.resize(new_cap * 4096, 0.0);
+        self.qsa_q_scratch.resize(new_cap * 8192, 0.0);
+        self.qsa_iqk_scratch.resize(new_cap * 640, 0.0);
+        self.qsa_k_scratch.resize(new_cap * 512, 0.0);
+        self.qsa_v_scratch.resize(new_cap * 512, 0.0);
+        self.qsa_iq_scratch.resize(new_cap * 512, 0.0);
+        self.qsa_ik_scratch.resize(new_cap * 128, 0.0);
+        self.router_logits_batch.resize(new_cap * num_experts, 0.0);
+        self.expert_gu_scratch.resize(new_cap * moe_inter * 2, 0.0);
+        self.expert_act_scratch.resize(new_cap * moe_inter, 0.0);
+        self.expert_down_scratch.resize(new_cap * hidden, 0.0);
+        self.expert_parallel_out.resize(new_cap * 9 * hidden, 0.0);
+        self.ple_batch.resize(new_cap * hidden, 0.0);
+        self.ple_key_scratch.resize(new_cap * 4 * hidden, 0.0);
+        self.ple_val_scratch.resize(new_cap * hidden, 0.0);
+        self.hc_streams_batch.resize(new_cap * 4 * hidden, 0.0);
+        self.hc_normed_batch.resize(new_cap * 4 * hidden, 0.0);
+        self.hc_mix_weights_batch.resize(new_cap * 4 * hidden, 0.0);
+        self.hc_lowrank_batch.resize(new_cap * 256, 0.0);
+        self.qx_hc_batch
+            .resize(new_cap * hc_blks, QuantActBlock64::default());
+        self.qx_lowrank_batch
+            .resize(new_cap * 4, QuantActBlock64::default());
+        self.attn_inj_scalars.resize(new_cap, [1.0f32; 4]);
+        self.mlp_inj_scalars.resize(new_cap, [1.0f32; 4]);
+        self.shared_scales.resize(new_cap, 1.0f32);
+        self.gdn_a_batch.resize(new_cap * 32, 0.0);
+        self.gdn_b_batch.resize(new_cap * 32, 0.0);
+        self.tok_moe_slots.resize(new_cap * 8, (0usize, 0.0f32));
+        self.tok_moe_counts.resize(new_cap, 0u8);
+        for b in &mut self.expert_buckets {
+            if b.capacity() < new_cap {
+                b.reserve(new_cap - b.len());
+            }
+        }
+        self.batch_cap = new_cap;
     }
 
     #[inline]
