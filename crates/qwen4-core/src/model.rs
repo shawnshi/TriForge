@@ -8285,7 +8285,13 @@ impl Qwen4BareMetalEngine {
 
         // 1. 查询 RadixPrefixCache 恢复已缓存的最长 32-Token 对齐前缀快照，并在请求前按需回收冷 mmap 页
         self.reset_sequence_state();
-        self.maybe_trim_cold_working_set(resolve_trim_avail_gib(0.65));
+        let base_trim_gib = resolve_trim_avail_gib(0.65);
+        let prefill_trim_gib = if prompt_ids.len() >= 2048 {
+            base_trim_gib.max(1.25)
+        } else {
+            base_trim_gib
+        };
+        self.maybe_trim_cold_working_set(prefill_trim_gib);
         let engram_hits_start = self.engram.as_ref().map(|e| e.cache_hits).unwrap_or(0);
         let engram_reads_start = self.engram.as_ref().map(|e| e.nvme_fetches).unwrap_or(0);
         let rocm_dispatches_start = self.rocm_kernel_dispatches;
@@ -8329,6 +8335,9 @@ impl Qwen4BareMetalEngine {
         let final_aligned_pos = ((prompt_ids.len().saturating_sub(1)) / 32) * 32;
         let t_prefill = Instant::now();
         while cursor < prompt_ids.len() {
+            if cursor > 0 {
+                self.maybe_trim_cold_working_set(base_trim_gib);
+            }
             let mut span_end = (cursor + MAX_SPAN_BATCH).min(prompt_ids.len());
             if cursor < final_aligned_pos && span_end > final_aligned_pos {
                 span_end = final_aligned_pos;
@@ -8392,7 +8401,15 @@ impl Qwen4BareMetalEngine {
             }
 
             // 仅在最后一个 32-Token 对齐边界写入 RadixPrefixCache（避免长 Prefill 每 32 tok 克隆 33 MiB 快照）
-            if span_end >= 32
+            let allow_snapshot = if prompt_ids.len() >= 4096 {
+                query_memory_telemetry()
+                    .map(|m| (m.available_ram_bytes as f64) / (1024.0 * 1024.0 * 1024.0) >= 1.25)
+                    .unwrap_or(false)
+            } else {
+                true
+            };
+            if allow_snapshot
+                && span_end >= 32
                 && span_end % 32 == 0
                 && span_end < prompt_ids.len()
                 && span_end == final_aligned_pos
