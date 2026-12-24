@@ -1754,19 +1754,14 @@ fn handle_chat_completion(
         .reasoning_effort
         .as_deref()
         .or(req.chat_template_kwargs.reasoning_effort.as_deref());
-    let effort = if explicit_think_false {
-        ReasoningEffort::Off
-    } else if let Some(s) = explicit_effort_str {
-        if s.eq_ignore_ascii_case("auto") {
-            resolve_auto_effort_for_main(combined_user_text, has_images)
-        } else {
-            ReasoningEffort::parse(s).unwrap_or(default_effort)
-        }
-    } else if explicit_think_true {
-        default_effort
-    } else {
-        resolve_auto_effort_for_main(combined_user_text, has_images)
-    };
+    let effort = resolve_request_effort(
+        default_effort,
+        explicit_think_true,
+        explicit_think_false,
+        explicit_effort_str,
+        combined_user_text,
+        has_images,
+    );
     let preserve_thinking = req.chat_template_kwargs.preserve_thinking.unwrap_or(true);
 
     let explicit_target = header_silicon_target.or(req.silicon_target.as_deref());
@@ -2485,6 +2480,35 @@ fn write_json_with_route(
 /// - 显式开启 -> 保留思考链；
 /// - 未显式指定时，独立以 `ReasoningEffort::Low` 为基线评估纯内容复杂度（避免被全局默认 `High=55` 掩盖），
 ///   仅当出现多类代码/推理关键词、长上下文或图像时自动开启思考链，简单问答默认直出提速。
+fn resolve_request_effort(
+    default_effort: ReasoningEffort,
+    explicit_think_true: bool,
+    explicit_think_false: bool,
+    explicit_effort_str: Option<&str>,
+    prompt_text: &str,
+    has_images: bool,
+) -> ReasoningEffort {
+    if explicit_think_false {
+        ReasoningEffort::Off
+    } else if let Some(s) = explicit_effort_str {
+        if s.eq_ignore_ascii_case("auto") {
+            resolve_auto_effort_for_main(prompt_text, has_images)
+        } else {
+            ReasoningEffort::parse(s).unwrap_or(default_effort)
+        }
+    } else if explicit_think_true {
+        if default_effort == ReasoningEffort::Off {
+            ReasoningEffort::High
+        } else {
+            default_effort
+        }
+    } else if default_effort == ReasoningEffort::Off {
+        ReasoningEffort::Off
+    } else {
+        resolve_auto_effort_for_main(prompt_text, has_images)
+    }
+}
+
 fn resolve_auto_effort_for_main(prompt_text: &str, has_images: bool) -> ReasoningEffort {
     let content_score = qwen4_core::npu_router::compute_prompt_complexity_score(
         prompt_text,
@@ -2696,6 +2720,43 @@ mod tests {
         assert_eq!(
             resolve_auto_effort_for_main("描述这张图", true),
             ReasoningEffort::High
+        );
+    }
+
+    #[test]
+    fn test_resolve_request_effort_respects_cli_off_and_overrides() {
+        let complex = "请推导并重构这段并发算法架构，给出严格 proof。";
+        // CLI --effort off must hold for unannotated requests regardless of prompt complexity.
+        assert_eq!(
+            resolve_request_effort(ReasoningEffort::Off, false, false, None, complex, false),
+            ReasoningEffort::Off
+        );
+        // Explicit enable_thinking=true overrides CLI --effort off to High.
+        assert_eq!(
+            resolve_request_effort(ReasoningEffort::Off, true, false, None, complex, false),
+            ReasoningEffort::High
+        );
+        // Explicit reasoning_effort="auto" triggers complexity grading even when CLI is off.
+        assert_eq!(
+            resolve_request_effort(
+                ReasoningEffort::Off,
+                false,
+                false,
+                Some("auto"),
+                complex,
+                false
+            ),
+            ReasoningEffort::High
+        );
+        // CLI --effort high preserves auto-grading (simple prompt -> Off).
+        assert_eq!(
+            resolve_request_effort(ReasoningEffort::High, false, false, None, "你好，你是谁？", false),
+            ReasoningEffort::Off
+        );
+        // Explicit enable_thinking=false always forces Off.
+        assert_eq!(
+            resolve_request_effort(ReasoningEffort::High, false, true, None, complex, false),
+            ReasoningEffort::Off
         );
     }
 }
