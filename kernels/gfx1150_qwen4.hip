@@ -808,19 +808,15 @@ void qwen4_nf4_wmma_prefill_gfx1150(
     }
 }
 
-DEVICE_INLINE int8_t q4_nibble_to_i8(uint32_t n) {
-    return (n == 15U) ? static_cast<int8_t>(0) : static_cast<int8_t>((static_cast<int32_t>(n) - 7) * 18);
-}
-
-DEVICE_INLINE int32_t unpack_q4_u16_to_i8x4(uint32_t two_bytes) {
-    const int8_t b0 = q4_nibble_to_i8((two_bytes >> 4) & 0x0fU);
-    const int8_t b1 = q4_nibble_to_i8(two_bytes & 0x0fU);
-    const int8_t b2 = q4_nibble_to_i8((two_bytes >> 12) & 0x0fU);
-    const int8_t b3 = q4_nibble_to_i8((two_bytes >> 8) & 0x0fU);
+DEVICE_INLINE int32_t unpack_q4_u16_to_i8x4_lut(uint32_t two_bytes, const int8_t* lut) {
+    const int8_t b0 = lut[(two_bytes >> 4) & 0x0fU];
+    const int8_t b1 = lut[two_bytes & 0x0fU];
+    const int8_t b2 = lut[(two_bytes >> 12) & 0x0fU];
+    const int8_t b3 = lut[(two_bytes >> 8) & 0x0fU];
     return pack_i8x4(b0, b1, b2, b3);
 }
 
-// Kernel 7B: Native WMMA CompactQ4Matrix Prefill (M=64xN=64, double-buffered LDS, coalesced panel loads, arithmetic Q4 unpack)
+// Kernel 7B: Native WMMA CompactQ4Matrix Prefill (M=64xN=64, double-buffered bank-conflict-free LDS, branchless Q4 LUT unpack)
 // Launch: gridDim = (ceil(out_rows/64), ceil(batch_size/64), 1), blockDim = (128, 1, 1)
 KERNEL_API __launch_bounds__(128)
 void qwen4_q4_dense_wmma_prefill_gfx1150(
@@ -859,10 +855,16 @@ void qwen4_q4_dense_wmma_prefill_gfx1150(
         ? reinterpret_cast<const uint16_t*>(panel_data + static_cast<size_t>(p_idx) * panel_bytes)
         : reinterpret_cast<const uint16_t*>(panel_data);
 
-    // Double-buffered LDS: A = 8 KiB, scales = 512 B, B = 4 KiB (12.5 KiB total << 128 KiB/WGP)
-    __shared__ int32_t  s_a_i32[2][64][16];
+    // Double-buffered bank-conflict-free LDS (+1 stride padding) + branchless Q4 LUT
+    __shared__ int8_t   s_q4_lut[16];
+    __shared__ int32_t  s_a_i32[2][64][17];
     __shared__ float    s_a_sc[2][64];
-    __shared__ uint32_t s_b_u32[2][4][16][8];
+    __shared__ uint32_t s_b_u32[2][4][16][9];
+
+    if (tid < 16) {
+        s_q4_lut[tid] = (tid == 15U) ? static_cast<int8_t>(0)
+                                     : static_cast<int8_t>((static_cast<int32_t>(tid) - 7) * 18);
+    }
 
     const uint32_t load_tm0 = tid >> 2;          // 0..31
     const uint32_t load_tm1 = load_tm0 + 32;     // 32..63
@@ -967,10 +969,10 @@ void qwen4_q4_dense_wmma_prefill_gfx1150(
             const uint32_t w0 = s_b_u32[cur][wave_id][lane16][ks * 2 + 0];
             const uint32_t w1 = s_b_u32[cur][wave_id][lane16][ks * 2 + 1];
             i32x4_t b_frag = {
-                unpack_q4_u16_to_i8x4(w0 & 0xffffU),
-                unpack_q4_u16_to_i8x4(w0 >> 16),
-                unpack_q4_u16_to_i8x4(w1 & 0xffffU),
-                unpack_q4_u16_to_i8x4(w1 >> 16)
+                unpack_q4_u16_to_i8x4_lut(w0 & 0xffffU, s_q4_lut),
+                unpack_q4_u16_to_i8x4_lut(w0 >> 16, s_q4_lut),
+                unpack_q4_u16_to_i8x4_lut(w1 & 0xffffU, s_q4_lut),
+                unpack_q4_u16_to_i8x4_lut(w1 >> 16, s_q4_lut)
             };
 
             i32x4_t a0_frag = {

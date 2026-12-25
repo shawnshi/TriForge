@@ -87,6 +87,7 @@ impl Zen5SpinPool {
             };
             let h = thread::Builder::new()
                 .name(format!("zen5-simd-{worker_idx}"))
+                .stack_size(4 * 1024 * 1024)
                 .spawn(move || {
                     if let Some(mask) = worker_mask {
                         let _ = pin_current_thread_to_mask(mask);

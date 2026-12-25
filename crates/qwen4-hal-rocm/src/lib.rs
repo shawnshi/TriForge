@@ -20,8 +20,11 @@ pub type HipFunction = *mut c_void;
 pub const HIP_SUCCESS: HipError = 0;
 pub const HIP_HOST_MALLOC_MAPPED: c_uint = 0x02;
 pub const HIP_HOST_MALLOC_COHERENT: c_uint = 0x04;
+pub const HIP_HOST_MALLOC_NONCOHERENT: c_uint = 0x2000_0000;
 pub const HIP_HOST_REGISTER_MAPPED: c_uint = 0x02;
 pub const HIP_STREAM_NON_BLOCKING: c_uint = 0x01;
+const HIP_MEMCPY_HOST_TO_DEVICE: c_int = 1;
+const HIP_MEMCPY_DEVICE_TO_HOST: c_int = 2;
 
 #[derive(Debug, Clone)]
 pub struct RocmDeviceIdentity {
@@ -54,6 +57,17 @@ type FnHipDeviceGetAttribute = unsafe extern "C" fn(pi: *mut c_int, attr: c_int,
 type FnHipGetDeviceProperties = unsafe extern "C" fn(prop: *mut HipDevicePropMinimal, device: c_int) -> HipError;
 type FnHipHostMalloc = unsafe extern "C" fn(ptr: *mut *mut c_void, size: usize, flags: c_uint) -> HipError;
 type FnHipHostFree = unsafe extern "C" fn(ptr: *mut c_void) -> HipError;
+type FnHipMalloc = unsafe extern "C" fn(ptr: *mut *mut c_void, size: usize) -> HipError;
+type FnHipFree = unsafe extern "C" fn(ptr: *mut c_void) -> HipError;
+type FnHipMemcpy =
+    unsafe extern "C" fn(dst: *mut c_void, src: *const c_void, size: usize, kind: c_int) -> HipError;
+type FnHipMemcpyAsync = unsafe extern "C" fn(
+    dst: *mut c_void,
+    src: *const c_void,
+    size: usize,
+    kind: c_int,
+    stream: HipStream,
+) -> HipError;
 type FnHipHostRegister = unsafe extern "C" fn(host_ptr: *mut c_void, size: usize, flags: c_uint) -> HipError;
 type FnHipHostUnregister = unsafe extern "C" fn(host_ptr: *mut c_void) -> HipError;
 type FnHipHostGetDevicePointer =
@@ -94,6 +108,10 @@ pub struct RocmDriverContext {
     pub fn_q4_dense_wmma_prefill: Option<HipFunction>,
     hip_host_malloc: FnHipHostMalloc,
     hip_host_free: FnHipHostFree,
+    hip_malloc: FnHipMalloc,
+    hip_free: FnHipFree,
+    hip_memcpy: FnHipMemcpy,
+    hip_memcpy_async: Option<FnHipMemcpyAsync>,
     hip_host_register: FnHipHostRegister,
     hip_host_unregister: FnHipHostUnregister,
     hip_host_get_device_ptr: FnHipHostGetDevicePointer,
@@ -226,6 +244,11 @@ impl RocmDriverContext {
 
             let hip_host_malloc: FnHipHostMalloc = sym(loaded_mod, b"hipHostMalloc\0")?;
             let hip_host_free: FnHipHostFree = sym(loaded_mod, b"hipHostFree\0")?;
+            let hip_malloc: FnHipMalloc = sym(loaded_mod, b"hipMalloc\0")?;
+            let hip_free: FnHipFree = sym(loaded_mod, b"hipFree\0")?;
+            let hip_memcpy: FnHipMemcpy = sym(loaded_mod, b"hipMemcpy\0")?;
+            let hip_memcpy_async: Option<FnHipMemcpyAsync> =
+                sym(loaded_mod, b"hipMemcpyAsync\0").ok();
             let hip_host_register: FnHipHostRegister = sym(loaded_mod, b"hipHostRegister\0")?;
             let hip_host_unregister: FnHipHostUnregister = sym(loaded_mod, b"hipHostUnregister\0")?;
             let hip_host_get_device_ptr: FnHipHostGetDevicePointer = sym(loaded_mod, b"hipHostGetDevicePointer\0")?;
@@ -303,6 +326,10 @@ impl RocmDriverContext {
                 fn_q4_dense_wmma_prefill: None,
                 hip_host_malloc,
                 hip_host_free,
+                hip_malloc,
+                hip_free,
+                hip_memcpy,
+                hip_memcpy_async,
                 hip_host_register,
                 hip_host_unregister,
                 hip_host_get_device_ptr,
@@ -421,11 +448,48 @@ impl RocmDriverContext {
             aligned_host_ptr: aligned_start as *mut c_void,
             dev_ptr,
             len: slice.len(),
+            is_device_vram: false,
+            hip_free: None,
             hip_host_unregister: self.hip_host_unregister,
         })
     }
 
-    /// 预分配供 WMMA Prefill 异步多算子合批使用的零拷贝相干 UMA 工作区（含多槽独立输出区，单次 sync 收割整组发射）
+    /// 将只读权重张量上传至 Radeon 880M 专用 VRAM (`hipMalloc`, ~78.7 GB/s D2D)，消除相干主机内存 snoop 争抢；
+    /// 若 `hipMalloc` / `hipMemcpy` 失败则自动回退 `register_zero_copy_view`。
+    pub fn upload_vram_view(&self, slice: &[u8]) -> Result<RocmZeroCopyView, String> {
+        if slice.is_empty() {
+            return Err("empty slice cannot be uploaded".into());
+        }
+        let mut dev_ptr: *mut c_void = ptr::null_mut();
+        let rc = unsafe { (self.hip_malloc)(&mut dev_ptr, slice.len()) };
+        if rc != HIP_SUCCESS || dev_ptr.is_null() {
+            return self.register_zero_copy_view(slice);
+        }
+        let rc_cp = unsafe {
+            (self.hip_memcpy)(
+                dev_ptr,
+                slice.as_ptr() as *const c_void,
+                slice.len(),
+                HIP_MEMCPY_HOST_TO_DEVICE,
+            )
+        };
+        if rc_cp != HIP_SUCCESS {
+            unsafe {
+                let _ = (self.hip_free)(dev_ptr);
+            }
+            return self.register_zero_copy_view(slice);
+        }
+        Ok(RocmZeroCopyView {
+            aligned_host_ptr: ptr::null_mut(),
+            dev_ptr,
+            len: slice.len(),
+            is_device_vram: true,
+            hip_free: Some(self.hip_free),
+            hip_host_unregister: self.hip_host_unregister,
+        })
+    }
+
+    /// 预分配供 WMMA Prefill 异步多算子合批使用的 VRAM 设备缓冲 + 非相干主机 staging 工作区
     pub fn alloc_prefill_arena(
         &self,
         max_batch: usize,
@@ -439,8 +503,51 @@ impl RocmDriverContext {
 
         let x_i8_off = 0usize;
         let x_sc_off = x_i8_off + x_i8_cap;
-        let y_off = x_sc_off + x_sc_cap;
+        let host_x_bytes = x_sc_off + x_sc_cap;
+        let y_off = host_x_bytes;
         let total = y_off + y_cap;
+
+        let mut dev_vram: *mut c_void = ptr::null_mut();
+        let rc_vram = unsafe { (self.hip_malloc)(&mut dev_vram, total) };
+        if rc_vram == HIP_SUCCESS && !dev_vram.is_null() {
+            let mut host_ptr: *mut c_void = ptr::null_mut();
+            let mut rc_h = unsafe {
+                (self.hip_host_malloc)(
+                    &mut host_ptr,
+                    host_x_bytes,
+                    HIP_HOST_MALLOC_MAPPED | HIP_HOST_MALLOC_NONCOHERENT,
+                )
+            };
+            if rc_h != HIP_SUCCESS || host_ptr.is_null() {
+                rc_h = unsafe {
+                    (self.hip_host_malloc)(
+                        &mut host_ptr,
+                        host_x_bytes,
+                        HIP_HOST_MALLOC_MAPPED | HIP_HOST_MALLOC_COHERENT,
+                    )
+                };
+            }
+            if rc_h == HIP_SUCCESS && !host_ptr.is_null() {
+                return Ok(RocmPrefillArena {
+                    host_base: host_ptr as *mut u8,
+                    dev_base: dev_vram,
+                    x_i8_off,
+                    x_i8_cap,
+                    x_sc_off,
+                    x_sc_cap,
+                    y_off,
+                    y_cap,
+                    uses_vram: true,
+                    hip_free: Some(self.hip_free),
+                    hip_memcpy: self.hip_memcpy,
+                    hip_memcpy_async: self.hip_memcpy_async,
+                    hip_host_free: self.hip_host_free,
+                });
+            }
+            unsafe {
+                let _ = (self.hip_free)(dev_vram);
+            }
+        }
 
         let (host_base, dev_base) = self.alloc_zero_copy_buffer(total)?;
         Ok(RocmPrefillArena {
@@ -452,11 +559,16 @@ impl RocmDriverContext {
             x_sc_cap,
             y_off,
             y_cap,
+            uses_vram: false,
+            hip_free: None,
+            hip_memcpy: self.hip_memcpy,
+            hip_memcpy_async: self.hip_memcpy_async,
             hip_host_free: self.hip_host_free,
         })
     }
 
-    /// 将 `batch * in_cols` FP32 激活按 64 维分块量化为有符号 `i8` 并直接写入 `RocmPrefillArena`
+    /// 将 `batch * in_cols` FP32 激活按 64 维分块量化为有符号 `i8` 并写入 `RocmPrefillArena`
+    /// （VRAM 模式下经 `hipMemcpyAsync` 冲刷至专用显存）
     pub fn stage_wmma_activations(
         &self,
         arena: &mut RocmPrefillArena,
@@ -467,13 +579,56 @@ impl RocmDriverContext {
         let nblk = in_cols / 64;
         let xi_bytes = batch_size * in_cols;
         let sc_floats = batch_size * nblk;
-        if xi_bytes > arena.x_i8_cap || sc_floats * 4 > arena.x_sc_cap {
+        let sc_bytes = sc_floats * 4;
+        if xi_bytes > arena.x_i8_cap || sc_bytes > arena.x_sc_cap {
             return Err("WMMA 激活尺寸超出 RocmPrefillArena 容量".into());
         }
         unsafe {
             let x_dst = std::slice::from_raw_parts_mut(arena.host_base.add(arena.x_i8_off) as *mut i8, xi_bytes);
             let s_dst = std::slice::from_raw_parts_mut(arena.host_base.add(arena.x_sc_off) as *mut f32, sc_floats);
             quantize_batch_f32_to_i8_block64(&x_f32_batch[..xi_bytes], x_dst, s_dst);
+
+            if arena.uses_vram {
+                let db = arena.dev_base as *mut u8;
+                let rc1 = if let Some(mcpy_a) = arena.hip_memcpy_async {
+                    mcpy_a(
+                        db.add(arena.x_i8_off) as *mut c_void,
+                        arena.host_base.add(arena.x_i8_off) as *const c_void,
+                        xi_bytes,
+                        HIP_MEMCPY_HOST_TO_DEVICE,
+                        self.stream,
+                    )
+                } else {
+                    (arena.hip_memcpy)(
+                        db.add(arena.x_i8_off) as *mut c_void,
+                        arena.host_base.add(arena.x_i8_off) as *const c_void,
+                        xi_bytes,
+                        HIP_MEMCPY_HOST_TO_DEVICE,
+                    )
+                };
+                if rc1 != HIP_SUCCESS {
+                    return Err(format!("hipMemcpyAsync(x_i8 H2D) 失败 (code={rc1})"));
+                }
+                let rc2 = if let Some(mcpy_a) = arena.hip_memcpy_async {
+                    mcpy_a(
+                        db.add(arena.x_sc_off) as *mut c_void,
+                        arena.host_base.add(arena.x_sc_off) as *const c_void,
+                        sc_bytes,
+                        HIP_MEMCPY_HOST_TO_DEVICE,
+                        self.stream,
+                    )
+                } else {
+                    (arena.hip_memcpy)(
+                        db.add(arena.x_sc_off) as *mut c_void,
+                        arena.host_base.add(arena.x_sc_off) as *const c_void,
+                        sc_bytes,
+                        HIP_MEMCPY_HOST_TO_DEVICE,
+                    )
+                };
+                if rc2 != HIP_SUCCESS {
+                    return Err(format!("hipMemcpyAsync(x_sc H2D) 失败 (code={rc2})"));
+                }
+            }
         }
         Ok(())
     }
@@ -1437,11 +1592,13 @@ fn bf16_to_f32(b: u16) -> f32 {
     f32::from_bits((b as u32) << 16)
 }
 
-/// RAII 零拷贝主机内存注册视图（基于 `hipHostRegister(MAPPED)`，无拷贝直通 Radeon 880M）
+/// RAII 设备视图（优先 `hipMalloc` 专用 VRAM，回退 `hipHostRegister(MAPPED)`）
 pub struct RocmZeroCopyView {
     aligned_host_ptr: *mut c_void,
     pub dev_ptr: *mut c_void,
     pub len: usize,
+    pub is_device_vram: bool,
+    hip_free: Option<FnHipFree>,
     hip_host_unregister: FnHipHostUnregister,
 }
 
@@ -1450,15 +1607,25 @@ unsafe impl Sync for RocmZeroCopyView {}
 
 impl Drop for RocmZeroCopyView {
     fn drop(&mut self) {
-        if !self.aligned_host_ptr.is_null() {
+        if self.is_device_vram {
+            if let Some(hf) = self.hip_free {
+                if !self.dev_ptr.is_null() {
+                    unsafe {
+                        let _ = hf(self.dev_ptr);
+                    }
+                    self.dev_ptr = ptr::null_mut();
+                }
+            }
+        } else if !self.aligned_host_ptr.is_null() {
             unsafe {
                 let _ = (self.hip_host_unregister)(self.aligned_host_ptr);
             }
+            self.aligned_host_ptr = ptr::null_mut();
         }
     }
 }
 
-/// 供长文本 Prefill 异步多算子合批使用的零拷贝相干 UMA 工作区
+/// 供长文本 Prefill 异步多算子合批使用的 VRAM 设备缓冲 + 非相干主机 staging 工作区
 pub struct RocmPrefillArena {
     host_base: *mut u8,
     dev_base: *mut c_void,
@@ -1468,6 +1635,10 @@ pub struct RocmPrefillArena {
     x_sc_cap: usize,
     y_off: usize,
     pub y_cap: usize,
+    pub uses_vram: bool,
+    hip_free: Option<FnHipFree>,
+    hip_memcpy: FnHipMemcpy,
+    hip_memcpy_async: Option<FnHipMemcpyAsync>,
     hip_host_free: FnHipHostFree,
 }
 
@@ -1479,11 +1650,24 @@ impl RocmPrefillArena {
             return Err("read_y_slot 越界".into());
         }
         unsafe {
-            ptr::copy_nonoverlapping(
-                self.host_base.add(self.y_off + y_slot_off) as *const f32,
-                out.as_mut_ptr(),
-                out.len(),
-            );
+            if self.uses_vram {
+                let src = (self.dev_base as *mut u8).add(self.y_off + y_slot_off) as *const c_void;
+                let rc = (self.hip_memcpy)(
+                    out.as_mut_ptr() as *mut c_void,
+                    src,
+                    bytes,
+                    HIP_MEMCPY_DEVICE_TO_HOST,
+                );
+                if rc != HIP_SUCCESS {
+                    return Err(format!("hipMemcpy(y_slot D2H) 失败 (code={rc})"));
+                }
+            } else {
+                ptr::copy_nonoverlapping(
+                    self.host_base.add(self.y_off + y_slot_off) as *const f32,
+                    out.as_mut_ptr(),
+                    out.len(),
+                );
+            }
         }
         Ok(())
     }
@@ -1494,10 +1678,21 @@ unsafe impl Sync for RocmPrefillArena {}
 
 impl Drop for RocmPrefillArena {
     fn drop(&mut self) {
+        if self.uses_vram {
+            if let Some(hf) = self.hip_free {
+                if !self.dev_base.is_null() {
+                    unsafe {
+                        let _ = hf(self.dev_base);
+                    }
+                    self.dev_base = ptr::null_mut();
+                }
+            }
+        }
         if !self.host_base.is_null() {
             unsafe {
                 let _ = (self.hip_host_free)(self.host_base as *mut c_void);
             }
+            self.host_base = ptr::null_mut();
         }
     }
 }
@@ -1634,5 +1829,25 @@ mod tests {
                 assert!((rec - x[blk * 64 + i]).abs() < 0.03);
             }
         }
+    }
+
+    #[test]
+    fn test_vram_view_and_prefill_arena_roundtrip() {
+        let Ok(ctx) = RocmDriverContext::try_initialize(0) else {
+            return; // skip cleanly on hosts without ROCm GPU
+        };
+        let payload: Vec<u8> = (0..4096).map(|i| (i & 0xff) as u8).collect();
+        let view = ctx.upload_vram_view(&payload).expect("upload_vram_view failed");
+        assert!(!view.dev_ptr.is_null());
+        assert_eq!(view.len, payload.len());
+        let mut arena = ctx
+            .alloc_prefill_arena(64, 256, 256 * 1024)
+            .expect("alloc_prefill_arena failed");
+        let x: Vec<f32> = (0..(64 * 256)).map(|i| ((i as f32) * 0.01).sin()).collect();
+        ctx.stage_wmma_activations(&mut arena, &x, 64, 256)
+            .expect("stage_wmma_activations failed");
+        ctx.synchronize().expect("synchronize failed");
+        drop(arena);
+        drop(view);
     }
 }

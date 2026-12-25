@@ -1,5 +1,6 @@
 pub mod arena;
 pub mod config;
+pub mod dflash2;
 pub mod engram_nvme;
 pub mod model;
 pub mod npu_router;
@@ -11,11 +12,12 @@ pub use arena::{
     AlignedExecutionWorkspace, ExpertWorkingSetTracker, Int4QsaKvCache, PrefixSnapshot,
     RadixPrefixCache, MAX_SPAN_BATCH,
 };
+pub use dflash2::{DFlash2Config, DFlash2Drafter, DFlash2KvSnapshot};
 pub use config::{LayerKind, Qwen4MoeConfig, Qwen4TextConfig, ReasoningEffort, SamplingParams};
 pub use engram_nvme::AsyncNvmeEngramEngine;
 pub use model::{
     compute_thinking_budget_limit, DecodeTelemetry, HyperBenchmarkReport, Qwen4BareMetalEngine,
-    ThinkingBudgetGuard,
+    SequenceSlotState, ThinkingBudgetGuard,
 };
 pub use npu_router::{
     NpuRoutingPolicy, RouteDecision, SiliconTarget, TriSiliconRouterConfig, TriSiliconScheduler,

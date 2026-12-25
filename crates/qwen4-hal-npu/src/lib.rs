@@ -121,6 +121,28 @@ impl Q4nxModelProfile {
                 supports_audio: false,
                 supports_embeddings: false,
             }
+        } else if lower.contains("dflash") && lower.contains("35b") {
+            Self {
+                flm_tag: tag.to_string(),
+                approx_params_b: 0.45,
+                weights_gib: 0.45,
+                kv_gib_per_8k_fp16: 0.16,
+                xclbin_overlay_gib: 0.35,
+                supports_vision: false,
+                supports_audio: false,
+                supports_embeddings: false,
+            }
+        } else if lower.contains("lowmem") && lower.contains("35b") {
+            Self {
+                flm_tag: tag.to_string(),
+                approx_params_b: 35.0,
+                weights_gib: 6.40,
+                kv_gib_per_8k_fp16: 0.90,
+                xclbin_overlay_gib: 0.70,
+                supports_vision: false,
+                supports_audio: false,
+                supports_embeddings: false,
+            }
         } else if lower.contains("35b") {
             Self {
                 flm_tag: tag.to_string(),
@@ -321,11 +343,269 @@ impl Q4nxMemoryAdmissionGuard {
 }
 
 #[derive(Debug, Clone)]
+pub struct XrtDirectProbe {
+    pub dll_path: String,
+    pub device_index: u32,
+    pub device_opened: bool,
+    pub bo_api_ready: bool,
+}
+
+type FnXrtDeviceOpen = unsafe extern "C" fn(index: std::ffi::c_uint) -> *mut std::ffi::c_void;
+type FnXrtDeviceClose = unsafe extern "C" fn(dhdl: *mut std::ffi::c_void) -> std::ffi::c_int;
+type FnXrtDeviceLoadXclbinFile = unsafe extern "C" fn(
+    dhdl: *mut std::ffi::c_void,
+    path: *const std::ffi::c_char,
+) -> std::ffi::c_int;
+type FnXrtBOAlloc = unsafe extern "C" fn(
+    dhdl: *mut std::ffi::c_void,
+    size: usize,
+    flags: u64,
+    grp: u32,
+) -> *mut std::ffi::c_void;
+type FnXrtBOAllocUserPtr = unsafe extern "C" fn(
+    dhdl: *mut std::ffi::c_void,
+    userptr: *mut std::ffi::c_void,
+    size: usize,
+    flags: u64,
+    grp: u32,
+) -> *mut std::ffi::c_void;
+type FnXrtBOFree = unsafe extern "C" fn(bhdl: *mut std::ffi::c_void) -> std::ffi::c_int;
+type FnXrtBOMap = unsafe extern "C" fn(bhdl: *mut std::ffi::c_void) -> *mut std::ffi::c_void;
+type FnXrtBOSync = unsafe extern "C" fn(
+    bhdl: *mut std::ffi::c_void,
+    dir: std::ffi::c_int,
+    size: usize,
+    offset: usize,
+) -> std::ffi::c_int;
+
+/// Zero-dependency dynamic C-ABI loader for AMD XRT (`xrt_coreutil.dll`) on XDNA 2 NPU.
+/// Provides native device/BO/xclbin plumbing and hardware probing without shelling out to `xrt-smi`.
+pub struct XrtDirectContext {
+    pub dll_path: String,
+    pub device_index: u32,
+    #[cfg(target_os = "windows")]
+    _dll_handle: qwen4_hal_win32::HMODULE,
+    device_handle: *mut std::ffi::c_void,
+    xrt_device_close: FnXrtDeviceClose,
+    xrt_device_load_xclbin_file: FnXrtDeviceLoadXclbinFile,
+    xrt_bo_alloc: FnXrtBOAlloc,
+    xrt_bo_alloc_userptr: FnXrtBOAllocUserPtr,
+    xrt_bo_free: FnXrtBOFree,
+    xrt_bo_map: FnXrtBOMap,
+    xrt_bo_sync: FnXrtBOSync,
+}
+
+unsafe impl Send for XrtDirectContext {}
+
+pub struct XrtBoHandle<'a> {
+    ctx: &'a XrtDirectContext,
+    handle: *mut std::ffi::c_void,
+    size: usize,
+}
+
+impl<'a> XrtBoHandle<'a> {
+    #[inline]
+    pub fn size(&self) -> usize {
+        self.size
+    }
+
+    #[inline]
+    pub fn map_ptr(&self) -> *mut std::ffi::c_void {
+        unsafe { (self.ctx.xrt_bo_map)(self.handle) }
+    }
+
+    pub fn sync_to_device(&self, size: usize, offset: usize) -> Result<(), String> {
+        if offset.saturating_add(size) > self.size {
+            return Err("xrtBOSync(to_device) out of bounds".into());
+        }
+        let rc = unsafe { (self.ctx.xrt_bo_sync)(self.handle, 0, size, offset) };
+        if rc != 0 {
+            return Err(format!("xrtBOSync(XCL_BO_SYNC_BO_TO_DEVICE) failed rc={rc}"));
+        }
+        Ok(())
+    }
+
+    pub fn sync_from_device(&self, size: usize, offset: usize) -> Result<(), String> {
+        if offset.saturating_add(size) > self.size {
+            return Err("xrtBOSync(from_device) out of bounds".into());
+        }
+        let rc = unsafe { (self.ctx.xrt_bo_sync)(self.handle, 1, size, offset) };
+        if rc != 0 {
+            return Err(format!("xrtBOSync(XCL_BO_SYNC_BO_FROM_DEVICE) failed rc={rc}"));
+        }
+        Ok(())
+    }
+}
+
+impl Drop for XrtBoHandle<'_> {
+    fn drop(&mut self) {
+        if !self.handle.is_null() {
+            unsafe {
+                let _ = (self.ctx.xrt_bo_free)(self.handle);
+            }
+            self.handle = std::ptr::null_mut();
+        }
+    }
+}
+
+impl Drop for XrtDirectContext {
+    fn drop(&mut self) {
+        if !self.device_handle.is_null() {
+            unsafe {
+                let _ = (self.xrt_device_close)(self.device_handle);
+            }
+            self.device_handle = std::ptr::null_mut();
+        }
+    }
+}
+
+impl XrtDirectContext {
+    #[cfg(target_os = "windows")]
+    pub fn try_open(device_index: u32) -> Result<Self, String> {
+        use qwen4_hal_win32::{to_wide_null, GetProcAddress, LoadLibraryW, HMODULE};
+
+        let mut candidates: Vec<PathBuf> = Vec::new();
+        if let Ok(explicit) = env::var("TRIFORGE_XRT_DLL") {
+            let trimmed = explicit.trim();
+            if !trimmed.is_empty() {
+                candidates.push(PathBuf::from(trimmed));
+            }
+        }
+        let sys_dir = env::var("SystemRoot")
+            .map(|r| PathBuf::from(r).join("System32"))
+            .unwrap_or_else(|_| PathBuf::from(r"C:\Windows\System32"));
+        candidates.push(sys_dir.join("xrt_coreutil.dll"));
+        candidates.push(PathBuf::from("xrt_coreutil.dll"));
+
+        let mut loaded_mod: HMODULE = std::ptr::null_mut();
+        let mut dll_path = String::new();
+        for cand in candidates {
+            if cand.is_absolute() && !cand.is_file() {
+                continue;
+            }
+            let wide = to_wide_null(&cand);
+            let h = unsafe { LoadLibraryW(wide.as_ptr()) };
+            if !h.is_null() {
+                loaded_mod = h;
+                dll_path = cand.to_string_lossy().into_owned();
+                break;
+            }
+        }
+        if loaded_mod.is_null() {
+            return Err("未找到 xrt_coreutil.dll".into());
+        }
+
+        unsafe fn sym<T: Copy>(h: HMODULE, name_nul: &[u8]) -> Result<T, String> {
+            let raw = GetProcAddress(h, name_nul.as_ptr());
+            if raw.is_null() {
+                let s = String::from_utf8_lossy(&name_nul[..name_nul.len() - 1]);
+                return Err(format!("xrt_coreutil.dll 缺少符号: {s}"));
+            }
+            Ok(std::mem::transmute_copy(&raw))
+        }
+
+        unsafe {
+            let xrt_device_open: FnXrtDeviceOpen = sym(loaded_mod, b"xrtDeviceOpen\0")?;
+            let xrt_device_close: FnXrtDeviceClose = sym(loaded_mod, b"xrtDeviceClose\0")?;
+            let xrt_device_load_xclbin_file: FnXrtDeviceLoadXclbinFile =
+                sym(loaded_mod, b"xrtDeviceLoadXclbinFile\0")?;
+            let xrt_bo_alloc: FnXrtBOAlloc = sym(loaded_mod, b"xrtBOAlloc\0")?;
+            let xrt_bo_alloc_userptr: FnXrtBOAllocUserPtr =
+                sym(loaded_mod, b"xrtBOAllocUserPtr\0")?;
+            let xrt_bo_free: FnXrtBOFree = sym(loaded_mod, b"xrtBOFree\0")?;
+            let xrt_bo_map: FnXrtBOMap = sym(loaded_mod, b"xrtBOMap\0")?;
+            let xrt_bo_sync: FnXrtBOSync = sym(loaded_mod, b"xrtBOSync\0")?;
+
+            let device_handle = xrt_device_open(device_index);
+            if device_handle.is_null() {
+                return Err(format!("xrtDeviceOpen({device_index}) returned NULL"));
+            }
+
+            Ok(Self {
+                dll_path,
+                device_index,
+                _dll_handle: loaded_mod,
+                device_handle,
+                xrt_device_close,
+                xrt_device_load_xclbin_file,
+                xrt_bo_alloc,
+                xrt_bo_alloc_userptr,
+                xrt_bo_free,
+                xrt_bo_map,
+                xrt_bo_sync,
+            })
+        }
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    pub fn try_open(_device_index: u32) -> Result<Self, String> {
+        Err("Direct-XRT xrt_coreutil.dll 仅在 Windows 目标启用".into())
+    }
+
+    pub fn probe_device_0() -> Result<XrtDirectProbe, String> {
+        let ctx = Self::try_open(0)?;
+        Ok(XrtDirectProbe {
+            dll_path: ctx.dll_path.clone(),
+            device_index: 0,
+            device_opened: !ctx.device_handle.is_null(),
+            bo_api_ready: true,
+        })
+    }
+
+    pub fn load_xclbin_file(&self, path: &Path) -> Result<(), String> {
+        let c_path = std::ffi::CString::new(path.to_string_lossy().as_bytes())
+            .map_err(|e| format!("invalid xclbin path: {e}"))?;
+        let rc = unsafe { (self.xrt_device_load_xclbin_file)(self.device_handle, c_path.as_ptr()) };
+        if rc != 0 {
+            return Err(format!("xrtDeviceLoadXclbinFile({}) failed rc={rc}", path.display()));
+        }
+        Ok(())
+    }
+
+    pub fn alloc_bo(&self, size: usize, flags: u64, grp: u32) -> Result<XrtBoHandle<'_>, String> {
+        if size == 0 {
+            return Err("xrtBOAlloc size must be > 0".into());
+        }
+        let h = unsafe { (self.xrt_bo_alloc)(self.device_handle, size, flags, grp) };
+        if h.is_null() {
+            return Err(format!("xrtBOAlloc(size={size}, grp={grp}) returned NULL"));
+        }
+        Ok(XrtBoHandle {
+            ctx: self,
+            handle: h,
+            size,
+        })
+    }
+
+    pub fn alloc_bo_userptr(
+        &self,
+        ptr: *mut std::ffi::c_void,
+        size: usize,
+        flags: u64,
+        grp: u32,
+    ) -> Result<XrtBoHandle<'_>, String> {
+        if ptr.is_null() || size == 0 {
+            return Err("xrtBOAllocUserPtr requires non-null ptr and size > 0".into());
+        }
+        let h = unsafe { (self.xrt_bo_alloc_userptr)(self.device_handle, ptr, size, flags, grp) };
+        if h.is_null() {
+            return Err(format!("xrtBOAllocUserPtr(size={size}, grp={grp}) returned NULL"));
+        }
+        Ok(XrtBoHandle {
+            ctx: self,
+            handle: h,
+            size,
+        })
+    }
+}
+
+#[derive(Debug, Clone)]
 pub struct Xdna2ProbeReport {
     pub npu_device_detected: bool,
     pub npu_device_name: String,
     pub driver_version: Option<String>,
     pub driver_meets_min_32_0_203_311: bool,
+    pub xrt_direct_available: bool,
     pub flm_binary_path: Option<String>,
     pub flm_models_dir: String,
     pub installed_q4nx_models: Vec<String>,
@@ -342,6 +622,7 @@ impl qwen4_json::ToJson for Xdna2ProbeReport {
             "npu_device_name": self.npu_device_name,
             "driver_version": self.driver_version,
             "driver_meets_min_32_0_203_311": self.driver_meets_min_32_0_203_311,
+            "xrt_direct_available": self.xrt_direct_available,
             "flm_binary_path": self.flm_binary_path,
             "flm_models_dir": self.flm_models_dir,
             "installed_q4nx_models": self.installed_q4nx_models,
@@ -422,7 +703,14 @@ pub fn probe_xdna2_environment(flm_port: u16) -> Xdna2ProbeReport {
     let installed_q4nx = list_local_flm_models_fast();
 
     let flm_bin = locate_executable("flm");
-    let (npu_detected, npu_name, drv_ver) = probe_os_npu_driver();
+    let (mut npu_detected, mut npu_name, drv_ver) = probe_os_npu_driver();
+    let xrt_direct_available = XrtDirectContext::probe_device_0()
+        .map(|p| p.device_opened)
+        .unwrap_or(false);
+    if xrt_direct_available && !npu_detected {
+        npu_detected = true;
+        npu_name = "AMD XDNA 2 NPU (Direct-XRT)".to_string();
+    }
     let meets_min = drv_ver
         .as_deref()
         .and_then(parse_four_part_version)
@@ -437,6 +725,7 @@ pub fn probe_xdna2_environment(flm_port: u16) -> Xdna2ProbeReport {
         npu_device_name: npu_name,
         driver_version: drv_ver,
         driver_meets_min_32_0_203_311: meets_min,
+        xrt_direct_available,
         flm_binary_path: flm_bin.map(|p| p.to_string_lossy().into_owned()),
         flm_models_dir: flm_models_path.to_string_lossy().into_owned(),
         installed_q4nx_models: installed_q4nx,
@@ -1583,5 +1872,61 @@ mod tests {
         let v_ds = Q4nxMemoryAdmissionGuard::evaluate("lfm3-dspark:1.7b", 4096, 8, 10.05, 27.79, 32.0);
         assert!(v_ds.admitted, "{}", v_ds.reason);
         assert!(v_ds.estimated_npu_gib < 2.8);
+    }
+
+    #[test]
+    fn test_xrt_direct_probe_safe() {
+        let res = XrtDirectContext::probe_device_0();
+        #[cfg(target_os = "windows")]
+        {
+            if Path::new(r"C:\Windows\System32\xrt_coreutil.dll").is_file() {
+                let p = res.expect("xrt_coreutil.dll present; probe_device_0 should succeed");
+                assert!(p.device_opened);
+                assert!(p.bo_api_ready);
+            } else {
+                assert!(res.is_err());
+            }
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            assert!(res.is_err());
+        }
+    }
+
+    #[test]
+    fn test_qwen4_dflash2_and_lowmem_admission_on_32gb() {
+        let v_df = Q4nxMemoryAdmissionGuard::evaluate(
+            "qwen4-dflash2:35b-a3b",
+            4096,
+            8,
+            10.05,
+            27.79,
+            32.0,
+        );
+        assert!(v_df.admitted, "{}", v_df.reason);
+        assert!(
+            v_df.estimated_npu_gib < 1.6,
+            "est={}",
+            v_df.estimated_npu_gib
+        );
+
+        let v_lm = Q4nxMemoryAdmissionGuard::evaluate(
+            "qwen4-lowmem:35b-a3b",
+            4096,
+            8,
+            0.0,
+            27.79,
+            32.0,
+        );
+        assert!(v_lm.admitted, "{}", v_lm.reason);
+        assert!(
+            v_lm.estimated_npu_gib < 9.5 && v_lm.estimated_npu_gib < 13.90,
+            "est={}",
+            v_lm.estimated_npu_gib
+        );
+
+        let v_full =
+            Q4nxMemoryAdmissionGuard::evaluate("qwen4:35b-a3b", 4096, 8, 0.0, 27.79, 32.0);
+        assert!(!v_full.admitted, "full 35B Q4NX must be rejected on 32GB");
     }
 }

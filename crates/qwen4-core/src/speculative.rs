@@ -142,6 +142,64 @@ impl PromptLookupDrafter {
         self.total_drafted += drafted.len() as u64;
         drafted
     }
+
+    /// Hybrid MTP-Seeded PLD: checks whether the virtual suffix ending in `seed_token`
+    /// (produced by MTP head at 0 extra main-model cost) matches a prior 4-gram / 3-gram in `history`
+    /// without mutating `history`.
+    pub fn propose_draft_after_seed(
+        &mut self,
+        history: &[u32],
+        seed_token: u32,
+        max_draft: usize,
+        min_ngram: usize,
+    ) -> Vec<u32> {
+        self.ingest_history(history);
+        let n = history.len();
+        if n < 2 || max_draft == 0 {
+            return Vec::new();
+        }
+
+        let mut match_next = usize::MAX;
+        let mut cap = 0usize;
+
+        if n >= 3 {
+            let h4 = hash_4gram(history[n - 3], history[n - 2], history[n - 1], seed_token);
+            let m4 = self.table_4gram[h4] as usize;
+            if m4 < n
+                && m4 >= 4
+                && history[m4 - 4] == history[n - 3]
+                && history[m4 - 3] == history[n - 2]
+                && history[m4 - 2] == history[n - 1]
+                && history[m4 - 1] == seed_token
+            {
+                match_next = m4;
+                cap = max_draft;
+            }
+        }
+
+        if match_next == usize::MAX && min_ngram <= 3 {
+            let h3 = hash_3gram(history[n - 2], history[n - 1], seed_token);
+            let m3 = self.table_3gram[h3] as usize;
+            if m3 < n
+                && m3 >= 3
+                && history[m3 - 3] == history[n - 2]
+                && history[m3 - 2] == history[n - 1]
+                && history[m3 - 1] == seed_token
+            {
+                match_next = m3;
+                cap = max_draft.min(8);
+            }
+        }
+
+        if match_next == usize::MAX || cap == 0 {
+            return Vec::new();
+        }
+
+        let avail = (n - match_next).min(cap);
+        let drafted = history[match_next..match_next + avail].to_vec();
+        self.total_drafted += drafted.len() as u64;
+        drafted
+    }
 }
 
 impl Default for PromptLookupDrafter {
@@ -538,5 +596,30 @@ mod tests {
         let mut hist3: Vec<u32> = (1..=30).collect();
         hist3.extend_from_slice(&[99, 2, 3, 4]);
         assert_eq!(d.propose_draft_min_ngram(&hist3, 16, 3).len(), 8);
+    }
+
+    #[test]
+    fn test_prompt_lookup_after_seed_extends_mtp_draft() {
+        let mut d = PromptLookupDrafter::new();
+        // Prior sequence contains [37, 38, 39, 40, 41..65]
+        let mut hist: Vec<u32> = (1..=65).collect();
+        // Ending at [37, 38, 39]; virtual seed = 40 -> 4-gram hit returns [41..=52]
+        hist.extend_from_slice(&[37, 38, 39]);
+        let ext4 = d.propose_draft_after_seed(&hist, 40, 12, 3);
+        assert_eq!(ext4, (41..=52).collect::<Vec<u32>>());
+        // History must not have been mutated with seed
+        assert_eq!(hist.last().copied(), Some(39));
+
+        // 3-gram-only hit: [999, 38, 39] + seed 40 -> returns capped at 8
+        d.reset();
+        let mut hist3: Vec<u32> = (1..=65).collect();
+        hist3.extend_from_slice(&[999, 38, 39]);
+        let ext3 = d.propose_draft_after_seed(&hist3, 40, 12, 3);
+        assert_eq!(ext3, (41..=48).collect::<Vec<u32>>());
+        // min_ngram=4 filters out the 3-gram-only match
+        assert!(d.propose_draft_after_seed(&hist3, 40, 12, 4).is_empty());
+
+        // Miss returns empty
+        assert!(d.propose_draft_after_seed(&hist3, 777, 12, 3).is_empty());
     }
 }

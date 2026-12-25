@@ -426,7 +426,8 @@ pub fn q4_0_batched_gemm_view(
 
     let num_panels = (mat.rows + 3) / 4;
     let y_addr = y_batch.as_mut_ptr() as usize;
-    let target_chunks = pool.num_threads().max(1) * 4;
+    let chunk_mult = if num_panels <= 256 { 2 } else { 4 };
+    let target_chunks = pool.num_threads().max(1) * chunk_mult;
     let chunk_panels = ((num_panels + target_chunks - 1) / target_chunks).max(1);
     pool.ensure_caller_pinned();
     pool.parallel_for_dynamic(num_panels, chunk_panels, move |p_start, p_end| {
@@ -639,26 +640,19 @@ fn q4_rows_batched_scalar<const NF4_LUT: bool>(
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,avx512vnni,fma")]
 #[inline]
-unsafe fn q4_4rows_k_tile<const K: usize, const NF4_LUT: bool>(
+unsafe fn q4_panel_dot_kx<const K: usize, const NF4_LUT: bool>(
     mat: CompactQ4MatrixView<'_>,
     qx_batch: &[QuantActBlock64],
     t_base: usize,
     p_idx: usize,
     p_end: usize,
-    y_ptr: *mut f32,
-) {
+    lut: std::arch::x86_64::__m512i,
+    mask0f: std::arch::x86_64::__m256i,
+    zero_i32: std::arch::x86_64::__m512i,
+) -> [std::arch::x86_64::__m128; K] {
     use std::arch::x86_64::*;
 
-    let lut_ptr = if NF4_LUT {
-        K_NF4_U8_LUT64.0.as_ptr()
-    } else {
-        K_Q4_U8_LUT64.0.as_ptr()
-    };
-    let lut = _mm512_load_si512(lut_ptr as *const __m512i);
-    let mask0f = _mm256_set1_epi8(0x0f);
-    let zero_i32 = _mm512_setzero_si512();
     let nblk = mat.cols / 64;
-
     let panel = mat.panel_data.as_ptr().add(p_idx * mat.panel_bytes);
     let sp = panel as *const u16;
     let pp = panel.add(mat.scales_bytes);
@@ -725,28 +719,536 @@ unsafe fn q4_4rows_k_tile<const K: usize, const NF4_LUT: bool>(
         eval_panel_row!(3, acc3, bias3);
     }
 
+    let mut out = [_mm_setzero_ps(); K];
+    for kt in 0..K {
+        out[kt] = _mm_add_ps(
+            crate::simd_ops::hsum4_avx512(acc0[kt], acc1[kt], acc2[kt], acc3[kt]),
+            _mm_set_ps(bias3[kt], bias2[kt], bias1[kt], bias0[kt]),
+        );
+    }
+    out
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,avx512vnni,fma")]
+#[inline]
+unsafe fn q4_4rows_k_tile<const K: usize, const NF4_LUT: bool>(
+    mat: CompactQ4MatrixView<'_>,
+    qx_batch: &[QuantActBlock64],
+    t_base: usize,
+    p_idx: usize,
+    p_end: usize,
+    y_ptr: *mut f32,
+) {
+    use std::arch::x86_64::*;
+
+    let lut_ptr = if NF4_LUT {
+        K_NF4_U8_LUT64.0.as_ptr()
+    } else {
+        K_Q4_U8_LUT64.0.as_ptr()
+    };
+    let lut = _mm512_load_si512(lut_ptr as *const __m512i);
+    let mask0f = _mm256_set1_epi8(0x0f);
+    let zero_i32 = _mm512_setzero_si512();
+    let sums = q4_panel_dot_kx::<K, NF4_LUT>(
+        mat, qx_batch, t_base, p_idx, p_end, lut, mask0f, zero_i32,
+    );
+
     let row = p_idx * 4;
     if row + 4 <= mat.rows {
         for kt in 0..K {
-            let sum4 = _mm_add_ps(
-                crate::simd_ops::hsum4_avx512(acc0[kt], acc1[kt], acc2[kt], acc3[kt]),
-                _mm_set_ps(bias3[kt], bias2[kt], bias1[kt], bias0[kt]),
-            );
-            _mm_storeu_ps(y_ptr.add((t_base + kt) * mat.rows + row), sum4);
+            _mm_storeu_ps(y_ptr.add((t_base + kt) * mat.rows + row), sums[kt]);
         }
     } else {
         let rem = mat.rows - row;
         for kt in 0..K {
-            let sum4 = _mm_add_ps(
-                crate::simd_ops::hsum4_avx512(acc0[kt], acc1[kt], acc2[kt], acc3[kt]),
-                _mm_set_ps(bias3[kt], bias2[kt], bias1[kt], bias0[kt]),
-            );
             let mut tmp = [0.0f32; 4];
-            _mm_storeu_ps(tmp.as_mut_ptr(), sum4);
+            _mm_storeu_ps(tmp.as_mut_ptr(), sums[kt]);
             let dst = y_ptr.add((t_base + kt) * mat.rows + row);
             for r_in in 0..rem {
                 *dst.add(r_in) = tmp[r_in];
             }
+        }
+    }
+}
+
+/// Presence-penalty specification evaluated inside `q4_0_lm_head_topk_par`.
+/// Matches `apply_presence_penalty_inplace`: each token present in `seen_bits`
+/// or in `extra_draft[..step_idx]` is penalized at most once.
+#[derive(Clone, Copy)]
+pub struct LmHeadPenaltySpec<'a> {
+    pub seen_bits: &'a [u64],
+    pub extra_draft: &'a [u32],
+    pub extra_base_len: usize,
+    pub penalty: f32,
+}
+
+impl<'a> LmHeadPenaltySpec<'a> {
+    #[inline(always)]
+    fn penalty_for_token(&self, tok_id: usize, step_idx: usize) -> f32 {
+        if self.penalty <= 0.0 {
+            return 0.0;
+        }
+        let word = tok_id >> 6;
+        if word < self.seen_bits.len() && (self.seen_bits[word] & (1u64 << (tok_id & 63))) != 0 {
+            return self.penalty;
+        }
+        let limit = (self.extra_base_len + step_idx).min(self.extra_draft.len());
+        if limit > 0 {
+            let tid_u32 = tok_id as u32;
+            let mut i = 0usize;
+            while i < limit {
+                if self.extra_draft[i] == tid_u32 {
+                    return self.penalty;
+                }
+                i += 1;
+            }
+        }
+        0.0
+    }
+}
+
+#[derive(Clone, Copy)]
+struct LocalTopK {
+    items: [(usize, f32); 64],
+    k: usize,
+    len: usize,
+    min_idx: usize,
+    min_val: f32,
+}
+
+impl LocalTopK {
+    #[inline(always)]
+    fn new(k: usize) -> Self {
+        Self {
+            items: [(usize::MAX, f32::NEG_INFINITY); 64],
+            k,
+            len: 0,
+            min_idx: 0,
+            min_val: f32::INFINITY,
+        }
+    }
+
+    #[inline(always)]
+    fn push(&mut self, row: usize, raw_val: f32) {
+        let val = if raw_val.is_nan() {
+            f32::NEG_INFINITY
+        } else {
+            raw_val
+        };
+        if self.k == 1 {
+            if self.len == 0
+                || val > self.items[0].1
+                || (val == self.items[0].1 && row < self.items[0].0)
+            {
+                self.items[0] = (row, val);
+                self.len = 1;
+                self.min_idx = 0;
+                self.min_val = val;
+            }
+            return;
+        }
+        if self.k == 2 {
+            if self.len == 0 {
+                self.items[0] = (row, val);
+                self.len = 1;
+                return;
+            }
+            if self.len == 1 {
+                let (r0, v0) = self.items[0];
+                if val > v0 || (val == v0 && row < r0) {
+                    self.items[0] = (row, val);
+                    self.items[1] = (r0, v0);
+                    self.min_val = v0;
+                    self.min_idx = 1;
+                } else {
+                    self.items[1] = (row, val);
+                    self.min_val = val;
+                    self.min_idx = 1;
+                }
+                self.len = 2;
+                return;
+            }
+            let (r1, v1) = self.items[1];
+            if !(val > v1 || (val == v1 && row < r1)) {
+                return;
+            }
+            let (r0, v0) = self.items[0];
+            if val > v0 || (val == v0 && row < r0) {
+                self.items[1] = (r0, v0);
+                self.items[0] = (row, val);
+            } else {
+                self.items[1] = (row, val);
+            }
+            self.min_val = self.items[1].1;
+            self.min_idx = 1;
+            return;
+        }
+        if self.len < self.k {
+            let idx = self.len;
+            self.items[idx] = (row, val);
+            self.len += 1;
+            if idx == 0 || val < self.min_val || (val == self.min_val && row > self.items[self.min_idx].0)
+            {
+                self.min_val = val;
+                self.min_idx = idx;
+            }
+            return;
+        }
+        if val < self.min_val || (val == self.min_val && row >= self.items[self.min_idx].0) {
+            return;
+        }
+        self.items[self.min_idx] = (row, val);
+        let mut mi = 0usize;
+        let mut mv = self.items[0].1;
+        let mut mr = self.items[0].0;
+        for j in 1..self.k {
+            let (rj, vj) = self.items[j];
+            if vj < mv || (vj == mv && rj > mr) {
+                mi = j;
+                mv = vj;
+                mr = rj;
+            }
+        }
+        self.min_idx = mi;
+        self.min_val = mv;
+    }
+
+    #[inline(always)]
+    fn write_into(&self, dst: &mut [(usize, f32)]) {
+        for i in 0..self.len {
+            dst[i] = self.items[i];
+        }
+        for i in self.len..self.k {
+            dst[i] = (usize::MAX, f32::NEG_INFINITY);
+        }
+    }
+}
+
+/// Fused parallel Q4 `lm_head` projection + presence penalty + stack Top-K selection.
+/// Writes zero logits to DRAM and performs zero heap allocations.
+///
+/// - `row_offset`: global vocabulary row index corresponding to local row 0 of `mat`.
+/// - `top_k`: `1..=64` (pass `2` for greedy + margin).
+/// - `scratch_worker_topk`: length `>= pool.num_threads().max(1) * batch_size * top_k`.
+/// - `out_topk`: length `>= batch_size * top_k`, filled sorted desc by score then asc by token ID.
+/// - `out_counts`: length `>= batch_size`, number of valid candidates per token (up to `top_k`).
+#[allow(clippy::too_many_arguments)]
+pub fn q4_0_lm_head_topk_par(
+    mat: CompactQ4MatrixView<'_>,
+    row_offset: usize,
+    qx_batch: &[QuantActBlock64],
+    batch_size: usize,
+    top_k: usize,
+    penalty: Option<LmHeadPenaltySpec<'_>>,
+    pool: &Zen5SpinPool,
+    scratch_worker_topk: &mut [(usize, f32)],
+    out_topk: &mut [(usize, f32)],
+    out_counts: &mut [usize],
+) {
+    let single_pen = [penalty.filter(|p| p.penalty > 0.0)];
+    let slice: &[Option<LmHeadPenaltySpec<'_>>] = if single_pen[0].is_some() {
+        &single_pen
+    } else {
+        &[]
+    };
+    q4_0_lm_head_topk_par_per_slot(
+        mat,
+        row_offset,
+        qx_batch,
+        batch_size,
+        top_k,
+        slice,
+        pool,
+        scratch_worker_topk,
+        out_topk,
+        out_counts,
+    );
+}
+
+/// Fused Q4 `lm_head` + per-slot presence penalty + Top-K selection (`0` logits DRAM write).
+/// `per_slot_penalties`:
+/// - len `0`: no penalty
+/// - len `1`: shared spec for all tokens (with `step_idx = t`, used by speculative verify)
+/// - len `batch_size`: independent `seen_bits` / `penalty` per slot (with `step_idx = 0`, used by continuous batching)
+#[allow(clippy::too_many_arguments)]
+pub fn q4_0_lm_head_topk_par_per_slot(
+    mat: CompactQ4MatrixView<'_>,
+    row_offset: usize,
+    qx_batch: &[QuantActBlock64],
+    batch_size: usize,
+    top_k: usize,
+    per_slot_penalties: &[Option<LmHeadPenaltySpec<'_>>],
+    pool: &Zen5SpinPool,
+    scratch_worker_topk: &mut [(usize, f32)],
+    out_topk: &mut [(usize, f32)],
+    out_counts: &mut [usize],
+) {
+    if batch_size == 0 || mat.rows == 0 || top_k == 0 {
+        for c in out_counts.iter_mut().take(batch_size) {
+            *c = 0;
+        }
+        return;
+    }
+    let k = top_k.min(64).min(mat.rows);
+    let nblk = mat.cols / 64;
+    let num_threads = pool.num_threads().max(1);
+    debug_assert!(qx_batch.len() >= batch_size * nblk);
+    debug_assert!(scratch_worker_topk.len() >= num_threads * batch_size * k);
+    debug_assert!(out_topk.len() >= batch_size * k);
+    debug_assert!(out_counts.len() >= batch_size);
+
+    #[cfg(target_arch = "x86_64")]
+    let use_vbmi_vnni = std::is_x86_feature_detected!("avx512vbmi")
+        && std::is_x86_feature_detected!("avx512vnni")
+        && std::is_x86_feature_detected!("avx512bw")
+        && std::is_x86_feature_detected!("avx512vl");
+    #[cfg(not(target_arch = "x86_64"))]
+    let use_vbmi_vnni = false;
+
+    let num_panels = (mat.rows + 3) / 4;
+    let chunk_mult = if num_panels <= 256 { 2 } else { 4 };
+    let target_chunks = num_threads * chunk_mult;
+    let chunk_panels = ((num_panels + target_chunks - 1) / target_chunks).max(1);
+    let cursor = std::sync::atomic::AtomicUsize::new(0);
+    let scratch_addr = scratch_worker_topk.as_mut_ptr() as usize;
+
+    const MAX_BATCH_STACK: usize = 16;
+    if batch_size <= MAX_BATCH_STACK {
+        pool.ensure_caller_pinned();
+        pool.parallel_for_workers(|worker_idx, _nt| {
+            let mut trackers = [LocalTopK::new(k); MAX_BATCH_STACK];
+            loop {
+                let p_start = cursor.fetch_add(chunk_panels, std::sync::atomic::Ordering::Relaxed);
+                if p_start >= num_panels {
+                    break;
+                }
+                let p_end = (p_start + chunk_panels).min(num_panels);
+                if use_vbmi_vnni {
+                    #[cfg(target_arch = "x86_64")]
+                    unsafe {
+                        q4_topk_range_vbmi_vnni(
+                            mat,
+                            row_offset,
+                            qx_batch,
+                            batch_size,
+                            p_start,
+                            p_end,
+                            per_slot_penalties,
+                            &mut trackers[..batch_size],
+                        );
+                    }
+                } else {
+                    q4_topk_range_scalar(
+                        mat,
+                        row_offset,
+                        qx_batch,
+                        batch_size,
+                        p_start,
+                        p_end,
+                        per_slot_penalties,
+                        &mut trackers[..batch_size],
+                    );
+                }
+            }
+            let base = (worker_idx * batch_size) * k;
+            unsafe {
+                let dst_base = (scratch_addr as *mut (usize, f32)).add(base);
+                for t in 0..batch_size {
+                    let dst = std::slice::from_raw_parts_mut(dst_base.add(t * k), k);
+                    trackers[t].write_into(dst);
+                }
+            }
+        });
+    } else {
+        // Chunk >16 batches cleanly with zero heap allocation
+        let mut t_off = 0usize;
+        while t_off < batch_size {
+            let t_len = (batch_size - t_off).min(MAX_BATCH_STACK);
+            let sub_pen_buf: [Option<LmHeadPenaltySpec<'_>>; 1];
+            let sub_pen: &[Option<LmHeadPenaltySpec<'_>>] = if per_slot_penalties.is_empty() {
+                &[]
+            } else if per_slot_penalties.len() == 1 {
+                sub_pen_buf = [per_slot_penalties[0].map(|p| LmHeadPenaltySpec {
+                    seen_bits: p.seen_bits,
+                    extra_draft: p.extra_draft,
+                    extra_base_len: p.extra_base_len + t_off,
+                    penalty: p.penalty,
+                })];
+                &sub_pen_buf
+            } else {
+                &per_slot_penalties[t_off..t_off + t_len]
+            };
+            q4_0_lm_head_topk_par_per_slot(
+                mat,
+                row_offset,
+                &qx_batch[t_off * nblk..(t_off + t_len) * nblk],
+                t_len,
+                k,
+                sub_pen,
+                pool,
+                scratch_worker_topk,
+                &mut out_topk[t_off * k..(t_off + t_len) * k],
+                &mut out_counts[t_off..t_off + t_len],
+            );
+            t_off += t_len;
+        }
+        return;
+    }
+
+    // Merge worker Top-K lists per token (descending score, ascending token ID tie-break)
+    for t in 0..batch_size {
+        let mut merged = LocalTopK::new(k);
+        for w in 0..num_threads {
+            let base = (w * batch_size + t) * k;
+            for i in 0..k {
+                let (rid, val) = scratch_worker_topk[base + i];
+                if rid != usize::MAX {
+                    merged.push(rid, val);
+                }
+            }
+        }
+        let n_valid = merged.len;
+        let out_sl = &mut out_topk[t * k..t * k + n_valid];
+        out_sl.copy_from_slice(&merged.items[..n_valid]);
+        out_sl.sort_unstable_by(|a, b| {
+            b.1.partial_cmp(&a.1)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| a.0.cmp(&b.0))
+        });
+        out_counts[t] = n_valid;
+    }
+}
+
+#[inline(always)]
+fn eval_per_slot_penalty(
+    per_slot_penalties: &[Option<LmHeadPenaltySpec<'_>>],
+    gid: usize,
+    step_idx: usize,
+) -> f32 {
+    if per_slot_penalties.is_empty() {
+        0.0
+    } else if per_slot_penalties.len() == 1 {
+        per_slot_penalties[0]
+            .map(|p| p.penalty_for_token(gid, step_idx))
+            .unwrap_or(0.0)
+    } else {
+        per_slot_penalties[step_idx]
+            .map(|p| p.penalty_for_token(gid, 0))
+            .unwrap_or(0.0)
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,avx512vnni,fma")]
+unsafe fn q4_topk_range_vbmi_vnni(
+    mat: CompactQ4MatrixView<'_>,
+    row_offset: usize,
+    qx_batch: &[QuantActBlock64],
+    batch_size: usize,
+    p_start: usize,
+    p_end: usize,
+    per_slot_penalties: &[Option<LmHeadPenaltySpec<'_>>],
+    trackers: &mut [LocalTopK],
+) {
+    use std::arch::x86_64::*;
+
+    let lut = _mm512_load_si512(K_Q4_U8_LUT64.0.as_ptr() as *const __m512i);
+    let mask0f = _mm256_set1_epi8(0x0f);
+    let zero_i32 = _mm512_setzero_si512();
+
+    const PANEL_BLK: usize = 32;
+    let mut pb_start = p_start;
+    while pb_start < p_end {
+        let pb_end = (pb_start + PANEL_BLK).min(p_end);
+        let mut t_base = 0usize;
+        while t_base < batch_size {
+            let k_tile = (batch_size - t_base).min(4);
+            macro_rules! push_tile {
+                ($KT:expr) => {{
+                    for p_idx in pb_start..pb_end {
+                        let sums = q4_panel_dot_kx::<$KT, false>(
+                            mat, qx_batch, t_base, p_idx, pb_end, lut, mask0f, zero_i32,
+                        );
+                        let row = p_idx * 4;
+                        let rem = (mat.rows - row).min(4);
+                        for kt in 0..$KT {
+                            let mut vals = [0.0f32; 4];
+                            _mm_storeu_ps(vals.as_mut_ptr(), sums[kt]);
+                            let step_idx = t_base + kt;
+                            let tr = &mut trackers[step_idx];
+                            for r_in in 0..rem {
+                                let gid = row_offset + row + r_in;
+                                let v = vals[r_in]
+                                    - eval_per_slot_penalty(per_slot_penalties, gid, step_idx);
+                                tr.push(gid, v);
+                            }
+                        }
+                    }
+                }};
+            }
+            match k_tile {
+                1 => push_tile!(1),
+                2 => push_tile!(2),
+                3 => push_tile!(3),
+                _ => push_tile!(4),
+            }
+            t_base += k_tile;
+        }
+        pb_start = pb_end;
+    }
+}
+
+fn q4_topk_range_scalar(
+    mat: CompactQ4MatrixView<'_>,
+    row_offset: usize,
+    qx_batch: &[QuantActBlock64],
+    batch_size: usize,
+    p_start: usize,
+    p_end: usize,
+    per_slot_penalties: &[Option<LmHeadPenaltySpec<'_>>],
+    trackers: &mut [LocalTopK],
+) {
+    let nblk = mat.cols / 64;
+    let lut = &K_Q4_I8_LUT64.0;
+    let r_start = p_start * 4;
+    let r_end = (p_end * 4).min(mat.rows);
+    let mut vals = [0.0f32; 16];
+    for row in r_start..r_end {
+        let p_idx = row >> 2;
+        let r_in = row & 3;
+        let panel_off = p_idx * mat.panel_bytes;
+        let pk_base = panel_off + mat.scales_bytes;
+        let gid = row_offset + row;
+        for v in vals.iter_mut().take(batch_size) {
+            *v = 0.0;
+        }
+        for b in 0..nblk {
+            let sc_off = panel_off + b * 8 + r_in * 2;
+            let ws = bf16_to_f32(u16::from_le_bytes([
+                mat.panel_data[sc_off],
+                mat.panel_data[sc_off + 1],
+            ]));
+            let pb = &mat.panel_data[pk_base + b * 128 + r_in * 32..pk_base + b * 128 + r_in * 32 + 32];
+            let mut we = [0i8; 32];
+            let mut wo = [0i8; 32];
+            for i in 0..32 {
+                we[i] = lut[(pb[i] >> 4) as usize];
+                wo[i] = lut[(pb[i] & 0x0f) as usize];
+            }
+            for t in 0..batch_size {
+                let ab = &qx_batch[t * nblk + b];
+                let mut dot = 0i32;
+                for i in 0..32 {
+                    dot += (ab.q_i8[i] as i32) * (we[i] as i32)
+                        + (ab.q_i8[32 + i] as i32) * (wo[i] as i32);
+                }
+                vals[t] += (dot as f32) * (ws * ab.scale);
+            }
+        }
+        for t in 0..batch_size {
+            let v = vals[t] - eval_per_slot_penalty(per_slot_penalties, gid, t);
+            trackers[t].push(gid, v);
         }
     }
 }
@@ -892,7 +1394,7 @@ unsafe fn q4_rows_batched_vbmi_vnni<const NF4_LUT: bool>(
     p_end: usize,
     y_ptr: *mut f32,
 ) {
-    // 外层按 L2 常驻面板块分块（32 panels = 128 行 ≈ 136-272 KiB），内层扫全 batch（杜绝 8x 权重重读）
+    // 外层按 L2 常驻面板块分块（32 panels = 128 行 ≈ 136-272 KiB），内层扫全 batch（k_tile<=4 零寄存器溢出）
     const PANEL_BLK: usize = 32;
     let mut pb_start = p_start;
     while pb_start < p_end {
@@ -1051,7 +1553,8 @@ pub fn q8_0_batched_gemm(
     let use_vnni = false;
 
     let y_addr = y_batch.as_mut_ptr() as usize;
-    let target_chunks = pool.num_threads().max(1) * 4;
+    let chunk_mult = if mat.rows <= 1024 { 2 } else { 4 };
+    let target_chunks = pool.num_threads().max(1) * chunk_mult;
     let chunk_rows = (((mat.rows + target_chunks - 1) / target_chunks).max(4) + 3) & !3;
     pool.ensure_caller_pinned();
     pool.parallel_for_dynamic(mat.rows, chunk_rows, move |r_start, r_end| {
@@ -1849,5 +2352,257 @@ mod tests {
             .map(|(a, b)| (a - b).abs())
             .fold(0.0f32, f32::max);
         assert!(max_nf4_err < 1e-3, "nf4 B=2 max_err={max_nf4_err}");
+    }
+
+    #[test]
+    fn test_q4_lm_head_topk_matches_full_gemm_with_penalty() {
+        let rows = 131usize; // non-multiple of 4
+        let cols = 128usize;
+        let nblk = cols / 64;
+        let pool = Zen5SpinPool::new(4, false);
+        let mut raw_bf16 = Vec::with_capacity(rows * cols * 2);
+        for r in 0..rows {
+            for c in 0..cols {
+                let v = (((r * 19 + c * 23) % 101) as f32 - 50.0) * 0.025;
+                raw_bf16.extend_from_slice(&f32_to_bf16(v).to_le_bytes());
+            }
+        }
+        let q4 = CompactQ4Matrix::from_bf16_le_bytes_par(&raw_bf16, rows, cols, &pool);
+        let row_offset = 4096usize;
+        let mut seen_bits = vec![0u64; (row_offset + rows + 64) / 64];
+        for tid in [row_offset + 1, row_offset + 7, row_offset + 42, row_offset + 100] {
+            seen_bits[tid >> 6] |= 1u64 << (tid & 63);
+        }
+        // Include a duplicate of seen_bits (row_offset + 7) and repeated draft token (row_offset + 12)
+        let extra_draft = [
+            (row_offset + 7) as u32,
+            (row_offset + 12) as u32,
+            (row_offset + 12) as u32,
+            (row_offset + 55) as u32,
+            (row_offset + 88) as u32,
+        ];
+        let pen_val = 2.5f32;
+        let pen = LmHeadPenaltySpec {
+            seen_bits: &seen_bits,
+            extra_draft: &extra_draft,
+            extra_base_len: 0,
+            penalty: pen_val,
+        };
+
+        for &batch in &[1usize, 2usize, 3usize, 4usize, 6usize] {
+            let mut qx = vec![QuantActBlock64::default(); batch * nblk];
+            for t in 0..batch {
+                let x: Vec<f32> = (0..cols)
+                    .map(|c| (((t * 37 + c * 13) % 83) as f32 - 41.0) * 0.04)
+                    .collect();
+                quantize_activations_even_odd_w4a8(&x, &mut qx[t * nblk..(t + 1) * nblk]);
+            }
+
+            let mut full_y = vec![0.0f32; batch * rows];
+            q4_0_batched_gemm_view(q4.as_view(), &qx, batch, &mut full_y, &pool);
+
+            for &top_k in &[1usize, 2usize, 20usize] {
+                let mut scratch = vec![(usize::MAX, f32::NEG_INFINITY); pool.num_threads() * batch * top_k];
+                let mut out_topk = vec![(usize::MAX, f32::NEG_INFINITY); batch * top_k];
+                let mut out_counts = vec![0usize; batch];
+                q4_0_lm_head_topk_par(
+                    q4.as_view(),
+                    row_offset,
+                    &qx,
+                    batch,
+                    top_k,
+                    Some(pen),
+                    &pool,
+                    &mut scratch,
+                    &mut out_topk,
+                    &mut out_counts,
+                );
+
+                for t in 0..batch {
+                    assert_eq!(out_counts[t], top_k);
+                    let mut ref_items: Vec<(usize, f32)> = (0..rows)
+                        .map(|r| {
+                            let gid = row_offset + r;
+                            let mut v = full_y[t * rows + r];
+                            let in_seen = (seen_bits[gid >> 6] & (1u64 << (gid & 63))) != 0;
+                            let in_draft = extra_draft[..t.min(extra_draft.len())]
+                                .contains(&(gid as u32));
+                            if in_seen || in_draft {
+                                v -= pen_val;
+                            }
+                            (gid, v)
+                        })
+                        .collect();
+                    ref_items.sort_unstable_by(|a, b| {
+                        b.1.partial_cmp(&a.1)
+                            .unwrap_or(std::cmp::Ordering::Equal)
+                            .then_with(|| a.0.cmp(&b.0))
+                    });
+                    for i in 0..top_k {
+                        let (got_id, got_v) = out_topk[t * top_k + i];
+                        let (exp_id, exp_v) = ref_items[i];
+                        assert_eq!(
+                            got_id, exp_id,
+                            "batch={batch} top_k={top_k} t={t} rank={i}: got ({got_id},{got_v}) vs exp ({exp_id},{exp_v})"
+                        );
+                        assert!(
+                            (got_v - exp_v).abs() < 1e-4,
+                            "batch={batch} top_k={top_k} t={t} rank={i}: value diff {} vs {}",
+                            got_v,
+                            exp_v
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn test_q4_lm_head_topk_per_slot_independent_penalties() {
+        let rows = 131usize;
+        let cols = 128usize;
+        let batch = 4usize;
+        let top_k = 8usize;
+        let row_offset = 64usize;
+        let w_f32: Vec<f32> = (0..rows * cols)
+            .map(|i| ((i as f32) * 0.037).sin() * 0.5)
+            .collect();
+        let w_bf16: Vec<u8> = w_f32
+            .iter()
+            .flat_map(|&v| f32_to_bf16(v).to_le_bytes())
+            .collect();
+        let pool = Zen5SpinPool::new(4, false);
+        let q4 = CompactQ4Matrix::from_bf16_le_bytes_par(&w_bf16, rows, cols, &pool);
+        let nblk = cols / 64;
+        let mut qx = vec![QuantActBlock64::default(); batch * nblk];
+        for t in 0..batch {
+            let x: Vec<f32> = (0..cols)
+                .map(|i| (((t * 19 + i) as f32) * 0.053).cos() * 0.7)
+                .collect();
+            quantize_activations_even_odd_w4a8(&x, &mut qx[t * nblk..(t + 1) * nblk]);
+        }
+        let mut full_y = vec![0.0f32; batch * rows];
+        q4_0_batched_gemm_view(q4.as_view(), &qx, batch, &mut full_y, &pool);
+
+        // 4 independent slots with distinct seen_bits and distinct penalties
+        let mut seen_vecs: Vec<Vec<u64>> = vec![vec![0u64; 8]; batch];
+        let pens = [0.0f32, 0.7f32, 1.5f32, 2.2f32];
+        for s in 0..batch {
+            for k in 0..10 {
+                let tok = row_offset + ((s * 29 + k * 7) % rows);
+                seen_vecs[s][tok >> 6] |= 1u64 << (tok & 63);
+            }
+        }
+        let specs: Vec<Option<LmHeadPenaltySpec<'_>>> = (0..batch)
+            .map(|s| {
+                if pens[s] > 0.0 {
+                    Some(LmHeadPenaltySpec {
+                        seen_bits: &seen_vecs[s],
+                        extra_draft: &[],
+                        extra_base_len: 0,
+                        penalty: pens[s],
+                    })
+                } else {
+                    None
+                }
+            })
+            .collect();
+
+        let mut scratch = vec![(usize::MAX, f32::NEG_INFINITY); pool.num_threads() * batch * top_k];
+        let mut out_topk = vec![(usize::MAX, f32::NEG_INFINITY); batch * top_k];
+        let mut out_counts = vec![0usize; batch];
+        q4_0_lm_head_topk_par_per_slot(
+            q4.as_view(),
+            row_offset,
+            &qx,
+            batch,
+            top_k,
+            &specs,
+            &pool,
+            &mut scratch,
+            &mut out_topk,
+            &mut out_counts,
+        );
+
+        for s in 0..batch {
+            assert_eq!(out_counts[s], top_k);
+            let mut ref_items: Vec<(usize, f32)> = (0..rows)
+                .map(|r| {
+                    let gid = row_offset + r;
+                    let mut v = full_y[s * rows + r];
+                    if pens[s] > 0.0 && (seen_vecs[s][gid >> 6] & (1u64 << (gid & 63))) != 0 {
+                        v -= pens[s];
+                    }
+                    (gid, v)
+                })
+                .collect();
+            ref_items.sort_unstable_by(|a, b| {
+                b.1.partial_cmp(&a.1)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+                    .then_with(|| a.0.cmp(&b.0))
+            });
+            for i in 0..top_k {
+                let (got_id, got_v) = out_topk[s * top_k + i];
+                let (exp_id, exp_v) = ref_items[i];
+                assert_eq!(got_id, exp_id, "slot={s} rank={i}");
+                assert!((got_v - exp_v).abs() < 1e-4, "slot={s} rank={i} diff");
+            }
+        }
+    }
+
+    #[test]
+    fn test_q4_and_q8_batched_k8_matches_scalar() {
+        let rows = 130usize; // non-multiple of 4 to cover panel tail
+        let cols = 256usize;
+        let pool = Zen5SpinPool::new(4, false);
+        let w_bf16: Vec<u8> = (0..rows * cols)
+            .flat_map(|i| f32_to_bf16(((i as f32) * 0.031).sin() * 0.6).to_le_bytes())
+            .collect();
+        let q4 = CompactQ4Matrix::from_bf16_le_bytes_par(&w_bf16, rows, cols, &pool);
+        let q8 = CompactQ8Matrix::from_bf16_le_bytes_par(&w_bf16, rows, cols, &pool);
+        let nblk = cols / 64;
+
+        for &batch in &[8usize, 9, 15, 16, 32] {
+            let mut qx = vec![QuantActBlock64::default(); batch * nblk];
+            for t in 0..batch {
+                let x: Vec<f32> = (0..cols)
+                    .map(|i| (((t * 17 + i) as f32) * 0.047).cos() * 0.8)
+                    .collect();
+                quantize_activations_even_odd_w4a8(&x, &mut qx[t * nblk..(t + 1) * nblk]);
+            }
+
+            let mut y_q4 = vec![0.0f32; batch * rows];
+            q4_0_batched_gemm_view(q4.as_view(), &qx, batch, &mut y_q4, &pool);
+            let mut y_q4_ref = vec![0.0f32; batch * rows];
+            q4_rows_batched_scalar::<false>(q4.as_view(), &qx, batch, 0, rows, y_q4_ref.as_mut_ptr());
+            let err_q4 = y_q4
+                .iter()
+                .zip(&y_q4_ref)
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            assert!(err_q4 < 1e-3, "q4 k8 batch={batch} err={err_q4}");
+
+            let mut y_nf4 = vec![0.0f32; batch * rows];
+            nf4_panel_batched_gemm_view_st(q4.as_view(), &qx, batch, &mut y_nf4);
+            let mut y_nf4_ref = vec![0.0f32; batch * rows];
+            q4_rows_batched_scalar::<true>(q4.as_view(), &qx, batch, 0, rows, y_nf4_ref.as_mut_ptr());
+            let err_nf4 = y_nf4
+                .iter()
+                .zip(&y_nf4_ref)
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            assert!(err_nf4 < 1e-3, "nf4 panel k8 batch={batch} err={err_nf4}");
+
+            let mut y_q8 = vec![0.0f32; batch * rows];
+            q8_0_batched_gemm(&q8, &qx, batch, &mut y_q8, &pool);
+            let mut y_q8_ref = vec![0.0f32; batch * rows];
+            q8_rows_batched_scalar(&q8, &qx, batch, 0, rows, y_q8_ref.as_mut_ptr());
+            let err_q8 = y_q8
+                .iter()
+                .zip(&y_q8_ref)
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            assert!(err_q8 < 1e-3, "q8 k8 batch={batch} err={err_q8}");
+        }
     }
 }

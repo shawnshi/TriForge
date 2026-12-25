@@ -222,6 +222,185 @@ pub fn silu_scale_inplace_zen5(v: &mut [f32], scale: f32) {
     }
 }
 
+/// Vectorized `out[i] *= sigmoid(gate[i])` using AVX-512 `fast_exp_avx512` + 1 NR step.
+#[inline]
+pub fn sigmoid_gate_mul_inplace_zen5(out: &mut [f32], gate: &[f32]) {
+    let n = out.len().min(gate.len());
+    if n == 0 {
+        return;
+    }
+    if has_avx512_fma() {
+        #[cfg(target_arch = "x86_64")]
+        unsafe {
+            sigmoid_gate_mul_inplace_avx512(&mut out[..n], &gate[..n]);
+            return;
+        }
+    }
+    for i in 0..n {
+        out[i] *= 1.0f32 / (1.0f32 + (-gate[i]).exp());
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,fma")]
+unsafe fn sigmoid_gate_mul_inplace_avx512(out: &mut [f32], gate: &[f32]) {
+    use std::arch::x86_64::*;
+
+    let n = out.len();
+    let op = out.as_mut_ptr();
+    let gp = gate.as_ptr();
+    let one = _mm512_set1_ps(1.0f32);
+    let two = _mm512_set1_ps(2.0f32);
+    let neg_zero = _mm512_set1_ps(-0.0f32);
+    let mut i = 0usize;
+    while i + 16 <= n {
+        let g = _mm512_loadu_ps(gp.add(i));
+        let o = _mm512_loadu_ps(op.add(i));
+        let d = _mm512_add_ps(one, fast_exp_avx512(_mm512_xor_ps(g, neg_zero)));
+        let rc = _mm512_rcp14_ps(d);
+        let sig = _mm512_mul_ps(rc, _mm512_fnmadd_ps(d, rc, two));
+        _mm512_storeu_ps(op.add(i), _mm512_mul_ps(o, sig));
+        i += 16;
+    }
+    while i < n {
+        *op.add(i) *= 1.0f32 / (1.0f32 + (-*gp.add(i)).exp());
+        i += 1;
+    }
+}
+
+/// Vectorized in-place softmax over `scores` using AVX-512 `fast_exp_avx512`.
+#[inline]
+pub fn fast_softmax_inplace_zen5(scores: &mut [f32]) {
+    if scores.is_empty() {
+        return;
+    }
+    if has_avx512_fma() && scores.len() >= 16 {
+        #[cfg(target_arch = "x86_64")]
+        unsafe {
+            fast_softmax_inplace_avx512(scores);
+            return;
+        }
+    }
+    let max_s = scores.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+    let mut exp_sum = 0.0f32;
+    for s in scores.iter_mut() {
+        let e = (*s - max_s).exp();
+        *s = e;
+        exp_sum += e;
+    }
+    let inv = 1.0f32 / exp_sum.max(1e-12);
+    for s in scores.iter_mut() {
+        *s *= inv;
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,fma")]
+unsafe fn fast_softmax_inplace_avx512(scores: &mut [f32]) {
+    use std::arch::x86_64::*;
+
+    let n = scores.len();
+    let sp = scores.as_mut_ptr();
+    let mut max_v = _mm512_set1_ps(f32::NEG_INFINITY);
+    let mut i = 0usize;
+    while i + 16 <= n {
+        let v = _mm512_loadu_ps(sp.add(i));
+        max_v = _mm512_max_ps(max_v, v);
+        i += 16;
+    }
+    let mut max_s = _mm512_reduce_max_ps(max_v);
+    while i < n {
+        let v = *sp.add(i);
+        if v > max_s {
+            max_s = v;
+        }
+        i += 1;
+    }
+
+    let max_b = _mm512_set1_ps(max_s);
+    let mut sum_v = _mm512_setzero_ps();
+    i = 0;
+    while i + 16 <= n {
+        let v = _mm512_loadu_ps(sp.add(i));
+        let e = fast_exp_avx512(_mm512_sub_ps(v, max_b));
+        _mm512_storeu_ps(sp.add(i), e);
+        sum_v = _mm512_add_ps(sum_v, e);
+        i += 16;
+    }
+    let mut exp_sum = _mm512_reduce_add_ps(sum_v);
+    while i < n {
+        let e = (*sp.add(i) - max_s).exp();
+        *sp.add(i) = e;
+        exp_sum += e;
+        i += 1;
+    }
+
+    let inv = 1.0f32 / exp_sum.max(1e-12);
+    let inv_v = _mm512_set1_ps(inv);
+    i = 0;
+    while i + 16 <= n {
+        let v = _mm512_loadu_ps(sp.add(i));
+        _mm512_storeu_ps(sp.add(i), _mm512_mul_ps(v, inv_v));
+        i += 16;
+    }
+    while i < n {
+        *sp.add(i) *= inv;
+        i += 1;
+    }
+}
+
+/// Fast partial RoPE with precomputed `RopeTable64` for `rotary_dim == 64 && theta == 10_000_000.0`
+/// up to `MAX_ROPE_POS = 16384`.
+#[inline]
+pub fn apply_partial_rope_fast(vec: &mut [f32], pos: usize, rotary_dim: usize, theta: f64) {
+    const MAX_ROPE_POS: usize = 16384;
+    const ROPE_HALF_64: usize = 32;
+    struct RopeTable64 {
+        cos: Vec<f32>,
+        sin: Vec<f32>,
+    }
+    static ROPE_TABLE_10M: std::sync::OnceLock<RopeTable64> = std::sync::OnceLock::new();
+    let half = rotary_dim / 2;
+    if rotary_dim == 64 && theta == 10_000_000.0 && pos < MAX_ROPE_POS && vec.len() >= 64 {
+        let tbl = ROPE_TABLE_10M.get_or_init(|| {
+            let mut inv_freq = [0.0f64; ROPE_HALF_64];
+            for i in 0..ROPE_HALF_64 {
+                inv_freq[i] = 1.0 / 10_000_000.0f64.powf((2 * i) as f64 / 64.0);
+            }
+            let mut cos = vec![0.0f32; MAX_ROPE_POS * ROPE_HALF_64];
+            let mut sin = vec![0.0f32; MAX_ROPE_POS * ROPE_HALF_64];
+            for p in 0..MAX_ROPE_POS {
+                let row = p * ROPE_HALF_64;
+                for i in 0..ROPE_HALF_64 {
+                    let a = (p as f64) * inv_freq[i];
+                    cos[row + i] = a.cos() as f32;
+                    sin[row + i] = a.sin() as f32;
+                }
+            }
+            RopeTable64 { cos, sin }
+        });
+        let row = pos * ROPE_HALF_64;
+        for i in 0..ROPE_HALF_64 {
+            let cos_a = tbl.cos[row + i];
+            let sin_a = tbl.sin[row + i];
+            let x0 = vec[i];
+            let x1 = vec[i + ROPE_HALF_64];
+            vec[i] = x0 * cos_a - x1 * sin_a;
+            vec[i + ROPE_HALF_64] = x0 * sin_a + x1 * cos_a;
+        }
+        return;
+    }
+    for i in 0..half {
+        let freq = 1.0 / theta.powf((2 * i) as f64 / (rotary_dim as f64));
+        let angle = (pos as f64) * freq;
+        let (sin_a, cos_a) = (angle.sin() as f32, angle.cos() as f32);
+        let x0 = vec[i];
+        let x1 = vec[i + half];
+        vec[i] = x0 * cos_a - x1 * sin_a;
+        vec[i + half] = x0 * sin_a + x1 * cos_a;
+    }
+}
+
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx512f")]
 #[inline]
@@ -954,6 +1133,181 @@ unsafe fn swiglu_avx512(gate: &[f32], up: &[f32], out: &mut [f32]) {
     }
 }
 
+#[inline]
+pub fn rmsnorm_std_zen5(x: &[f32], weight: &[f32], eps: f32, out: &mut [f32]) {
+    let n = x.len();
+    debug_assert_eq!(n, out.len());
+    debug_assert!(weight.len() >= n);
+    if n == 0 {
+        return;
+    }
+    if has_avx512_fma() {
+        #[cfg(target_arch = "x86_64")]
+        unsafe {
+            rmsnorm_std_avx512(x, weight, eps, out);
+            return;
+        }
+    }
+    let mut sq = 0.0f32;
+    for &v in x {
+        sq = v.mul_add(v, sq);
+    }
+    let inv = 1.0f32 / ((sq / (n as f32)) + eps).sqrt();
+    for i in 0..n {
+        out[i] = x[i] * inv * weight[i];
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,fma")]
+unsafe fn rmsnorm_std_avx512(x: &[f32], weight: &[f32], eps: f32, out: &mut [f32]) {
+    use std::arch::x86_64::*;
+    let n = x.len();
+    let xp = x.as_ptr();
+    let wp = weight.as_ptr();
+    let op = out.as_mut_ptr();
+    let mut acc = _mm512_setzero_ps();
+    let mut i = 0usize;
+    while i + 16 <= n {
+        let v = _mm512_loadu_ps(xp.add(i));
+        acc = _mm512_fmadd_ps(v, v, acc);
+        i += 16;
+    }
+    let mut sq = _mm512_reduce_add_ps(acc);
+    while i < n {
+        let v = *xp.add(i);
+        sq = v.mul_add(v, sq);
+        i += 1;
+    }
+    let inv = 1.0f32 / ((sq / (n as f32)) + eps).sqrt();
+    let inv_v = _mm512_set1_ps(inv);
+    i = 0;
+    while i + 16 <= n {
+        let v = _mm512_loadu_ps(xp.add(i));
+        let w = _mm512_loadu_ps(wp.add(i));
+        _mm512_storeu_ps(op.add(i), _mm512_mul_ps(_mm512_mul_ps(v, inv_v), w));
+        i += 16;
+    }
+    while i < n {
+        *op.add(i) = *xp.add(i) * inv * *wp.add(i);
+        i += 1;
+    }
+}
+
+#[inline]
+pub fn dot_bf16_f32_zen5(q: &[f32], k_bf16: &[u16]) -> f32 {
+    let n = q.len();
+    debug_assert!(k_bf16.len() >= n);
+    if has_avx512_fma() {
+        #[cfg(target_arch = "x86_64")]
+        unsafe {
+            return dot_bf16_f32_avx512(q, k_bf16);
+        }
+    }
+    let mut dot = 0.0f32;
+    for i in 0..n {
+        dot = q[i].mul_add(f32::from_bits((k_bf16[i] as u32) << 16), dot);
+    }
+    dot
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,fma")]
+unsafe fn dot_bf16_f32_avx512(q: &[f32], k_bf16: &[u16]) -> f32 {
+    use std::arch::x86_64::*;
+    let n = q.len();
+    let qp = q.as_ptr();
+    let kp = k_bf16.as_ptr();
+    let mut a0 = _mm512_setzero_ps();
+    let mut a1 = _mm512_setzero_ps();
+    let mut i = 0usize;
+    while i + 32 <= n {
+        let q0 = _mm512_loadu_ps(qp.add(i));
+        let k0 = _mm512_castsi512_ps(_mm512_slli_epi32(
+            _mm512_cvtepu16_epi32(_mm256_loadu_si256(kp.add(i) as *const __m256i)),
+            16,
+        ));
+        let q1 = _mm512_loadu_ps(qp.add(i + 16));
+        let k1 = _mm512_castsi512_ps(_mm512_slli_epi32(
+            _mm512_cvtepu16_epi32(_mm256_loadu_si256(kp.add(i + 16) as *const __m256i)),
+            16,
+        ));
+        a0 = _mm512_fmadd_ps(q0, k0, a0);
+        a1 = _mm512_fmadd_ps(q1, k1, a1);
+        i += 32;
+    }
+    while i + 16 <= n {
+        let q0 = _mm512_loadu_ps(qp.add(i));
+        let k0 = _mm512_castsi512_ps(_mm512_slli_epi32(
+            _mm512_cvtepu16_epi32(_mm256_loadu_si256(kp.add(i) as *const __m256i)),
+            16,
+        ));
+        a0 = _mm512_fmadd_ps(q0, k0, a0);
+        i += 16;
+    }
+    let mut dot = _mm512_reduce_add_ps(_mm512_add_ps(a0, a1));
+    while i < n {
+        dot = (*qp.add(i)).mul_add(f32::from_bits((*kp.add(i) as u32) << 16), dot);
+        i += 1;
+    }
+    dot
+}
+
+#[inline]
+pub fn weighted_accum_bf16_f32_zen5(dst: &mut [f32], v_bf16: &[u16], weight: f32) {
+    let n = dst.len();
+    debug_assert!(v_bf16.len() >= n);
+    if has_avx512_fma() {
+        #[cfg(target_arch = "x86_64")]
+        unsafe {
+            weighted_accum_bf16_f32_avx512(dst, v_bf16, weight);
+            return;
+        }
+    }
+    for i in 0..n {
+        dst[i] = weight.mul_add(f32::from_bits((v_bf16[i] as u32) << 16), dst[i]);
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,fma")]
+unsafe fn weighted_accum_bf16_f32_avx512(dst: &mut [f32], v_bf16: &[u16], weight: f32) {
+    use std::arch::x86_64::*;
+    let n = dst.len();
+    let dp = dst.as_mut_ptr();
+    let vp = v_bf16.as_ptr();
+    let wv = _mm512_set1_ps(weight);
+    let mut i = 0usize;
+    while i + 32 <= n {
+        let d0 = _mm512_loadu_ps(dp.add(i));
+        let v0 = _mm512_castsi512_ps(_mm512_slli_epi32(
+            _mm512_cvtepu16_epi32(_mm256_loadu_si256(vp.add(i) as *const __m256i)),
+            16,
+        ));
+        let d1 = _mm512_loadu_ps(dp.add(i + 16));
+        let v1 = _mm512_castsi512_ps(_mm512_slli_epi32(
+            _mm512_cvtepu16_epi32(_mm256_loadu_si256(vp.add(i + 16) as *const __m256i)),
+            16,
+        ));
+        _mm512_storeu_ps(dp.add(i), _mm512_fmadd_ps(wv, v0, d0));
+        _mm512_storeu_ps(dp.add(i + 16), _mm512_fmadd_ps(wv, v1, d1));
+        i += 32;
+    }
+    while i + 16 <= n {
+        let d0 = _mm512_loadu_ps(dp.add(i));
+        let v0 = _mm512_castsi512_ps(_mm512_slli_epi32(
+            _mm512_cvtepu16_epi32(_mm256_loadu_si256(vp.add(i) as *const __m256i)),
+            16,
+        ));
+        _mm512_storeu_ps(dp.add(i), _mm512_fmadd_ps(wv, v0, d0));
+        i += 16;
+    }
+    while i < n {
+        *dp.add(i) = weight.mul_add(f32::from_bits((*vp.add(i) as u32) << 16), *dp.add(i));
+        i += 1;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1160,6 +1514,64 @@ mod tests {
         assert_eq!(st_bat, st_seq, "conv1d batch final state must be bit-exact");
         for t in 0..batch - 1 {
             assert_eq!(snaps_bat[t], snaps_seq[t], "conv1d batch snap[{t}] must be bit-exact");
+        }
+    }
+
+    #[test]
+    fn test_sigmoid_gate_softmax_and_rope_parity() {
+        let n = 259usize;
+        let gate: Vec<f32> = (0..n).map(|i| ((i as f32) * 0.07 - 9.0).clamp(-12.0, 12.0)).collect();
+        let mut out_simd: Vec<f32> = (0..n).map(|i| ((i as f32) * 0.031).sin() * 2.5).collect();
+        let mut out_ref = out_simd.clone();
+        sigmoid_gate_mul_inplace_zen5(&mut out_simd, &gate);
+        for i in 0..n {
+            out_ref[i] *= 1.0f32 / (1.0f32 + (-gate[i]).exp());
+        }
+        let max_sig_err = out_simd
+            .iter()
+            .zip(&out_ref)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(max_sig_err < 1e-5, "sigmoid_gate_mul max_err={max_sig_err}");
+
+        let mut scores_simd: Vec<f32> = (0..197).map(|i| ((i as f32) * 0.13).cos() * 6.0).collect();
+        let mut scores_ref = scores_simd.clone();
+        fast_softmax_inplace_zen5(&mut scores_simd);
+        let max_s = scores_ref.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+        let mut sum = 0.0f32;
+        for s in &mut scores_ref {
+            *s = (*s - max_s).exp();
+            sum += *s;
+        }
+        for s in &mut scores_ref {
+            *s /= sum;
+        }
+        let max_sm_err = scores_simd
+            .iter()
+            .zip(&scores_ref)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(max_sm_err < 1e-5, "fast_softmax max_err={max_sm_err}");
+
+        for &pos in &[0usize, 17, 1024, 8191, 16383] {
+            let mut v_tbl: Vec<f32> = (0..128).map(|i| ((i as f32) * 0.05).sin()).collect();
+            let mut v_ref = v_tbl.clone();
+            apply_partial_rope_fast(&mut v_tbl, pos, 64, 10_000_000.0);
+            for i in 0..32 {
+                let freq = 1.0 / 10_000_000.0f64.powf((2 * i) as f64 / 64.0);
+                let angle = (pos as f64) * freq;
+                let (s, c) = (angle.sin() as f32, angle.cos() as f32);
+                let x0 = v_ref[i];
+                let x1 = v_ref[i + 32];
+                v_ref[i] = x0 * c - x1 * s;
+                v_ref[i + 32] = x0 * s + x1 * c;
+            }
+            let max_rope_err = v_tbl
+                .iter()
+                .zip(&v_ref)
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            assert!(max_rope_err < 1e-6, "rope pos={pos} max_err={max_rope_err}");
         }
     }
 }

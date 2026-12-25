@@ -885,6 +885,10 @@ fn build_npu_json(
         qwen4_json::Value::Bool(rep.driver_meets_min_32_0_203_311),
     );
     obj.insert(
+        "xrt_direct_available".into(),
+        qwen4_json::Value::Bool(rep.xrt_direct_available),
+    );
+    obj.insert(
         "flm_binary_path".into(),
         rep.flm_binary_path
             .clone()
@@ -953,13 +957,14 @@ fn render_npu_report_human(
         ctx.badge_blocked("MISSING FLM")
     };
     println!(
-        "  {} {} 设备={} ({}) | 驱动={} (>=32.0.203.311: {}) | 端口 {} 在线={} | 功耗={}",
+        "  {} {} 设备={} ({}) | 驱动={} (>=32.0.203.311: {}) | Direct-XRT={} | 端口 {} 在线={} | 功耗={}",
         ctx.bold("[4. XDNA 2 NPU]"),
         badge,
         rep.npu_device_detected,
         rep.npu_device_name,
         rep.driver_version.as_deref().unwrap_or("未检出"),
         rep.driver_meets_min_32_0_203_311,
+        rep.xrt_direct_available,
         flm_port,
         rep.sidecar_server_live,
         rep.recommended_pmode

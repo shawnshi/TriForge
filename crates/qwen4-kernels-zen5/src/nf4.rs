@@ -1289,4 +1289,58 @@ mod tests {
             assert_eq!(max_err, 0.0, "batch={batch} mismatch max_err={max_err}");
         }
     }
+
+    #[test]
+    fn test_nf4_batched_k8_matches_scalar() {
+        let mut nested_code = [0.0f32; 256];
+        for i in 0..256 {
+            nested_code[i] = ((i as f32) - 127.5) / 128.0;
+        }
+        let nested_bs = 256usize;
+        let out_rows = 131usize; // odd row tail check
+        let in_cols = 256usize;
+        let nblk_row = in_cols / 64;
+        let total_blks = out_rows * nblk_row;
+        let packed: Vec<u8> = (0..(out_rows * in_cols) / 2)
+            .map(|i| ((((i * 7 + 2) & 0x0f) << 4) | ((i * 11 + 5) & 0x0f)) as u8)
+            .collect();
+        let q_abs: Vec<u8> = (0..total_blks).map(|i| ((i * 13 + 3) & 0xff) as u8).collect();
+        let nested_abs: Vec<f32> = (0..(total_blks + nested_bs - 1) / nested_bs)
+            .map(|i| 0.12 + ((i % 5) as f32) * 0.05)
+            .collect();
+        let view = Nf4QuantStateView {
+            packed_weights: &packed,
+            q_absmax_u8: Some(&q_abs),
+            raw_absmax_f32: None,
+            nested_code: &nested_code,
+            nested_absmax: &nested_abs,
+            nested_offset: 0.15,
+            blocksize: 64,
+            nested_blocksize: nested_bs,
+            out_rows,
+            in_cols,
+        };
+        for &batch in &[8usize, 17, 32] {
+            let x: Vec<f32> = (0..batch * in_cols)
+                .map(|i| ((i as f32) * 0.051).sin() * 0.85)
+                .collect();
+            let mut qx = vec![QuantActBlock64::default(); batch * nblk_row];
+            for t in 0..batch {
+                quantize_activations_even_odd_w4a8(
+                    &x[t * in_cols..(t + 1) * in_cols],
+                    &mut qx[t * nblk_row..(t + 1) * nblk_row],
+                );
+            }
+            let mut y_got = vec![0.0f32; batch * out_rows];
+            nf4_w4a8_batched_gemm_st(&view, &qx, batch, &mut y_got);
+            let mut y_ref = vec![0.0f32; batch * out_rows];
+            nf4_rows_batched_scalar(&view, &qx, batch, 0, out_rows, y_ref.as_mut_ptr());
+            let max_err = y_got
+                .iter()
+                .zip(&y_ref)
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            assert!(max_err < 1e-3, "nf4 k8 batch={batch} max_err={max_err}");
+        }
+    }
 }

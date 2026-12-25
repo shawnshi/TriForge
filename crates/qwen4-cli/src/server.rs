@@ -7,17 +7,18 @@
 //! - `GET /v1/models`：动态聚合已加载主模型与 FastFlowLM NPU `npu/<tag>` 模型列表。
 
 use qwen4_json::{json, ToJson, Value};
+use std::collections::VecDeque;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{mpsc, Arc, Mutex};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use qwen4_core::tokenizer::ChatTurn;
+use qwen4_core::tokenizer::{is_qwen4_stop_token, ChatTurn};
 use qwen4_core::{
     NpuRoutingPolicy, Qwen4BareMetalEngine, Qwen4ChatFormatter, Qwen4ThinkingParser,
-    ReasoningEffort, SiliconTarget, TriSiliconScheduler,
+    ReasoningEffort, SequenceSlotState, SiliconTarget, TriSiliconScheduler,
 };
 use qwen4_hal_npu::NpuPowerMode;
 use qwen4_hal_win32::{query_memory_telemetry, query_power_supply_telemetry};
@@ -47,6 +48,294 @@ struct DaemonControlShared {
     last_npu_activity_unix_sec: Arc<AtomicU64>,
     npu_auto_reclaimed: Arc<AtomicBool>,
     shutdown_requested: Arc<AtomicBool>,
+    batch_dispatcher: ContinuousBatchDispatcher,
+}
+
+enum BatchTokenEvent {
+    PrefillDone {
+        prompt_tokens: usize,
+        prefill_ms: f64,
+        prefix_saved: usize,
+    },
+    Token(u32),
+    Done {
+        decode_ms: f64,
+        generated_tokens: usize,
+        prompt_tokens: usize,
+        prefill_ms: f64,
+        prefix_saved: usize,
+    },
+    Error(String),
+}
+
+struct BatchHttpJob {
+    prompt_ids: Vec<u32>,
+    sampling: qwen4_core::SamplingParams,
+    max_new_tokens: usize,
+    in_thinking: bool,
+    think_limit: usize,
+    close_trigger_token_id: u32,
+    close_tokens: Vec<u32>,
+    event_tx: mpsc::Sender<BatchTokenEvent>,
+}
+
+#[derive(Clone)]
+struct ContinuousBatchDispatcher {
+    tx: mpsc::Sender<BatchHttpJob>,
+    inflight: Arc<AtomicUsize>,
+    coalesce_ms: u64,
+    enabled: bool,
+    force_always: bool,
+}
+
+struct ActiveBatchEntry {
+    slot: SequenceSlotState,
+    event_tx: mpsc::Sender<BatchTokenEvent>,
+    decode_start: Instant,
+}
+
+struct InflightGuard(Arc<AtomicUsize>);
+impl Drop for InflightGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+impl ContinuousBatchDispatcher {
+    fn spawn(
+        engine: Arc<Mutex<Qwen4BareMetalEngine>>,
+        shutdown: Arc<AtomicBool>,
+    ) -> Self {
+        let enabled = match std::env::var("TRIFORGE_CONTINUOUS_BATCH") {
+            Ok(v) => {
+                let lv = v.trim().to_ascii_lowercase();
+                !(lv == "0" || lv == "false" || lv == "off" || lv == "no")
+            }
+            Err(_) => true,
+        };
+        let force_always = std::env::var("TRIFORGE_CONTINUOUS_BATCH")
+            .ok()
+            .map(|v| v.trim().eq_ignore_ascii_case("always"))
+            .unwrap_or(false);
+        let max_slots = std::env::var("TRIFORGE_MAX_BATCH_SLOTS")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .unwrap_or(16)
+            .clamp(2, 32);
+        let coalesce_ms = if enabled {
+            std::env::var("TRIFORGE_BATCH_COALESCE_MS")
+                .ok()
+                .and_then(|v| v.trim().parse::<u64>().ok())
+                .unwrap_or(3)
+        } else {
+            0
+        };
+        let (tx, rx) = mpsc::channel::<BatchHttpJob>();
+        let inflight = Arc::new(AtomicUsize::new(0));
+
+        if enabled {
+            thread::Builder::new()
+                .name("triforge-cb-sched".into())
+                .stack_size(16 * 1024 * 1024)
+                .spawn(move || {
+                    let mut pending: VecDeque<BatchHttpJob> = VecDeque::new();
+                    let mut active: Vec<ActiveBatchEntry> = Vec::new();
+                    let mut rng_counter: u64 = 0x9E37_79B9_7F4A_7C15;
+
+                    loop {
+                        if shutdown.load(Ordering::Acquire) && active.is_empty() && pending.is_empty()
+                        {
+                            break;
+                        }
+                        if active.is_empty() && pending.is_empty() {
+                            match rx.recv_timeout(Duration::from_millis(150)) {
+                                Ok(job) => pending.push_back(job),
+                                Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                                Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                            }
+                        }
+                        while let Ok(job) = rx.try_recv() {
+                            pending.push_back(job);
+                        }
+                        if active.is_empty() && pending.is_empty() {
+                            continue;
+                        }
+
+                        // Hold engine lock strictly for the duration of this admission + batch step
+                        let mut eg = match engine.lock() {
+                            Ok(g) => g,
+                            Err(_) => break,
+                        };
+
+                        // Admission loop with 32 GiB UMA memory guard
+                        while active.len() < max_slots && !pending.is_empty() {
+                            let allow_mem = if active.is_empty() {
+                                true
+                            } else {
+                                query_memory_telemetry()
+                                    .map(|m| {
+                                        (m.available_ram_bytes as f64)
+                                            / (1024.0 * 1024.0 * 1024.0)
+                                            >= 1.2
+                                    })
+                                    .unwrap_or(false)
+                            };
+                            if !allow_mem {
+                                break;
+                            }
+                            let job = pending.pop_front().unwrap();
+                            rng_counter = rng_counter.wrapping_add(0x517C_C1B7_2722_0A95);
+                            let mut slot = eg.create_sequence_slot(
+                                job.sampling,
+                                job.max_new_tokens,
+                                rng_counter,
+                            );
+                            slot.in_thinking = job.in_thinking;
+                            slot.think_limit = job.think_limit;
+                            slot.close_trigger_token_id = job.close_trigger_token_id;
+                            slot.close_tokens = job.close_tokens;
+
+                            match eg.prefill_into_slot(&mut slot, &job.prompt_ids) {
+                                Ok(first_tok) => {
+                                    let _ = job.event_tx.send(BatchTokenEvent::PrefillDone {
+                                        prompt_tokens: slot.prompt_tokens,
+                                        prefill_ms: slot.prefill_ms,
+                                        prefix_saved: slot.prefix_saved,
+                                    });
+                                    let mut alive = true;
+                                    if !is_qwen4_stop_token(first_tok) && slot.max_new_tokens > 0 {
+                                        alive = job
+                                            .event_tx
+                                            .send(BatchTokenEvent::Token(first_tok))
+                                            .is_ok();
+                                    }
+                                    if !alive || slot.finished {
+                                        let _ = job.event_tx.send(BatchTokenEvent::Done {
+                                            decode_ms: 0.0,
+                                            generated_tokens: slot.generated.len(),
+                                            prompt_tokens: slot.prompt_tokens,
+                                            prefill_ms: slot.prefill_ms,
+                                            prefix_saved: slot.prefix_saved,
+                                        });
+                                    } else {
+                                        active.push(ActiveBatchEntry {
+                                            slot,
+                                            event_tx: job.event_tx,
+                                            decode_start: Instant::now(),
+                                        });
+                                    }
+                                }
+                                Err(e) => {
+                                    let _ = job.event_tx.send(BatchTokenEvent::Error(e));
+                                }
+                            }
+                            // Drain any freshly queued jobs between prefills so they join this step
+                            while let Ok(more) = rx.try_recv() {
+                                pending.push_back(more);
+                            }
+                        }
+
+                        if !active.is_empty() {
+                            let mut slot_refs: Vec<&mut SequenceSlotState> =
+                                active.iter_mut().map(|e| &mut e.slot).collect();
+                            match eg.step_multi_slot_decode(&mut slot_refs) {
+                                Ok(next_toks) => {
+                                    for (entry, &tok) in active.iter_mut().zip(next_toks.iter()) {
+                                        if is_qwen4_stop_token(tok)
+                                            || entry.slot.generated.len() >= entry.slot.max_new_tokens
+                                        {
+                                            entry.slot.finished = true;
+                                            let _ = entry.event_tx.send(BatchTokenEvent::Done {
+                                                decode_ms: entry
+                                                    .decode_start
+                                                    .elapsed()
+                                                    .as_secs_f64()
+                                                    * 1000.0,
+                                                generated_tokens: entry.slot.generated.len(),
+                                                prompt_tokens: entry.slot.prompt_tokens,
+                                                prefill_ms: entry.slot.prefill_ms,
+                                                prefix_saved: entry.slot.prefix_saved,
+                                            });
+                                            continue;
+                                        }
+                                        entry.slot.generated.push(tok);
+                                        entry.slot.history.push(tok);
+                                        entry.slot.record_seen(tok);
+                                        if entry.slot.in_thinking
+                                            && tok == entry.slot.close_trigger_token_id
+                                        {
+                                            entry.slot.in_thinking = false;
+                                        }
+                                        if entry.event_tx.send(BatchTokenEvent::Token(tok)).is_err()
+                                        {
+                                            entry.slot.finished = true;
+                                            continue;
+                                        }
+                                        if entry.slot.in_thinking
+                                            && entry.slot.generated.len() >= entry.slot.think_limit
+                                            && !entry.slot.close_tokens.is_empty()
+                                        {
+                                            entry.slot.in_thinking = false;
+                                            let avail = entry
+                                                .slot
+                                                .max_new_tokens
+                                                .saturating_sub(entry.slot.generated.len());
+                                            let n_inj = entry.slot.close_tokens.len().min(avail);
+                                            for i in 0..n_inj {
+                                                let ct = entry.slot.close_tokens[i];
+                                                entry.slot.generated.push(ct);
+                                                entry.slot.history.push(ct);
+                                                entry.slot.record_seen(ct);
+                                                if entry
+                                                    .event_tx
+                                                    .send(BatchTokenEvent::Token(ct))
+                                                    .is_err()
+                                                {
+                                                    entry.slot.finished = true;
+                                                    break;
+                                                }
+                                            }
+                                        }
+                                        if entry.slot.generated.len() >= entry.slot.max_new_tokens {
+                                            entry.slot.finished = true;
+                                            let _ = entry.event_tx.send(BatchTokenEvent::Done {
+                                                decode_ms: entry
+                                                    .decode_start
+                                                    .elapsed()
+                                                    .as_secs_f64()
+                                                    * 1000.0,
+                                                generated_tokens: entry.slot.generated.len(),
+                                                prompt_tokens: entry.slot.prompt_tokens,
+                                                prefill_ms: entry.slot.prefill_ms,
+                                                prefix_saved: entry.slot.prefix_saved,
+                                            });
+                                        }
+                                    }
+                                    active.retain(|e| !e.slot.finished);
+                                }
+                                Err(err) => {
+                                    for entry in active.drain(..) {
+                                        let _ = entry
+                                            .event_tx
+                                            .send(BatchTokenEvent::Error(err.clone()));
+                                    }
+                                }
+                            }
+                        }
+                        drop(eg);
+                    }
+                })
+                .expect("failed to spawn continuous batch scheduler");
+        }
+
+        Self {
+            tx,
+            inflight,
+            coalesce_ms,
+            enabled,
+            force_always,
+        }
+    }
 }
 
 struct ChatRequestMessage {
@@ -208,6 +497,9 @@ pub fn serve_openai_http(
     }
 
     let runtime_cfg = load_config();
+    let shutdown_requested = Arc::new(AtomicBool::new(false));
+    let batch_dispatcher =
+        ContinuousBatchDispatcher::spawn(Arc::clone(&engine), Arc::clone(&shutdown_requested));
     let ctrl = DaemonControlShared {
         host: host.to_string(),
         bound_port,
@@ -218,7 +510,8 @@ pub fn serve_openai_http(
         npu_idle_timeout_minutes: Arc::new(AtomicU64::new(runtime_cfg.npu_idle_timeout_minutes)),
         last_npu_activity_unix_sec: Arc::new(AtomicU64::new(started)),
         npu_auto_reclaimed: Arc::new(AtomicBool::new(false)),
-        shutdown_requested: Arc::new(AtomicBool::new(false)),
+        shutdown_requested,
+        batch_dispatcher,
     };
     let mut last_npu_check_sec = started;
     if let Ok(mut eg) = engine.lock() {
@@ -2011,7 +2304,311 @@ fn handle_chat_completion(
         .unwrap_or_else(|| "unsloth/Qwen4-35B-A3B-unsloth-bnb-4bit".to_string());
 
     let max_gen_tokens = req.max_tokens.unwrap_or(2048).clamp(1, 8192);
-    let (raw_output, prompt_tok_actual, comp_tok_actual, est_tps, tel_opt, active_silicon_route) = {
+    let _inflight_guard = InflightGuard(Arc::clone(&ctrl.batch_dispatcher.inflight));
+    let prev_inflight = ctrl
+        .batch_dispatcher
+        .inflight
+        .fetch_add(1, Ordering::AcqRel);
+    if ctrl.batch_dispatcher.enabled && prev_inflight == 0 && ctrl.batch_dispatcher.coalesce_ms > 0
+    {
+        thread::sleep(Duration::from_millis(ctrl.batch_dispatcher.coalesce_ms));
+    }
+    let use_continuous_batch = ctrl.batch_dispatcher.enabled
+        && (ctrl.batch_dispatcher.force_always
+            || ctrl.batch_dispatcher.inflight.load(Ordering::Acquire) >= 2);
+
+    let (raw_output, prompt_tok_actual, comp_tok_actual, est_tps, tel_opt, active_silicon_route) =
+        if use_continuous_batch {
+            let (has_bound, bpe_opt, active_route, rocm_active) = {
+                let guard = engine.lock().unwrap();
+                let bpe = guard.cached_bpe.clone().or_else(|| {
+                    guard
+                        .safetensors
+                        .as_ref()
+                        .and_then(|st| st.shard_paths().first())
+                        .and_then(|p| p.parent())
+                        .and_then(|d| qwen4_core::SimpleTiktokenBpe::load_from_model_dir(d).ok())
+                        .map(Arc::new)
+                });
+                (
+                    guard.bound.is_some(),
+                    bpe,
+                    guard.active_silicon_route_label(),
+                    guard.rocm_prefill_active,
+                )
+            };
+            if has_bound {
+                let prompt_ids: Vec<u32> = if let Some(bpe) = &bpe_opt {
+                    bpe.encode_greedy(&formatted_prompt)
+                } else {
+                    formatted_prompt.bytes().map(|b| b as u32).collect()
+                };
+                let mut sampling = qwen4_core::SamplingParams::for_effort(effort);
+                if let Some(t) = req.temperature {
+                    sampling.temperature = t.clamp(0.0, 2.0);
+                }
+                if let Some(p) = req.top_p {
+                    sampling.top_p = p.clamp(0.01, 1.0);
+                }
+                if let Some(k) = req.top_k {
+                    sampling.top_k = k.clamp(1, 2048);
+                }
+                let mut in_thinking = false;
+                let mut think_limit = 0usize;
+                let mut close_trigger_token_id = 0u32;
+                let mut close_tokens = Vec::new();
+                if let Some(lim) = qwen4_core::compute_thinking_budget_limit(
+                    max_gen_tokens,
+                    effort != ReasoningEffort::Off,
+                ) {
+                    if let Some(bpe) = &bpe_opt {
+                        if let Some(close_id) = bpe.special_token_id("</think>") {
+                            let ctoks = bpe.encode_with_special("</think>\n", true);
+                            if ctoks.first() == Some(&close_id) && ctoks.len() <= 4 {
+                                in_thinking = true;
+                                think_limit = lim;
+                                close_trigger_token_id = close_id;
+                                close_tokens = ctoks;
+                            }
+                        }
+                    }
+                }
+                let (event_tx, event_rx) = mpsc::channel::<BatchTokenEvent>();
+                let job = BatchHttpJob {
+                    prompt_ids: prompt_ids.clone(),
+                    sampling,
+                    max_new_tokens: max_gen_tokens,
+                    in_thinking,
+                    think_limit,
+                    close_trigger_token_id,
+                    close_tokens,
+                    event_tx,
+                };
+                let _ = ctrl.batch_dispatcher.tx.send(job);
+
+                if req.stream {
+                    let created_ts = now_unix_secs();
+                    let stream_id = format!("chatcmpl-cb-{created_ts}");
+                    let sse_hdr = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream; charset=utf-8\r\nAccess-Control-Allow-Origin: *\r\nCache-Control: no-cache\r\nX-Silicon-Route: {active_route}-cb\r\nConnection: close\r\n\r\n"
+                    );
+                    stream.write_all(sse_hdr.as_bytes())?;
+                    stream.flush()?;
+
+                    let mut parser = Qwen4ThinkingParser::new(effort);
+                    let mut pending_utf8: Vec<u8> = Vec::with_capacity(64);
+                    let mut stream_broken = false;
+                    let mut p_tok = prompt_ids.len();
+                    let mut c_tok = 0usize;
+                    let mut prefill_ms = 0.0f64;
+                    let mut decode_ms = 1.0f64;
+
+                    let emit_delta = |st: &mut TcpStream, r_part: &str, c_part: &str| -> bool {
+                        if r_part.is_empty() && c_part.is_empty() {
+                            return true;
+                        }
+                        let mut delta_map = qwen4_json::Map::new();
+                        if !r_part.is_empty() {
+                            delta_map.insert(
+                                "reasoning_content".into(),
+                                Value::String(r_part.to_string()),
+                            );
+                        }
+                        if !c_part.is_empty() {
+                            delta_map.insert("content".into(), Value::String(c_part.to_string()));
+                        }
+                        let chunk = json!({
+                            "id": stream_id,
+                            "object": "chat.completion.chunk",
+                            "created": created_ts,
+                            "model": model_name,
+                            "choices": [{"index": 0, "delta": Value::Object(delta_map), "finish_reason": null}]
+                        });
+                        if write!(st, "data: {chunk}\n\n").is_err() || st.flush().is_err() {
+                            return false;
+                        }
+                        true
+                    };
+
+                    for ev in event_rx {
+                        match ev {
+                            BatchTokenEvent::PrefillDone {
+                                prompt_tokens,
+                                prefill_ms: pm,
+                                ..
+                            } => {
+                                p_tok = prompt_tokens;
+                                prefill_ms = pm;
+                            }
+                            BatchTokenEvent::Token(tid) => {
+                                c_tok += 1;
+                                if let Some(bpe) = &bpe_opt {
+                                    bpe.decode_bytes_into(&[tid], &mut pending_utf8);
+                                } else {
+                                    pending_utf8.push((tid & 0xff) as u8);
+                                }
+                                let piece = qwen4_core::drain_valid_utf8_prefix(&mut pending_utf8);
+                                if !piece.is_empty() {
+                                    let (rp, cp) = parser.feed(&piece);
+                                    if !emit_delta(stream, &rp, &cp) {
+                                        stream_broken = true;
+                                        break;
+                                    }
+                                }
+                            }
+                            BatchTokenEvent::Done {
+                                decode_ms: dm,
+                                generated_tokens,
+                                prompt_tokens,
+                                prefill_ms: pm,
+                                ..
+                            } => {
+                                decode_ms = dm.max(1e-3);
+                                c_tok = generated_tokens;
+                                p_tok = prompt_tokens;
+                                prefill_ms = pm;
+                                break;
+                            }
+                            BatchTokenEvent::Error(err) => {
+                                append_daemon_log("ERROR", "hyperengine::cb", &err);
+                                break;
+                            }
+                        }
+                    }
+
+                    if !stream_broken {
+                        if !pending_utf8.is_empty() {
+                            let tail_str = String::from_utf8_lossy(&pending_utf8);
+                            let (rp, cp) = parser.feed(&tail_str);
+                            if !emit_delta(stream, &rp, &cp) {
+                                return Ok(());
+                            }
+                        }
+                        let (r_tail, c_tail) = parser.flush();
+                        if !emit_delta(stream, &r_tail, &c_tail) {
+                            return Ok(());
+                        }
+                        let finish_reason = if c_tok >= max_gen_tokens {
+                            "length"
+                        } else {
+                            "stop"
+                        };
+                        let prefill_sec = (prefill_ms / 1000.0 * 1000.0).round() / 1000.0;
+                        let tps = (c_tok as f64) / (decode_ms / 1000.0).max(1e-6);
+                        let tps_r2 = (tps * 100.0).round() / 100.0;
+                        let chunk_end = json!({
+                            "id": stream_id,
+                            "object": "chat.completion.chunk",
+                            "created": created_ts,
+                            "model": model_name,
+                            "choices": [{"index": 0, "delta": {}, "finish_reason": finish_reason}],
+                            "usage": {
+                                "prompt_tokens": p_tok,
+                                "completion_tokens": c_tok,
+                                "total_tokens": p_tok + c_tok,
+                                "prefill_duration_ttft": prefill_sec,
+                                "decoding_speed_tps": tps_r2,
+                                "estimated_tok_per_sec": tps_r2
+                            }
+                        });
+                        let _ = write!(stream, "data: {chunk_end}\n\ndata: [DONE]\n\n");
+                        let _ = stream.flush();
+                    }
+                    return Ok(());
+                }
+
+                let mut gen_ids = Vec::with_capacity(max_gen_tokens);
+                let mut p_tok = prompt_ids.len();
+                let mut prefill_ms = 0.0f64;
+                let mut decode_ms = 1.0f64;
+                let mut prefix_saved = 0usize;
+                for ev in event_rx {
+                    match ev {
+                        BatchTokenEvent::PrefillDone {
+                            prompt_tokens,
+                            prefill_ms: pm,
+                            prefix_saved: ps,
+                        } => {
+                            p_tok = prompt_tokens;
+                            prefill_ms = pm;
+                            prefix_saved = ps;
+                        }
+                        BatchTokenEvent::Token(tid) => gen_ids.push(tid),
+                        BatchTokenEvent::Done {
+                            decode_ms: dm,
+                            prompt_tokens,
+                            prefill_ms: pm,
+                            prefix_saved: ps,
+                            ..
+                        } => {
+                            decode_ms = dm.max(1e-3);
+                            p_tok = prompt_tokens;
+                            prefill_ms = pm;
+                            prefix_saved = ps;
+                            break;
+                        }
+                        BatchTokenEvent::Error(err) => {
+                            append_daemon_log("ERROR", "hyperengine::cb", &err);
+                            break;
+                        }
+                    }
+                }
+                let c_tok = gen_ids.len();
+                let d_tps = (c_tok as f64) / (decode_ms / 1000.0).max(1e-6);
+                let p_tps = (p_tok as f64) / (prefill_ms / 1000.0).max(1e-6);
+                let decoded = if let Some(bpe) = &bpe_opt {
+                    bpe.decode(&gen_ids)
+                } else {
+                    String::from_utf8_lossy(
+                        &gen_ids.iter().map(|&x| (x & 0xff) as u8).collect::<Vec<u8>>(),
+                    )
+                    .into_owned()
+                };
+                let tel = qwen4_core::DecodeTelemetry {
+                    prompt_tokens: p_tok,
+                    generated_tokens: c_tok,
+                    prefill_ms,
+                    decode_ms,
+                    prefill_tok_per_sec: p_tps,
+                    decode_tok_per_sec: d_tps,
+                    mtp_accepted_drafts: 0,
+                    prefix_cache_saved_tokens: prefix_saved,
+                    engram_cache_hits: 0,
+                    engram_nvme_reads: 0,
+                    engram_delta_cache_hits: 0,
+                    engram_delta_nvme_reads: 0,
+                    decode_main_layers_ms: decode_ms,
+                    decode_main_lm_head_ms: 0.0,
+                    decode_mtp_layers_ms: 0.0,
+                    decode_mtp_lm_head_ms: 0.0,
+                    decode_sample_ms: 0.0,
+                    decode_verify_snap_ms: 0.0,
+                    decode_turns: c_tok,
+                    decode_draft_proposed: 0,
+                    decode_gdn_ms: 0.0,
+                    decode_gdn_proj_ms: 0.0,
+                    decode_gdn_conv_ms: 0.0,
+                    decode_gdn_core_ms: 0.0,
+                    decode_qsa_ms: 0.0,
+                    decode_mhc_ms: 0.0,
+                    decode_moe_ms: 0.0,
+                    decode_ple_ms: 0.0,
+                    rocm_prefill_active: rocm_active,
+                    rocm_kernel_dispatches: 0,
+                };
+                (decoded, p_tok, c_tok, d_tps, Some(tel), active_route)
+            } else {
+                let est_p = formatted_prompt.len() / 4;
+                (
+                    "[本地权重待挂载]".to_string(),
+                    est_p,
+                    0,
+                    0.0,
+                    None,
+                    active_route,
+                )
+            }
+        } else {
         let mut guard = engine.lock().unwrap();
         let active_route = guard.active_silicon_route_label();
         if guard.bound.is_some() {
