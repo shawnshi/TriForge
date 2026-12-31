@@ -20,19 +20,19 @@
 
 TriForge 通过 **Win32 IOCP 无缓冲 NVMe 直读 + Zen 5 `AVX-512 VBMI/VNNI` `W4A8` 融合核 + Radeon 880M `gfx1150` Wave32 HIP 协同 + FastFlowLM `Q4NX` XDNA 2 NPU 旁路分流**，将主模型活跃物理内存工作集压至 **`~10.05 GiB`**，在单台 32 GB 笔记本上实现主引擎与 NPU 旁路模型的安全常驻共存。
 
-## 二、HyperEngine v2.1 核心特性与实测加速基准
+## 二、HyperEngine v2.2 核心特性与实测加速基准
 
-| 优化维度 | Python `bnb-4bit` / Rust v1.0 基线 | TriForge HyperEngine v2.1 裸金属机制 | 实测收益指标 | 
+| 优化维度 | Python `bnb-4bit` / Rust v1.0 基线 | TriForge HyperEngine v2.2 裸金属机制 | 实测收益指标 | 
 | ----- | ----- | ----- | ----- | 
 | **NF4 路由专家算子** | 逐块反量化为 FP32 + 频繁水平规约 | 紧凑 `QuantActBlock64`（`128B → 72B`）+ `vpermb` / `vpdpbusd` + `HotMoE` 4-bit 面板缓存（默认 `K=256`, `bits=4`）+ 4 行缓存隔离 `SpinPool`（按 `EfficiencyClass` P/E 核绑定） | **30.48x** 算子加速；稳态单流 Decode **`25.75–40.13 tok/s`** |
-| **长提示词 Prefill** | 逐 Token 串行 `GEMV`，反复扫过专家权重 | **`MAX_SPAN_BATCH = 1024`**（自 128 升级）+ GDN 分块 WY / 批量 AVX-512 核 + QSA 4-query 稀疏并集位掩码注意力 + **Radeon 880M `gfx1150` `B >= 64` 形状自检门控**（短提示词 `<64` 零派发） | `778 tok` 冷 Prefill **`145.92 tok/s`**（相对 `v2.1.3` 基线 `109.8` **`+32.9%`**）；`6497 tok` **`44.31s / 146.62 tok/s`** |
-| **持久化跨重启前缀缓存** | 每轮重复计算全部 System Prompt 与历史 | **`RadixPrefixCache`**（16-Token 对齐 + 落盘 `TFRDX001` 持久化 + 内存热快照，含仅内存态 `dflash2_kv_snapshot`） | `778 tok` 热命中 **`0.122s / 6,395 tok/s`**（`PARITY=True`）；`6497 tok` **`0.062s / 104,363 tok/s`**（对比 `109.8` 基线 **~950x**） |
+| **长提示词 Prefill** | 逐 Token 串行 `GEMV`，反复扫过专家权重 | **`MAX_SPAN_BATCH = 1024`**（自 128 升级）+ GDN 分块 WY / 批量 AVX-512 核 + QSA 4-query 稀疏并集位掩码注意力 + **Radeon 880M `gfx1150` `Q4_K/Q5_K/Q6_K/Q8_0` 原生 WMMA + 平衡 GPU/CPU 并发切分与 `rocm_plans_v2` 缓存（`max_chunk=512`）** | `bnb-4bit` `778 tok` **`145.92 tok/s`**（`+32.9%`）；`GGUF` `12288×2048` **`2.08x`**、无缓存 `P1024` **`37.49 tok/s`**（续写 `931t` **`58.59 tok/s`**） |
+| **持久化跨重启前缀缓存** | 每轮重复计算全部 System Prompt 与历史 | **`RadixPrefixCache`**（16-Token 对齐 + 落盘 **`TFRDX002`**，向下兼容 `TFRDX001`，支持 `BF16` KV / `FP32` GDN 状态 + 内存热快照，含仅内存态 `dflash2_kv_snapshot`） | `778 tok` 热命中 **`0.122s / 6,395 tok/s`**（`PARITY=True`）；`6497 tok` **`0.062s / 104,363 tok/s`**（对比 `109.8` 基线 **~950x**） |
 | **连续批处理并发调度** | 仅支持单请求串行执行 | 微窗口合批（`3 ms`）+ `generate_multi_slot_batch` 多槽共享权重扫描 + per-slot 融合 `lm_head` Top-K 采样 | `UNIQUE_B16` 聚合解码 **`127.10 tok/s`**（`E2E 45.42 tok/s`, `16/16 OK`）；`SHARED_B16` **`63.38 tok/s`**（`saved=5408`） |
-| **推测解码与按需 DFlash2** | 每次全层内存扫描仅生成 1 个 Token | 默认启用 **自适应 `MTP (max_k=4)` + `PLD (K=16)`**（`408 MiB` 只读 mmap Q4 专家缓存）；新增原生零依赖 **`DFlash2DraftModel`**（`dflash2.rs`，按需开启 `TRIFORGE_DFLASH2_DIR=auto|<path>`） | 默认路径 **`25.75–40.13 tok/s`**；按需 `DFlash2` 代码 `T3_RUST_T1` 接受率 **`43.6%`（4.04 tok/turn）**、`30.66 tok/s`（`T2=33.39`） |
-| **稠密投影与 GDN 核** | BF16 / Q8 稠密投影与标量 GDN 递推 | **默认 `--dense-q4`** + **预计算 RoPE 表** + **`vrcp14ps + 1 NR`** + 硬件 **`AVX-512BF16` GDN** + AVX-512 BF16 KV 点积/累加与 RMSNorm（`simd_ops.rs`） | Zen 5 GDN **`0.015 ms/step`**；GPU **`0.190 ms`**（旧 `4.245 ms`，**`22.3x`**，`cosine=0.999999`） |
-| **冷启动与首次缺页消除** | 冷态 MoE 专家触发 ~545K 次硬缺页 | 低优先级后台 MoE/MTP 预热线程 + **Zipf 热专家持久化 (`moe_hot_experts_v1.bin`)** + 紧凑内存护栏（默认上限 **`8.0 GiB`**、`Free >= 4.5 GiB`，推理期瞬时让行） | `MoE-Cold` `moe` **`-39.4%`**；空载 `WS` **`9.35 GiB`**、`MemComp` **`0.69–0.87 GiB`** |
+| **推测解码与按需 DFlash2** | 每次全层内存扫描仅生成 1 个 Token | 默认启用 **自适应 `MTP (max_k=4)` + `PLD (K=16)` + P3 无损 Top-2 双候选推测树验证（`TRIFORGE_MTP_TREE=1`, `MARGIN=2.2`）**；可选原生零依赖 **`DFlash2DraftModel`**（`dflash2.rs`，按需开启 `TRIFORGE_DFLASH2_DIR=auto\|<path>`） | `bnb-4bit` **`25.75–40.13 tok/s`**；`GGUF` `DEC_ZH` 热解码 **`+15.9%`**（alt 命中 `25.0%`）；按需 `DFlash2` 代码 `T3_RUST_T1` **`43.6% / 30.66 tok/s`** |
+| **稠密投影与 GDN 核** | BF16 / Q8 稠密投影与标量 GDN 递推 | **默认 `--dense-q4`**（`bnb-4bit`）/ **无损原生 `Q8_0`/K-quant**（`GGUF`）+ **预计算 RoPE 表** + **`vrcp14ps + 1 NR`** + 硬件 **`AVX-512BF16` GDN** + AVX-512 BF16 KV 点积/累加与 RMSNorm（`simd_ops.rs`） | Zen 5 GDN **`0.015 ms/step`**；GPU **`0.190 ms`**（旧 `4.245 ms`，**`22.3x`**，`cosine=0.999999`） |
+| **冷启动与首次缺页消除** | 冷态 MoE 专家触发 ~545K 次硬缺页 | 低优先级后台 MoE/MTP 预热线程 + **Zipf 热专家持久化 (`moe_hot_experts_v1.bin`)** + 按物理内存动态预算（默认 **`物理内存 − 6.25 GiB`**、`Free >= 1.0 GiB` + 专家 LRU 降级，推理期瞬时让行） | `MoE-Cold` `moe` **`-39.4%`**；空载 `WS` **`9.35 GiB`**、`MemComp` **`0.69–0.87 GiB`** |
 | **推理期动态堆分配** | 每 Token 约 360 次 `Vec` 分配与释放 | **`AlignedExecutionWorkspace`** 64 字节缓存行对齐静态内存池，全链路复用预分配切片 | **0 次** 堆分配 / Token（私有堆 **`1.57–1.84 GiB`**） |
-| **128K 上下文状态内存** | 10 层 QSA FP32/BF16 KV + 30 层 FP32 GDN 约 `2,620 MiB` | Group-32 对称 **`INT4` QSA KV 缓存**（`320 B/tok`）+ **`BF16` GDN 循环状态**（`1 MiB/层`） | **6.1x** 状态内存压缩（降至 `430 MiB`） |
+| **128K 上下文状态内存** | 10 层 QSA FP32/BF16 KV + 30 层 FP32 GDN 约 `2,620 MiB` | 默认 **`BF16` QSA KV + `BF16` GDN 循环状态**（高保真）；可选 `TRIFORGE_KV_PRECISION=int4`（Group-32 对称 `INT4`，`320 B/tok`） | 可选 `int4` 模式下 **6.1x** 状态内存压缩（降至 `430 MiB`） |
 | **活跃物理内存工作集** | BF16 原版 `113.7 GB` / Python 映射 `>45.4 GB` | `FILE_FLAG_NO_BUFFERING` IOCP 异步直读 20.5 GB FP8 `engram`（`SECTOR_DEDUP_CAP=16384`）+ 同卷 NTFS 硬链接 NPU staging + XDNA 2 NPU 5s 误回收修复 | 空载 **`9.35 GiB`**（Private **`1.57 GiB`**，推理后 **`1.73–1.84 GiB`**） |
 | **思考预算与 `auto` 分级** | 默认 `high` 长思考易耗尽小 `Max` 导致空正文 | 35B 主引擎 **`auto` 内容复杂度分级**（`Off / Low / High`）+ **Thinking Budget Guard**（为正文预留 `max(30%, 96)` Token 并自动注入 `</think>\n`）+ 准确 `finish_reason: "length"` | 任意 `Max >= 128` 稳定输出正文 |
 | **一体化管理控制面** | 需额外安装 Node.js / Python WebUI | 单一 `triforge.exe`（`3.45 MiB`）编译内嵌响应式 Web 控制台（`/ui`）+ 完整 Foundry Local CLI 语法 + Win32 无窗口后台守护进程 | **0 外部运行时依赖** |
@@ -145,16 +145,16 @@ flowchart TB
 
     Router -->|"轻量问答 / 离电续航 / Embeddings / ASR"| NPU["AMD XDNA 2 NPU 50 TOPS (FastFlowLM Q4NX 旁路 <2W)"]
     Router -->|"长上下文摘要预处理级联 (AuxiliaryPrepass)"| NPU
-    NPU -.->|"压缩槽位注入"| MainEngine["HyperEngine 35B 主推理图 (Qwen4-35B-A3B-unsloth-bnb-4bit)"]
+    NPU -.->|"压缩槽位注入"| MainEngine["HyperEngine 35B 主推理图 (GGUF UD-Q4_K_XL / bnb-4bit)"]
     Router -->|"深度代码 / 数学推演 / xhigh 思考模式"| MainEngine
 
     subgraph Unified32G["32.0 GB LPDDR5x 统一内存织网 (27.8 GiB Windows 可用 + 4.2 GiB BIOS UMA)"]
         MainEngine --> Zen5["Zen 5 AVX-512 (VBMI vpermb + VNNI vpdpbusd W4A8 + _mm_pause 自旋池)"]
-        MainEngine --> RDNA["Radeon 880M gfx1150 (hipHostRegister 零拷贝 + M=64xN=64 WMMA ROI 长 Prefill)"]
-        MainEngine --> Arena["AlignedExecutionWorkspace (0 HeapAlloc/tok + INT4 QSA KV + RadixPrefixCache)"]
+        MainEngine --> RDNA["Radeon 880M gfx1150 (hipHostRegister 零拷贝 + Q4_K/Q5_K/Q6_K/Q8_0 WMMA 平衡切分 Prefill)"]
+        MainEngine --> Arena["AlignedExecutionWorkspace (0 HeapAlloc/tok + BF16/INT4 QSA KV + RadixPrefixCache v2)"]
     end
 
-    MainEngine -->|"Layer-2 16行/tok (2 KiB) 超前预取"| NVMe["Win32 IOCP 无缓冲 NVMe DMA (20.5 GB FP8 Engram 零页缓存污染)"]
+    MainEngine -->|"Layer-2 16行/tok (2 KiB) 超前预取"| NVMe["Win32 IOCP 无缓冲 NVMe DMA (20.5 GB FP8 / 11.52 GB IQ4_NL Engram 零页缓存污染)"]
 
 ```
 
@@ -184,7 +184,7 @@ $$
 | `crates/qwen4-hal-rocm` | 硬件抽象层 | 优先加载 `System32\amdhip64_7.dll`，管理 `HIP_HOST_MALLOC_COHERENT` / `hipHostRegister` 零拷贝视图（`RocmZeroCopyView`）、`RocmPrefillArena` 多槽异步发射、AVX-512 `i8` 激活暂存与 `hipModuleUnload` 安全释放 | 
 | `crates/qwen4-hal-npu` | 硬件抽象层 | AMD XDNA 2 NPU 跨分支驱动版本校验（OEM/MCDM）、修正版 32 GB 双红线准入守卫、同卷硬链接文本 staging、`flm.exe` 生命周期与带超时分块 SSE 代理客户端 | 
 | `crates/qwen4-kernels-zen5` | 算子内核层 | 紧凑 `QuantActBlock64`（`72B`）、`AVX-512 VBMI+VNNI` `W4A8` NF4、`W8A8`/`Q4_0` 动态窃取 L2 核、**`ggml_quants.rs` 原生 `Q4_K/Q5_K/Q6_K/Q8_0/IQ4_NL` 批量核**、**`gdn.rs` 分块 WY / 批量及 `alt_slot0` 零拷贝双分支 GDN**、**`q8_dense.rs` per-slot 融合 `lm_head` Top-K** 与 **`simd_ops.rs` AVX-512 BF16 KV / RMSNorm** 核 |
-| `crates/qwen4-core` | 推理引擎层 | 40 层 `3×GDN + 1×QSA`、**`gguf.rs` 原生 GGUF v2/v3 解析器**、**`MAX_SPAN_BATCH=1024`**、持久化 **`RadixPrefixCache (TFRDX001)`**、**`HotMoE` 面板缓存**、**P3 Top-2 双候选推测树验证**、**多槽连续批处理**、**原生零依赖 `dflash2.rs`**（按需挂载）与 `TriSiliconScheduler` |
+| `crates/qwen4-core` | 推理引擎层 | 40 层 `3×GDN + 1×QSA`、**`gguf.rs` 原生 GGUF v2/v3 解析器**、**`MAX_SPAN_BATCH=1024`**、持久化 **`RadixPrefixCache (TFRDX002/v1)`**、**`HotMoE` 面板缓存**、**P3 Top-2 双候选推测树验证**、**多槽连续批处理**、**原生零依赖 `dflash2.rs`**（按需挂载）与 `TriSiliconScheduler` |
 | `crates/qwen4-cli` | 控制面与入口 | 编译输出 `triforge.exe`，提供 Foundry Local 兼容 CLI、**微窗口并发合批调度**、`/v1/eval/logprobs`（teacher-forcing PPL/KL 评估）、诚实动态 `silicon_route` OpenAI HTTP/SSE 服务与 `/foundry/admin/*` 管理接口 |
 | `crates/qwen4-cli/ui/console.html` | 内嵌前端 | 响应式单文件可视化管理控制台（模型管理、32 GB 内存圆环遥测、服务启停、API 端口热更新、交互式 CLI 终端与三硅路由测试） |
 | `kernels/gfx1150_qwen4.hip` | GPU 内核 | RDNA 3.5（`gfx1150`）原生 `v_wmma_i32_16x16x16_iu8`（`M=64xN=64` 双缓冲 LDS，覆盖 `CompactQ4` / **`Q4_K` / `Q5_K` / `Q6_K` / `Q8_0`**）、Wave32 `sdot4` NF4 与修复版 BF16 GDN 内核 |
@@ -201,7 +201,7 @@ $$
 | **操作系统** | Windows 11 x64 (23H2 / 24H2+) | Windows 11 24H2+（开启卓越性能电源计划与 `SeLockMemoryPrivilege`） | 
 | **处理器与内存** | 支持 AVX2 的 x86_64 处理器，16 GB+ 内存 | **AMD Ryzen AI 9 H 365 / HX 370 (Zen 5)**，**32.0 GB LPDDR5x**（BIOS UMA 设为 `4 GB` 或 `Auto`） | 
 | **Rust 编译链** | `rustup` (`x86_64-pc-windows-msvc` stable) | Rust 1.82+ MSVC（`winget install --id Rustlang.Rustup -e`） | 
-| **Radeon 880M 加速** | 可选（未安装时自动使用 Zen 5 AVX-512 满速运行） | [AMD ROCm 10.2 Windows SDK](https://rocm.docs.amd.com/projects/ai-ecosystem/en/latest/frameworks/pytorch/install.html)（含 `amdhip64.dll` 与 `hipcc --offload-arch=gfx1150`） | 
+| **Radeon 880M 加速** | 可选（未安装时自动使用 Zen 5 AVX-512 满速运行） | [AMD ROCm 7.2 Windows SDK](https://rocm.docs.amd.com/projects/ai-ecosystem/en/latest/frameworks/pytorch/install.html)（含 `amdhip64_7.dll` 与 `hipcc --offload-arch=gfx1150`） | 
 | **XDNA 2 NPU 旁路** | 可选（未安装时自动将全部流量路由至主引擎） | AMD NPU 驱动 **`>= 32.0.203.311`** + [FastFlowLM (`flm-setup.msi`)](https://github.com/ROCm/FastFlowLM) | 
 
 ### 2. 直接下载 Release 包或三步源码编译
@@ -229,9 +229,10 @@ Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass
 cargo test --workspace --offline
 cargo build --release --offline --bins
 
-# 第三步：后台启动守护进程（默认不自动预热 NPU，可在 Web 控制台一键加载或用 CLI 加载）
+# 第三步：后台启动守护进程（默认推荐原生 GGUF，亦支持 Qwen4-35B-A3B-unsloth-bnb-4bit）
+# 可选拉取 GGUF 分片：.\scripts\pull_qwen4_gguf.ps1 或 python .\scripts\pull_qwen4_modelscope.py
 .\target\release\triforge.exe config set `
-    --model-dir "D:\projects\TriForge\models\Qwen4-35B-A3B-unsloth-bnb-4bit" `
+    --model-dir "D:\projects\TriForge\models\Qwen4-35B-A3B-GGUF\UD-Q4_K_XL" `
     --cache-dir "D:\projects\TriForge\models" `
     --port 8000 `
     --idle-timeout 30 `
@@ -272,6 +273,9 @@ cargo build --release --offline --bins
 | `--dense-q4` / `--dense-q8`（`TRIFORGE_DENSE_Q4=0` / `TRIFORGE_DENSE_Q8=1`） | `--dense-q4` | 默认启用 4-row-tiled BF16 缩放 Q4 稠密矩阵核，可显式回退 Q8 |
 | `--high-precision`（`TRIFORGE_HIGH_PRECISION=1`） | 关闭 | 高保真精度档位：组合启用 `dense-q8` + 敏感层原生 BF16×FP32（Router/HC/Indexer/GDN `in_proj_a/b`）+ 10 层 QSA KV `BF16` + 30 层 GDN 循环状态 `FP32` |
 | `TRIFORGE_SENSITIVE_BF16` / `TRIFORGE_KV_PRECISION` / `TRIFORGE_GDN_STATE` | `0` / `bf16` / `bf16` | 可选细粒度消融覆写（`1\|0`、`bf16\|int4`、`fp32\|bf16`），用于单独评估各高保真维度收益 |
+| `TRIFORGE_GGUF_DENSE_Q4` | `0` | GGUF 后端稠密投影开关：默认 `0` 保持无损原生 `Q8_0`/K-quant；设为 `1` 启用 CompactQ4 缓存（`TFGDQ401`） |
+| `TRIFORGE_HOT_MOE_GGUF_MODE` | `native` | GGUF 热专家缓存模式：默认无损原生 GGUF 热缓存；设为 `q4` 启用有损 CompactQ4（`TFHMG002`） |
+| `TRIFORGE_LM_HEAD_Q8` | `0` | 设为 `1` 强制启用 Q8 LM Head（默认按模型精度自动选择） |
 | `TRIFORGE_MTP_K` | `1` | 原生 `mtp.layers.0` 推测解码草稿步数（支持 `0` 关闭 / `1` 推荐 / `2`） |
 | `TRIFORGE_MTP_Q4_CACHE` | `%USERPROFILE%\.qwen4_foundry\cache\mtp_experts_q4_v1.bin` | `408 MiB` 只读 mmap MTP Q4 专家缓存路径，设为 `off`/`0` 可关闭落盘缓存 |
 | `TRIFORGE_BG_PREFETCH` | `1` | 守护进程空闲期后台低优先级预热 MoE/MTP 专家；设为 `0`/`off` 关闭 |
@@ -283,7 +287,7 @@ cargo build --release --offline --bins
 | `TRIFORGE_MTP_TREE` / `TRIFORGE_MTP_TREE_MARGIN` | `1` / `2.2` | 无损 Top-2 双候选推测树验证开关及启用 margin 阈值（仅贪心解码在低置信首草稿位附挂次优分支） |
 | `TRIFORGE_PROFILE_DECODE` | `0` | 设为 `1` 打印 `[mtp-tree]` 提议数、alt 命中率与 `tok/turn` 遥测 |
 | `TRIFORGE_HOT_MOE_BITS` / `TRIFORGE_HOT_MOE_K` | `4` / `256`（3-bit 为 `160`） | `HotMoE` 热专家面板位宽（`4` 或 `3`）与每层缓存专家上限 |
-| `TRIFORGE_RADIX_DISK_CACHE` | 默认开启 | 持久化 `RadixPrefixCache (TFRDX001)` 落盘缓存；设为 `0`/`off` 仅保留内存快照 |
+| `TRIFORGE_RADIX_DISK_CACHE` | 默认开启 | 持久化 `RadixPrefixCache (TFRDX002)` 落盘缓存（向下兼容 `TFRDX001`）；设为 `0`/`off` 仅保留内存快照 |
 | `TRIFORGE_CONTINUOUS_BATCH` | 默认开启 | 连续批处理多槽并发合批；设为 `0`/`off` 禁用，`always` 强制启用 |
 | `TRIFORGE_MAX_BATCH_SLOTS` / `TRIFORGE_BATCH_COALESCE_MS` | `16` / `3` | 并发槽位上限与微窗口合批等待时长（ms） |
 | `TRIFORGE_DFLASH2_DIR` / `TRIFORGE_DFLASH2_DEBUG` | 默认关闭 / `0` | 原生 `DFlash2DraftModel` 按需开关：设为 `auto`（探测同级 `Qwen4-35B-A3B-DFlash2`）或绝对路径；`DEBUG=1` 打印接受率与耗时 |
@@ -293,7 +297,7 @@ cargo build --release --offline --bins
 | `TRIFORGE_DISABLE_ROCM_PREFILL` | `0` | 设为 `1` 可显式禁用 Radeon 880M `gfx1150` WMMA 长 Prefill，强制纯 Zen 5 AVX-512 |
 | `TRIFORGE_FORCE_ROCM_PREFILL` | `0` | 设为 `1` 跳过启动 ROI 探针并将 GPU WMMA 门限降至 `B >= 16` |
 
-`GET /health` 额外返回 `silicon_route`（诚实反映 `"zen5-avx512+gfx1150-wmma-prefill"` 或 `"zen5-avx512"`）、`rocm_gfx1150_active`、`rocm_kernel_dispatches` 与后台预热进度（`moe_warm_experts` / `moe_total_experts` / `moe_prefetch_completed`）。
+`GET /health` 额外返回 `weight_backend`（`gguf` / `safetensors`）、`gguf_loaded`、`gguf_architecture`、`engram_format`、`precision_profile`、`qsa_kv_precision`、`gdn_state_precision`、`sensitive_bf16`、`silicon_route`（诚实反映 `"zen5-avx512+gfx1150-wmma-prefill"` 或 `"zen5-avx512"`）、`rocm_gfx1150_active`、`rocm_kernel_dispatches` 与后台预热进度（`moe_warm_experts` / `moe_total_experts` / `moe_prefetch_completed`）。
 
 ## 七、OpenAI 兼容 API 与 Qwen4 思考模式规范
 
@@ -302,7 +306,7 @@ TriForge 在单一端口上统一对外提供推理与管理接口，任何支�
 | HTTP 方法与路径 | 目标执行器 | 接口说明 | 
 | ----- | ----- | ----- | 
 | `POST /v1/chat/completions` | `TriSiliconScheduler` 动态分流 | **真逐 Token SSE 流式输出**（断连即停、UTF-8 多字节安全拼接）、支持 `reasoning_effort`（`auto` / `xhigh` / `high` / `low` / `off`）、`max_tokens` `1..=8192` 及 `X-Silicon-Target: auto|main|npu|prepass`；`usage` 下发 `prefill_duration_ttft`、`decoding_speed_tps` 与 `estimated_tok_per_sec`；触达上限返回 `finish_reason: "length"` |
-| `GET /health` | 轻量健康探针 | 返回运行状态、`safetensors_loaded`、动态 `silicon_route`、`rocm_gfx1150_active`、`rocm_kernel_dispatches`、AVX-512/NPU 就绪状态与后台预热进度 |
+| `GET /health` | 轻量健康探针 | 返回运行状态、`weight_backend`、`safetensors_loaded`、`gguf_loaded`、`gguf_architecture`、`engram_format`、`precision_profile`、`qsa_kv_precision`、`gdn_state_precision`、`sensitive_bf16`、动态 `silicon_route`、`rocm_gfx1150_active`、`rocm_kernel_dispatches`、AVX-512/NPU 就绪状态与后台预热进度 |
 | `POST /v1/embeddings` | 100% `XDNA 2 NPU` 旁路 | 将本地 RAG 向量化请求直接零拷贝卸载至 FastFlowLM NPU 引擎，零主内存带宽争抢 | 
 | `POST /v1/eval/logprobs` | 35B 主引擎 | Teacher-forcing 前向评估接口，支持 `chunk_size`、`eval_offset`、`top_k` 与 `probe_ids`，供 `bench_triforge.py --mode ppl-kl` 计算精确 PPL / KL 散度 / Top-1 一致率 |
 | `GET /v1/models` | 三硅聚合目录 | 动态返回已加载的 35B 主引擎模型与本机已安装的 `npu/<tag>` 模型列表 | 
@@ -322,9 +326,9 @@ curl.exe -s http://127.0.0.1:8000/v1/chat/completions `
 
 ## 八、架构决策记录（ADR）：为何拒绝将主模型转换为 ONNX
 
-针对 Windows 平台常见的 ONNX Runtime / DirectML 部署路径，TriForge 明确选择 **原生直读 Safetensors (`bnb-4bit` NF4 + FP8 Engram) 搭配 NPU `Q4NX` 旁路**，核心依据如下：
+针对 Windows 平台常见的 ONNX Runtime / DirectML 部署路径，TriForge 明确选择 **原生直读 GGUF (`UD-Q4_K_XL` + `IQ4_NL` Engram Sidecar) 与 Safetensors (`bnb-4bit` NF4 + FP8 Engram) 搭配 NPU `Q4NX` 旁路**，核心依据如下：
 
-1. **导出期内存爆炸与量化失真**：`unsloth-bnb-4bit` 采用 `bitsandbytes` 嵌套双重量化（`blocksize=64` NF4 码表 + FP8 `engram`）。转换为 ONNX 需先反量化还原为 FP16/BF16 计算图（膨胀至 `113.7 GB`）再重新做 INT4 量化，在 32 GB 机器上直接无法原地导出，且二次量化会破坏 Unsloth 针对高敏感注意力/路由层保留的混合精度校准。
+1. **导出期内存爆炸与量化失真**：`unsloth-bnb-4bit` 采用 `bitsandbytes` 嵌套双重量化（`blocksize=64` NF4 码表 + FP8 `engram`），而 `UD-Q4_K_XL` GGUF 采用混合 K-quant 动态量化。转换为 ONNX 需先反量化还原为 FP16/BF16 计算图（膨胀至 `113.7 GB`）再重新做 INT4 量化，在 32 GB 机器上直接无法原地导出，且二次量化会破坏 Unsloth 针对高敏感注意力/路由层保留的混合精度校准。
 
 2. **自定义稀疏混合算子断层**：Qwen4-35B-A3B 融合了 Gated DeltaNet 线性循环状态、QSA 稀疏注意力、`hc_count=4` 超连接与 Layer-2 1.6 亿行 N-gram `engram` 查表，标准 ONNX 算子集无法将其映射为单次融合内核，更无法利用 Win32 无缓冲 IOCP 按需直读 `2 KiB`/Token 的物理捷径。
 
@@ -336,7 +340,7 @@ curl.exe -s http://127.0.0.1:8000/v1/chat/completions `
 
 1. **[已完成并默认启用] 原生 GGUF 后端、PPL/KL 门禁、P3 双候选推测树与 P4 `gfx1150` 异构并发 Prefill (`v2.2.0`)**：已完成 `UD-Q4_K_XL` + `IQ4_NL` Engram Sidecar 原生直读、`/v1/eval/logprobs` PPL/KL 回归门禁（CPU-only `kl=0.000000`）、P3 Top-2 双候选推测树（`DEC_ZH` 热解码 `+15.9%`、`DEC_CODE` 100% 逐字一致）、P4 `Q4_K/Q5_K/Q6_K/Q8_0` 原生 WMMA 平衡行切分并发与 `rocm_plans_v2` 缓存（`12288×2048` `2.08x`、跨进程 `self-KL=0.000000`、`kl=0.009710`）。
 
-2. **[已完成并默认启用] 长 Prefill、持久化前缀与连续批处理栈**：已完成 `MAX_SPAN_BATCH=1024`、GDN 分块 WY/批量核、QSA 4-query 稀疏并集位掩码、`B >= 64` 形状自检 `gfx1150` WMMA 卸载、持久化 `RadixPrefixCache (TFRDX001)`（`6.5K` 热命中 `104,363 tok/s`）与 16 槽连续批处理（`UNIQUE_B16` 聚合解码 `127.10 tok/s`）。
+2. **[已完成并默认启用] 长 Prefill、持久化前缀与连续批处理栈**：已完成 `MAX_SPAN_BATCH=1024`、GDN 分块 WY/批量核、QSA 4-query 稀疏并集位掩码、`B >= 64` 形状自检 `gfx1150` WMMA 卸载、持久化 `RadixPrefixCache (TFRDX002/v1)`（`6.5K` 热命中 `104,363 tok/s`）与 16 槽连续批处理（`UNIQUE_B16` 聚合解码 `127.10 tok/s`）。
 
 3. **[已完成并按需门控] 原生零依赖 `DFlash2DraftModel` 推测解码**：`crates/qwen4-core/src/dflash2.rs` 已完成 `layers [20,24,28,32,36]` `attn_hc` 折叠提取、块内因果注意力、贪心顺序 `CandidateSelector (pair_scale=0.5)` 与内存态 `PrefixSnapshot` 一致性（`T3_RUST_T1` 接受率 `43.6% / 30.66 tok/s`，`LONGCTX_6500` 双跑 `5/5`）。**下一阶段**：将 5 层草稿卸载至 XDNA 2 NPU / Radeon 880M iGPU 并探索 `k=2..4` 自适应验证截断，突破 Zen 5 CPU MoE 专家发散瓶颈。
 
@@ -348,7 +352,7 @@ curl.exe -s http://127.0.0.1:8000/v1/chat/completions `
 
 * 模型权重与架构规范：[unsloth/Qwen4-35B-A3B-unsloth-bnb-4bit](https://huggingface.co/unsloth/Qwen4-35B-A3B-unsloth-bnb-4bit) · [Unsloth Qwen4 官方文档](https://unsloth.ai/docs/zh/mo-xing/qwen4)
 
-* AMD Windows 11 硬件加速栈：[AMD ROCm 10.2 `gfx1150` 文档](https://rocm.docs.amd.com/projects/ai-ecosystem/en/latest/frameworks/pytorch/install.html) · [Unsloth AMD 指南](https://unsloth.ai/docs/zh/ji-chu-zhi-shi/amd) · [ROCm/FastFlowLM (XDNA 2 NPU)](https://github.com/ROCm/FastFlowLM)
+* AMD Windows 11 硬件加速栈：[AMD ROCm 7.2 `gfx1150` 文档](https://rocm.docs.amd.com/projects/ai-ecosystem/en/latest/frameworks/pytorch/install.html) · [Unsloth AMD 指南](https://unsloth.ai/docs/zh/ji-chu-zhi-shi/amd) · [ROCm/FastFlowLM (XDNA 2 NPU)](https://github.com/ROCm/FastFlowLM)
 
 * 命令行设计参考：[Microsoft Foundry Local CLI Reference](https://learn.microsoft.com/en-us/azure/foundry-local/reference/reference-cli)
 
