@@ -68,11 +68,24 @@ impl Zen5SpinPool {
             Vec::new()
         };
 
-        let worker0_mask = if pin_zen5_cores {
-            core_masks.first().copied()
-        } else {
-            None
+        let pick_smt_mask = |idx: usize| -> Option<usize> {
+            if !pin_zen5_cores || core_masks.is_empty() {
+                return None;
+            }
+            let raw = core_masks[idx % core_masks.len()];
+            let primary = raw & raw.wrapping_neg();
+            if primary == 0 {
+                return Some(raw);
+            }
+            if idx < core_masks.len() {
+                Some(primary)
+            } else {
+                let sibling = raw ^ primary;
+                if sibling != 0 { Some(sibling) } else { Some(primary) }
+            }
         };
+
+        let worker0_mask = pick_smt_mask(0);
         if let Some(m0) = worker0_mask {
             let _ = pin_current_thread_to_mask(m0);
         }
@@ -80,11 +93,7 @@ impl Zen5SpinPool {
         let mut handles = Vec::with_capacity(num_workers);
         for worker_idx in 1..total {
             let sh = Arc::clone(&shared);
-            let worker_mask = if pin_zen5_cores && !core_masks.is_empty() {
-                Some(core_masks[worker_idx % core_masks.len()])
-            } else {
-                None
-            };
+            let worker_mask = pick_smt_mask(worker_idx);
             let h = thread::Builder::new()
                 .name(format!("zen5-simd-{worker_idx}"))
                 .stack_size(4 * 1024 * 1024)

@@ -42,6 +42,174 @@ pub fn fp8_e4m3_to_f32(b: u8) -> f32 {
     if sign != 0 { -mag } else { mag }
 }
 
+pub struct CompactBf16Matrix {
+    pub rows: usize,
+    pub cols: usize,
+    pub data_bf16: Vec<u16>,
+}
+
+impl CompactBf16Matrix {
+    pub fn from_bf16_le_bytes(raw_bytes: &[u8], rows: usize, cols: usize) -> Self {
+        assert_eq!(raw_bytes.len(), rows * cols * 2);
+        let mut data_bf16 = Vec::with_capacity(rows * cols);
+        for ch in raw_bytes.chunks_exact(2) {
+            data_bf16.push(u16::from_le_bytes([ch[0], ch[1]]));
+        }
+        Self {
+            rows,
+            cols,
+            data_bf16,
+        }
+    }
+
+    pub fn from_bf16_le_bytes_par(
+        raw_bytes: &[u8],
+        rows: usize,
+        cols: usize,
+        pool: &Zen5SpinPool,
+    ) -> Self {
+        assert_eq!(raw_bytes.len(), rows * cols * 2);
+        let total = rows * cols;
+        if pool.num_threads() <= 1 || total < 65_536 {
+            return Self::from_bf16_le_bytes(raw_bytes, rows, cols);
+        }
+        let mut data_bf16 = vec![0u16; total];
+        let raw_addr = raw_bytes.as_ptr() as usize;
+        let dst_addr = data_bf16.as_mut_ptr() as usize;
+        pool.parallel_for(rows, move |r_start, r_end| {
+            let start = r_start * cols;
+            let end = r_end * cols;
+            unsafe {
+                let src = (raw_addr as *const u8).add(start * 2);
+                let dst = (dst_addr as *mut u16).add(start);
+                std::ptr::copy_nonoverlapping(src, dst as *mut u8, (end - start) * 2);
+            }
+        });
+        Self {
+            rows,
+            cols,
+            data_bf16,
+        }
+    }
+
+    pub fn resident_bytes(&self) -> usize {
+        self.data_bf16.len() * 2
+    }
+
+    pub fn raw_memory_ranges(&self) -> [(*const u8, usize); 2] {
+        [
+            (
+                self.data_bf16.as_ptr() as *const u8,
+                self.data_bf16.len() * std::mem::size_of::<u16>(),
+            ),
+            (std::ptr::null(), 0),
+        ]
+    }
+}
+
+pub fn bf16_batched_gemm_st(
+    mat: &CompactBf16Matrix,
+    x_f32_batch: &[f32],
+    batch_size: usize,
+    y_batch: &mut [f32],
+) {
+    let rows = mat.rows;
+    let cols = mat.cols;
+    if batch_size == 0 || rows == 0 {
+        return;
+    }
+    debug_assert!(x_f32_batch.len() >= batch_size * cols);
+    debug_assert!(y_batch.len() >= batch_size * rows);
+
+    let full_tiles = rows / 4;
+    for tile in 0..full_tiles {
+        let r = tile * 4;
+        let w4 = &mat.data_bf16[r * cols..(r + 4) * cols];
+        for t in 0..batch_size {
+            let x = &x_f32_batch[t * cols..(t + 1) * cols];
+            let dots = crate::simd_ops::dot4_rows_bf16_zen5(x, w4, cols);
+            let y_base = t * rows + r;
+            y_batch[y_base] = dots[0];
+            y_batch[y_base + 1] = dots[1];
+            y_batch[y_base + 2] = dots[2];
+            y_batch[y_base + 3] = dots[3];
+        }
+    }
+    for r in (full_tiles * 4)..rows {
+        let w_row = &mat.data_bf16[r * cols..(r + 1) * cols];
+        for t in 0..batch_size {
+            let x = &x_f32_batch[t * cols..(t + 1) * cols];
+            y_batch[t * rows + r] = crate::simd_ops::dot_bf16_f32_zen5(x, w_row);
+        }
+    }
+}
+
+pub fn bf16_batched_gemm(
+    mat: &CompactBf16Matrix,
+    x_f32_batch: &[f32],
+    batch_size: usize,
+    y_batch: &mut [f32],
+    pool: &Zen5SpinPool,
+) {
+    let rows = mat.rows;
+    let cols = mat.cols;
+    if batch_size == 0 || rows == 0 {
+        return;
+    }
+    debug_assert!(x_f32_batch.len() >= batch_size * cols);
+    debug_assert!(y_batch.len() >= batch_size * rows);
+
+    if pool.num_threads() <= 1 || rows * cols * batch_size < 65_536 {
+        bf16_batched_gemm_st(mat, x_f32_batch, batch_size, y_batch);
+        return;
+    }
+
+    let num_tiles = (rows + 3) / 4;
+    let w_addr = mat.data_bf16.as_ptr() as usize;
+    let x_addr = x_f32_batch.as_ptr() as usize;
+    let y_addr = y_batch.as_mut_ptr() as usize;
+    let w_len = mat.data_bf16.len();
+    let x_len = x_f32_batch.len();
+
+    let target_chunks = pool.num_threads().max(1) * 4;
+    let chunk_tiles = ((num_tiles + target_chunks - 1) / target_chunks).max(2);
+    pool.ensure_caller_pinned();
+    pool.parallel_for_dynamic(num_tiles, chunk_tiles, move |tile_start, tile_end| {
+        let w_all = unsafe { std::slice::from_raw_parts(w_addr as *const u16, w_len) };
+        let x_all = unsafe { std::slice::from_raw_parts(x_addr as *const f32, x_len) };
+        let y_ptr = y_addr as *mut f32;
+
+        for tile in tile_start..tile_end {
+            let r = tile * 4;
+            if r + 4 <= rows {
+                let w4 = &w_all[r * cols..(r + 4) * cols];
+                for t in 0..batch_size {
+                    let x = &x_all[t * cols..(t + 1) * cols];
+                    let dots = crate::simd_ops::dot4_rows_bf16_zen5(x, w4, cols);
+                    unsafe {
+                        let yp = y_ptr.add(t * rows + r);
+                        *yp = dots[0];
+                        *yp.add(1) = dots[1];
+                        *yp.add(2) = dots[2];
+                        *yp.add(3) = dots[3];
+                    }
+                }
+            } else {
+                for rr in r..rows {
+                    let w_row = &w_all[rr * cols..(rr + 1) * cols];
+                    for t in 0..batch_size {
+                        let x = &x_all[t * cols..(t + 1) * cols];
+                        let d = crate::simd_ops::dot_bf16_f32_zen5(x, w_row);
+                        unsafe {
+                            *y_ptr.add(t * rows + rr) = d;
+                        }
+                    }
+                }
+            }
+        }
+    });
+}
+
 /// 64 元素分块、奇偶对齐的 `W8A8` 稠密矩阵（无缝对接 `QuantActBlock64` + `AVX-512 VNNI vpdpbusd`）
 pub struct CompactQ8Matrix {
     pub rows: usize,
@@ -229,7 +397,98 @@ pub struct CompactQ4Matrix {
     pub panel_data: Vec<u8>,
 }
 
+#[inline]
+pub fn fill_q4_panel_pad_row(dst_panel: &mut [u8], scales_bytes: usize, r_in: usize, cols: usize) {
+    let nblk = cols / 64;
+    for b in 0..nblk {
+        let sc_off = b * 8 + r_in * 2;
+        dst_panel[sc_off] = 0;
+        dst_panel[sc_off + 1] = 0;
+        let dst_off = scales_bytes + b * 128 + r_in * 32;
+        dst_panel[dst_off..dst_off + 32].fill(0x77);
+    }
+}
+
+#[inline]
+pub fn pack_f32_row_into_q4_panel(
+    dst_panel: &mut [u8],
+    scales_bytes: usize,
+    r_in: usize,
+    cols: usize,
+    row_f32: &[f32],
+) {
+    debug_assert_eq!(cols % 64, 0);
+    debug_assert!(row_f32.len() >= cols);
+    let nblk = cols / 64;
+    for b in 0..nblk {
+        let vals = &row_f32[b * 64..(b + 1) * 64];
+        let mut amax = 0.0f32;
+        for &v in vals {
+            let av = v.abs();
+            if av > amax {
+                amax = av;
+            }
+        }
+        let d_step = amax / 7.0;
+        let id = if d_step != 0.0 { 1.0 / d_step } else { 0.0 };
+        let sc_bf16 = f32_to_bf16(d_step * (1.0 / 18.0)).to_le_bytes();
+        let sc_off = b * 8 + r_in * 2;
+        dst_panel[sc_off] = sc_bf16[0];
+        dst_panel[sc_off + 1] = sc_bf16[1];
+        let dst_off = scales_bytes + b * 128 + r_in * 32;
+        for i in 0..32 {
+            let qe = ((vals[2 * i] * id).round().clamp(-7.0, 7.0) as i32 + 7) as u8;
+            let qo = ((vals[2 * i + 1] * id).round().clamp(-7.0, 7.0) as i32 + 7) as u8;
+            dst_panel[dst_off + i] = ((qe & 0x0f) << 4) | (qo & 0x0f);
+        }
+    }
+}
+
 impl CompactQ4Matrix {
+    pub fn from_row_provider_par<F>(
+        rows: usize,
+        cols: usize,
+        pool: &Zen5SpinPool,
+        fill_row: F,
+    ) -> Self
+    where
+        F: Fn(usize, &mut [f32]) + Sync,
+    {
+        assert_eq!(cols % 64, 0, "CompactQ4Matrix cols must be divisible by 64");
+        let (panel_bytes, scales_bytes, total_bytes) = Self::layout_for(rows, cols);
+        let num_panels = (rows + 3) / 4;
+        let mut panel_data = vec![0u8; total_bytes];
+        let pd_addr = panel_data.as_mut_ptr() as usize;
+        let chunk = (num_panels / (pool.num_threads().max(1) * 4)).clamp(1, 32);
+        pool.parallel_for_dynamic(num_panels, chunk, |p_start, p_end| {
+            let mut row_buf = vec![0.0f32; cols];
+            for p_idx in p_start..p_end {
+                let panel = unsafe {
+                    std::slice::from_raw_parts_mut(
+                        (pd_addr as *mut u8).add(p_idx * panel_bytes),
+                        panel_bytes,
+                    )
+                };
+                for r_in in 0..4usize {
+                    let global_r = p_idx * 4 + r_in;
+                    if global_r >= rows {
+                        fill_q4_panel_pad_row(panel, scales_bytes, r_in, cols);
+                    } else {
+                        fill_row(global_r, &mut row_buf);
+                        pack_f32_row_into_q4_panel(panel, scales_bytes, r_in, cols, &row_buf);
+                    }
+                }
+            }
+        });
+        Self {
+            rows,
+            cols,
+            panel_bytes,
+            scales_bytes,
+            panel_data,
+        }
+    }
+
     pub fn from_bf16_le_bytes_par(
         raw_bytes: &[u8],
         rows: usize,
@@ -426,7 +685,7 @@ pub fn q4_0_batched_gemm_view(
 
     let num_panels = (mat.rows + 3) / 4;
     let y_addr = y_batch.as_mut_ptr() as usize;
-    let chunk_mult = if num_panels <= 256 { 2 } else { 4 };
+    let chunk_mult = if num_panels <= 256 { 4 } else { 8 };
     let target_chunks = pool.num_threads().max(1) * chunk_mult;
     let chunk_panels = ((num_panels + target_chunks - 1) / target_chunks).max(1);
     pool.ensure_caller_pinned();
@@ -638,7 +897,7 @@ fn q4_rows_batched_scalar<const NF4_LUT: bool>(
 }
 
 #[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,avx512vnni,fma")]
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,avx512vnni,fma,avx512dq")]
 #[inline]
 unsafe fn q4_panel_dot_kx<const K: usize, const NF4_LUT: bool>(
     mat: CompactQ4MatrixView<'_>,
@@ -730,7 +989,7 @@ unsafe fn q4_panel_dot_kx<const K: usize, const NF4_LUT: bool>(
 }
 
 #[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,avx512vnni,fma")]
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,avx512vnni,fma,avx512dq")]
 #[inline]
 unsafe fn q4_4rows_k_tile<const K: usize, const NF4_LUT: bool>(
     mat: CompactQ4MatrixView<'_>,
@@ -785,7 +1044,7 @@ pub struct LmHeadPenaltySpec<'a> {
 
 impl<'a> LmHeadPenaltySpec<'a> {
     #[inline(always)]
-    fn penalty_for_token(&self, tok_id: usize, step_idx: usize) -> f32 {
+    pub(crate) fn penalty_for_token(&self, tok_id: usize, step_idx: usize) -> f32 {
         if self.penalty <= 0.0 {
             return 0.0;
         }
@@ -809,17 +1068,17 @@ impl<'a> LmHeadPenaltySpec<'a> {
 }
 
 #[derive(Clone, Copy)]
-struct LocalTopK {
-    items: [(usize, f32); 64],
-    k: usize,
-    len: usize,
-    min_idx: usize,
-    min_val: f32,
+pub(crate) struct LocalTopK {
+    pub(crate) items: [(usize, f32); 64],
+    pub(crate) k: usize,
+    pub(crate) len: usize,
+    pub(crate) min_idx: usize,
+    pub(crate) min_val: f32,
 }
 
 impl LocalTopK {
     #[inline(always)]
-    fn new(k: usize) -> Self {
+    pub(crate) fn new(k: usize) -> Self {
         Self {
             items: [(usize::MAX, f32::NEG_INFINITY); 64],
             k,
@@ -830,7 +1089,7 @@ impl LocalTopK {
     }
 
     #[inline(always)]
-    fn push(&mut self, row: usize, raw_val: f32) {
+    pub(crate) fn push(&mut self, row: usize, raw_val: f32) {
         let val = if raw_val.is_nan() {
             f32::NEG_INFINITY
         } else {
@@ -915,7 +1174,7 @@ impl LocalTopK {
     }
 
     #[inline(always)]
-    fn write_into(&self, dst: &mut [(usize, f32)]) {
+    pub(crate) fn write_into(&self, dst: &mut [(usize, f32)]) {
         for i in 0..self.len {
             dst[i] = self.items[i];
         }
@@ -1007,7 +1266,7 @@ pub fn q4_0_lm_head_topk_par_per_slot(
     let use_vbmi_vnni = false;
 
     let num_panels = (mat.rows + 3) / 4;
-    let chunk_mult = if num_panels <= 256 { 2 } else { 4 };
+    let chunk_mult = if num_panels <= 256 { 4 } else { 8 };
     let target_chunks = num_threads * chunk_mult;
     let chunk_panels = ((num_panels + target_chunks - 1) / target_chunks).max(1);
     let cursor = std::sync::atomic::AtomicUsize::new(0);
@@ -1121,7 +1380,7 @@ pub fn q4_0_lm_head_topk_par_per_slot(
 }
 
 #[inline(always)]
-fn eval_per_slot_penalty(
+pub(crate) fn eval_per_slot_penalty(
     per_slot_penalties: &[Option<LmHeadPenaltySpec<'_>>],
     gid: usize,
     step_idx: usize,
@@ -1140,7 +1399,7 @@ fn eval_per_slot_penalty(
 }
 
 #[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,avx512vnni,fma")]
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,avx512vnni,fma,avx512dq")]
 unsafe fn q4_topk_range_vbmi_vnni(
     mat: CompactQ4MatrixView<'_>,
     row_offset: usize,
@@ -1254,7 +1513,7 @@ fn q4_topk_range_scalar(
 }
 
 #[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,avx512vnni,fma")]
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,avx512vnni,fma,avx512dq")]
 unsafe fn q4_rows_gemm_2x_vbmi_vnni<const NF4_LUT: bool>(
     mat: CompactQ4MatrixView<'_>,
     qx_batch: &[QuantActBlock64],
@@ -1385,7 +1644,7 @@ unsafe fn q4_rows_gemm_2x_vbmi_vnni<const NF4_LUT: bool>(
 }
 
 #[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,avx512vnni,fma")]
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,avx512vnni,fma,avx512dq")]
 unsafe fn q4_rows_batched_vbmi_vnni<const NF4_LUT: bool>(
     mat: CompactQ4MatrixView<'_>,
     qx_batch: &[QuantActBlock64],
@@ -1431,7 +1690,7 @@ unsafe fn q4_rows_batched_vbmi_vnni<const NF4_LUT: bool>(
 }
 
 #[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,avx512vnni,fma")]
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,avx512vnni,fma,avx512dq")]
 unsafe fn q4_rows_gemv_4x_vbmi_vnni<const NF4_LUT: bool>(
     mat: CompactQ4MatrixView<'_>,
     qx_batch: &[QuantActBlock64],
@@ -1553,7 +1812,7 @@ pub fn q8_0_batched_gemm(
     let use_vnni = false;
 
     let y_addr = y_batch.as_mut_ptr() as usize;
-    let chunk_mult = if mat.rows <= 1024 { 2 } else { 4 };
+    let chunk_mult = if mat.rows <= 1024 { 4 } else { 8 };
     let target_chunks = pool.num_threads().max(1) * chunk_mult;
     let chunk_rows = (((mat.rows + target_chunks - 1) / target_chunks).max(4) + 3) & !3;
     pool.ensure_caller_pinned();
@@ -1654,7 +1913,7 @@ fn q8_rows_batched_scalar(
 }
 
 #[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx512f,avx512vnni,fma")]
+#[target_feature(enable = "avx512f,avx512vnni,fma,avx512dq")]
 unsafe fn q8_2rows_k_tile<const K: usize>(
     mat: &CompactQ8Matrix,
     qx_batch: &[QuantActBlock64],
@@ -1733,7 +1992,7 @@ unsafe fn q8_2rows_k_tile<const K: usize>(
 }
 
 #[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx512f,avx512vnni,fma")]
+#[target_feature(enable = "avx512f,avx512vnni,fma,avx512dq")]
 unsafe fn q8_rows_batched_vnni(
     mat: &CompactQ8Matrix,
     qx_batch: &[QuantActBlock64],
@@ -1756,6 +2015,19 @@ unsafe fn q8_rows_batched_vnni(
             let k_tile = (batch_size - t_base).min(4);
             let mut row = r_blk;
             match k_tile {
+                1 => {
+                    if row + 4 <= blk_end {
+                        let aligned_end = row + ((blk_end - row) & !3);
+                        q8_rows_gemv_4x_vnni(
+                            mat,
+                            &qx_batch[t_base * nblk..],
+                            row,
+                            aligned_end,
+                            y_ptr.add(t_base * mat.rows),
+                        );
+                        row = aligned_end;
+                    }
+                }
                 2 => {
                     while row + 2 <= blk_end {
                         q8_2rows_k_tile::<2>(mat, qx_batch, t_base, row, y_ptr);
@@ -1813,7 +2085,7 @@ unsafe fn q8_rows_batched_vnni(
 }
 
 #[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx512f,avx512vnni,fma")]
+#[target_feature(enable = "avx512f,avx512vnni,fma,avx512dq")]
 unsafe fn q8_rows_gemv_4x_vnni(
     mat: &CompactQ8Matrix,
     qx_batch: &[QuantActBlock64],
@@ -2603,6 +2875,40 @@ mod tests {
                 .map(|(a, b)| (a - b).abs())
                 .fold(0.0f32, f32::max);
             assert!(err_q8 < 1e-3, "q8 k8 batch={batch} err={err_q8}");
+        }
+    }
+
+    #[test]
+    fn test_bf16_batched_gemm_matches_scalar() {
+        let pool = Zen5SpinPool::new(4, false);
+        for &(rows, cols, batch) in &[(33usize, 256usize, 1usize), (33, 256, 7), (256, 2048, 4), (640, 2048, 1)] {
+            let raw: Vec<u8> = (0..rows * cols)
+                .flat_map(|i| f32_to_bf16(((i as f32) * 0.017).sin() * 0.5).to_le_bytes())
+                .collect();
+            let mat = CompactBf16Matrix::from_bf16_le_bytes_par(&raw, rows, cols, &pool);
+            let x: Vec<f32> = (0..batch * cols)
+                .map(|i| ((i as f32) * 0.029).cos() * 0.9)
+                .collect();
+            let mut y_par = vec![0.0f32; batch * rows];
+            let mut y_st = vec![0.0f32; batch * rows];
+            bf16_batched_gemm(&mat, &x, batch, &mut y_par, &pool);
+            bf16_batched_gemm_st(&mat, &x, batch, &mut y_st);
+
+            let mut max_err_par = 0.0f32;
+            let mut max_err_st = 0.0f32;
+            for t in 0..batch {
+                for r in 0..rows {
+                    let mut ref_acc = 0.0f32;
+                    for c in 0..cols {
+                        ref_acc = x[t * cols + c]
+                            .mul_add(bf16_to_f32(mat.data_bf16[r * cols + c]), ref_acc);
+                    }
+                    max_err_par = max_err_par.max((y_par[t * rows + r] - ref_acc).abs());
+                    max_err_st = max_err_st.max((y_st[t * rows + r] - ref_acc).abs());
+                }
+            }
+            assert!(max_err_par < 1e-4, "bf16 par ({rows}x{cols}, b={batch}) err={max_err_par}");
+            assert!(max_err_st < 1e-4, "bf16 st ({rows}x{cols}, b={batch}) err={max_err_st}");
         }
     }
 }

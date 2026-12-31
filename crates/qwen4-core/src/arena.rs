@@ -16,9 +16,12 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 use qwen4_kernels_zen5::{
-    apply_partial_rope_fast, fast_softmax_inplace_zen5, sigmoid_gate_mul_inplace_zen5,
-    QuantActBlock64, Zen5SpinPool,
+    apply_partial_rope_fast, f32_to_bf16, fast_softmax_exp_stats_inplace_zen5,
+    fast_softmax_inplace_zen5, sigmoid_gate_mul_inplace_zen5, QuantActBlock64, QuantActBlockK256,
+    QuantActBlockQ8_32, Zen5SpinPool,
 };
+
+use crate::config::QsaKvPrecision;
 
 pub const MAX_SPAN_BATCH: usize = 1024;
 pub const INIT_SPAN_BATCH: usize = 128;
@@ -58,6 +61,8 @@ pub struct AlignedExecutionWorkspace {
     pub hc_lowrank_batch: Vec<f32>,     // [cap * 256]
     pub qx_hc_batch: Vec<QuantActBlock64>,      // [cap * (4 * hidden / 64)]
     pub qx_lowrank_batch: Vec<QuantActBlock64>, // [cap * 4]
+    pub qx_q8_32_batch: Vec<QuantActBlockQ8_32>, // [cap * (max(4*hidden, 4096) / 32)]
+    pub qx_k256_batch: Vec<QuantActBlockK256>,   // [cap * (max(4*hidden, 4096) / 256)]
     pub attn_inj_scalars: Vec<[f32; 4]>,        // [cap]
     pub mlp_inj_scalars: Vec<[f32; 4]>,         // [cap]
     pub shared_scales: Vec<f32>,                // [cap]
@@ -81,6 +86,8 @@ impl AlignedExecutionWorkspace {
         let h_blks = (hidden + 63) / 64;
         let i_blks = (4096usize + 63) / 64;
         let hc_blks = (4 * hidden + 63) / 64;
+        let q8_32_blks = ((4 * hidden).max(4096) + 31) / 32;
+        let k256_blks = ((4 * hidden).max(4096) + 255) / 256;
         let mut expert_buckets = Vec::with_capacity(num_experts);
         for _ in 0..num_experts {
             expert_buckets.push(Vec::with_capacity(cap));
@@ -121,6 +128,8 @@ impl AlignedExecutionWorkspace {
             hc_lowrank_batch: vec![0.0; cap * 256],
             qx_hc_batch: vec![QuantActBlock64::default(); cap * hc_blks],
             qx_lowrank_batch: vec![QuantActBlock64::default(); cap * 4],
+            qx_q8_32_batch: vec![QuantActBlockQ8_32::default(); cap * q8_32_blks],
+            qx_k256_batch: vec![QuantActBlockK256::default(); cap * k256_blks],
             attn_inj_scalars: vec![[1.0f32; 4]; cap],
             mlp_inj_scalars: vec![[1.0f32; 4]; cap],
             shared_scales: vec![1.0f32; cap],
@@ -172,6 +181,8 @@ impl AlignedExecutionWorkspace {
         let h_blks = (hidden + 63) / 64;
         let i_blks = (4096usize + 63) / 64;
         let hc_blks = (4 * hidden + 63) / 64;
+        let q8_32_blks = ((4 * hidden).max(4096) + 31) / 32;
+        let k256_blks = ((4 * hidden).max(4096) + 255) / 256;
         self.hidden_batch.resize(new_cap * hidden, 0.0);
         self.normed_batch.resize(new_cap * hidden, 0.0);
         self.qx_hidden_batch
@@ -206,6 +217,10 @@ impl AlignedExecutionWorkspace {
             .resize(new_cap * hc_blks, QuantActBlock64::default());
         self.qx_lowrank_batch
             .resize(new_cap * 4, QuantActBlock64::default());
+        self.qx_q8_32_batch
+            .resize(new_cap * q8_32_blks, QuantActBlockQ8_32::default());
+        self.qx_k256_batch
+            .resize(new_cap * k256_blks, QuantActBlockK256::default());
         self.attn_inj_scalars.resize(new_cap, [1.0f32; 4]);
         self.mlp_inj_scalars.resize(new_cap, [1.0f32; 4]);
         self.shared_scales.resize(new_cap, 1.0f32);
@@ -229,13 +244,16 @@ impl AlignedExecutionWorkspace {
     }
 }
 
-/// Group-32 对称 `INT4` 压缩 KV 缓存（每 Token `2 KV heads x 256 = 512` 维仅占 `256B + 64B = 320B`，较 FP32 `2048B` 压缩 **6.4x**）
+/// Group-32 对称 `INT4` 或原生 `BF16` 双精度 QSA KV 缓存
 #[derive(Clone)]
 pub struct Int4QsaKvCache {
-    pub k_packed_i4: Vec<u8>,      // [seq * 256] (每字节存 2 个 [-7, 7] + 8 偏移的 4-bit 值)
+    pub precision: QsaKvPrecision,
+    pub k_packed_i4: Vec<u8>,      // [seq * 256] (Int4 模式：每字节存 2 个 [-7, 7] + 8 偏移的 4-bit 值)
     pub k_scales32: Vec<f32>,      // [seq * 16]
     pub v_packed_i4: Vec<u8>,      // [seq * 256]
     pub v_scales32: Vec<f32>,      // [seq * 16]
+    pub k_bf16: Vec<u16>,          // [seq * 512] (Bf16 模式)
+    pub v_bf16: Vec<u16>,          // [seq * 512] (Bf16 模式)
     pub raw_indexer_k: Vec<f32>,   // [seq * 128] 压缩前原始 indexer_k
     pub block_summaries: Vec<f32>, // [complete_blocks * 128] mean -> k_layernorm -> partial RoPE
     pub compress_ratio: usize,
@@ -244,12 +262,41 @@ pub struct Int4QsaKvCache {
 
 impl Int4QsaKvCache {
     pub fn new(compress_ratio: usize, token_budget: usize) -> Self {
+        Self::new_with_precision(compress_ratio, token_budget, QsaKvPrecision::Int4)
+    }
+
+    pub fn new_with_precision(
+        compress_ratio: usize,
+        token_budget: usize,
+        precision: QsaKvPrecision,
+    ) -> Self {
         let cr = compress_ratio.max(1);
+        let (k_packed_i4, k_scales32, v_packed_i4, v_scales32, k_bf16, v_bf16) = match precision {
+            QsaKvPrecision::Int4 => (
+                Vec::with_capacity(4096 * 256),
+                Vec::with_capacity(4096 * 16),
+                Vec::with_capacity(4096 * 256),
+                Vec::with_capacity(4096 * 16),
+                Vec::new(),
+                Vec::new(),
+            ),
+            QsaKvPrecision::Bf16 => (
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+                Vec::with_capacity(1024 * 512),
+                Vec::with_capacity(1024 * 512),
+            ),
+        };
         Self {
-            k_packed_i4: Vec::with_capacity(4096 * 256),
-            k_scales32: Vec::with_capacity(4096 * 16),
-            v_packed_i4: Vec::with_capacity(4096 * 256),
-            v_scales32: Vec::with_capacity(4096 * 16),
+            precision,
+            k_packed_i4,
+            k_scales32,
+            v_packed_i4,
+            v_scales32,
+            k_bf16,
+            v_bf16,
             raw_indexer_k: Vec::with_capacity(4096 * 128),
             block_summaries: Vec::with_capacity(1024 * 128),
             compress_ratio: cr,
@@ -259,12 +306,16 @@ impl Int4QsaKvCache {
 
     #[inline]
     pub fn seq_len(&self) -> usize {
-        self.k_scales32.len() / 16
+        match self.precision {
+            QsaKvPrecision::Int4 => self.k_scales32.len() / 16,
+            QsaKvPrecision::Bf16 => self.k_bf16.len() / 512,
+        }
     }
 
     pub fn resident_bytes(&self) -> usize {
         self.k_packed_i4.len()
             + self.v_packed_i4.len()
+            + (self.k_bf16.len() + self.v_bf16.len()) * 2
             + (self.k_scales32.len()
                 + self.v_scales32.len()
                 + self.raw_indexer_k.len()
@@ -277,10 +328,18 @@ impl Int4QsaKvCache {
         if keep_tokens >= cur {
             return;
         }
-        self.k_packed_i4.truncate(keep_tokens * 256);
-        self.v_packed_i4.truncate(keep_tokens * 256);
-        self.k_scales32.truncate(keep_tokens * 16);
-        self.v_scales32.truncate(keep_tokens * 16);
+        match self.precision {
+            QsaKvPrecision::Int4 => {
+                self.k_packed_i4.truncate(keep_tokens * 256);
+                self.v_packed_i4.truncate(keep_tokens * 256);
+                self.k_scales32.truncate(keep_tokens * 16);
+                self.v_scales32.truncate(keep_tokens * 16);
+            }
+            QsaKvPrecision::Bf16 => {
+                self.k_bf16.truncate(keep_tokens * 512);
+                self.v_bf16.truncate(keep_tokens * 512);
+            }
+        }
         self.raw_indexer_k.truncate(keep_tokens * 128);
         let keep_complete_blks = keep_tokens / self.compress_ratio;
         self.block_summaries.truncate(keep_complete_blks * 128);
@@ -288,6 +347,82 @@ impl Int4QsaKvCache {
 
     pub fn reset(&mut self) {
         self.truncate(0);
+    }
+
+    #[inline]
+    fn unpack_k_head(&self, tok: usize, kvh: usize, dst: &mut [f32; 256], use_avx512: bool) {
+        match self.precision {
+            QsaKvPrecision::Int4 => {
+                let kp = &self.k_packed_i4[tok * 256 + kvh * 128..tok * 256 + (kvh + 1) * 128];
+                let ks = &self.k_scales32[tok * 16 + kvh * 8..tok * 16 + (kvh + 1) * 8];
+                unpack_int4_kv_256(kp, ks, dst, use_avx512);
+            }
+            QsaKvPrecision::Bf16 => {
+                let kb = &self.k_bf16[tok * 512 + kvh * 256..tok * 512 + (kvh + 1) * 256];
+                unpack_bf16_kv_256(kb, dst, use_avx512);
+            }
+        }
+    }
+
+    #[inline]
+    fn unpack_v_head(&self, tok: usize, kvh: usize, dst: &mut [f32; 256], use_avx512: bool) {
+        match self.precision {
+            QsaKvPrecision::Int4 => {
+                let vp = &self.v_packed_i4[tok * 256 + kvh * 128..tok * 256 + (kvh + 1) * 128];
+                let vs = &self.v_scales32[tok * 16 + kvh * 8..tok * 16 + (kvh + 1) * 8];
+                unpack_int4_kv_256(vp, vs, dst, use_avx512);
+            }
+            QsaKvPrecision::Bf16 => {
+                let vb = &self.v_bf16[tok * 512 + kvh * 256..tok * 512 + (kvh + 1) * 256];
+                unpack_bf16_kv_256(vb, dst, use_avx512);
+            }
+        }
+    }
+
+    #[inline]
+    fn dot_8q_k_head(
+        &self,
+        tok: usize,
+        kvh: usize,
+        q_grp: &[f32],
+        scale: f32,
+        kv_buf: &mut [f32; 256],
+        use_avx512: bool,
+    ) -> [f32; 8] {
+        match self.precision {
+            QsaKvPrecision::Int4 => {
+                let kp = &self.k_packed_i4[tok * 256 + kvh * 128..tok * 256 + (kvh + 1) * 128];
+                let ks = &self.k_scales32[tok * 16 + kvh * 8..tok * 16 + (kvh + 1) * 8];
+                unpack_and_dot_8q(q_grp, kp, ks, scale, kv_buf, use_avx512)
+            }
+            QsaKvPrecision::Bf16 => {
+                let kb = &self.k_bf16[tok * 512 + kvh * 256..tok * 512 + (kvh + 1) * 256];
+                unpack_bf16_and_dot_8q(q_grp, kb, scale, kv_buf, use_avx512)
+            }
+        }
+    }
+
+    #[inline]
+    fn axpy_8o_v_head(
+        &self,
+        tok: usize,
+        kvh: usize,
+        w8: &[f32; 8],
+        kv_buf: &mut [f32; 256],
+        o_flat: &mut [f32],
+        use_avx512: bool,
+    ) {
+        match self.precision {
+            QsaKvPrecision::Int4 => {
+                let vp = &self.v_packed_i4[tok * 256 + kvh * 128..tok * 256 + (kvh + 1) * 128];
+                let vs = &self.v_scales32[tok * 16 + kvh * 8..tok * 16 + (kvh + 1) * 8];
+                unpack_and_axpy_8o(w8, vp, vs, kv_buf, o_flat, use_avx512);
+            }
+            QsaKvPrecision::Bf16 => {
+                let vb = &self.v_bf16[tok * 512 + kvh * 256..tok * 512 + (kvh + 1) * 256];
+                unpack_bf16_and_axpy_8o(w8, vb, kv_buf, o_flat, use_avx512);
+            }
+        }
     }
 
     pub fn append_kv_token(&mut self, k_512: &[f32], v_512: &[f32], indexer_k_128: &[f32]) {
@@ -305,38 +440,185 @@ impl Int4QsaKvCache {
         rms_eps: f32,
         rotary_dim: usize,
     ) {
-        pack_512_to_int4(k_512, &mut self.k_packed_i4, &mut self.k_scales32);
-        pack_512_to_int4(v_512, &mut self.v_packed_i4, &mut self.v_scales32);
+        match self.precision {
+            QsaKvPrecision::Int4 => {
+                let kp_off = self.k_packed_i4.len();
+                let ks_off = self.k_scales32.len();
+                self.k_packed_i4.resize(kp_off + 256, 0);
+                self.k_scales32.resize(ks_off + 16, 0.0);
+                self.v_packed_i4.resize(kp_off + 256, 0);
+                self.v_scales32.resize(ks_off + 16, 0.0);
+                pack_512_to_int4_slice(
+                    k_512,
+                    &mut self.k_packed_i4[kp_off..kp_off + 256],
+                    &mut self.k_scales32[ks_off..ks_off + 16],
+                );
+                pack_512_to_int4_slice(
+                    v_512,
+                    &mut self.v_packed_i4[kp_off..kp_off + 256],
+                    &mut self.v_scales32[ks_off..ks_off + 16],
+                );
+            }
+            QsaKvPrecision::Bf16 => {
+                self.k_bf16.reserve(512);
+                self.v_bf16.reserve(512);
+                for &x in &k_512[..512] {
+                    self.k_bf16.push(f32_to_bf16(x));
+                }
+                for &x in &v_512[..512] {
+                    self.v_bf16.push(f32_to_bf16(x));
+                }
+            }
+        }
         self.raw_indexer_k.extend_from_slice(&raw_indexer_k_128[..128]);
 
         let seq_len = self.seq_len();
         if seq_len % self.compress_ratio == 0 {
-            let group_start = seq_len - self.compress_ratio;
-            let mut mean_k = [0.0f32; 128];
-            let inv_cr = 1.0f32 / (self.compress_ratio as f32);
-            for t in group_start..seq_len {
-                let src = &self.raw_indexer_k[t * 128..(t + 1) * 128];
-                for d in 0..128 {
-                    mean_k[d] += src[d];
-                }
-            }
+            self.push_block_summary(seq_len - self.compress_ratio, k_layernorm, rms_eps, rotary_dim);
+        }
+    }
+
+    #[inline]
+    fn push_block_summary(
+        &mut self,
+        group_start: usize,
+        k_layernorm: Option<&[f32]>,
+        rms_eps: f32,
+        rotary_dim: usize,
+    ) {
+        let mut mean_k = [0.0f32; 128];
+        let inv_cr = 1.0f32 / (self.compress_ratio as f32);
+        for t in group_start..group_start + self.compress_ratio {
+            let src = &self.raw_indexer_k[t * 128..(t + 1) * 128];
             for d in 0..128 {
-                mean_k[d] *= inv_cr;
+                mean_k[d] += src[d];
             }
-            if let Some(kn) = k_layernorm.filter(|w| w.len() >= 128) {
-                let mut sq = 0.0f32;
-                for &v in &mean_k {
-                    sq = v.mul_add(v, sq);
+        }
+        for d in 0..128 {
+            mean_k[d] *= inv_cr;
+        }
+        if let Some(kn) = k_layernorm.filter(|w| w.len() >= 128) {
+            let mut sq = 0.0f32;
+            for &v in &mean_k {
+                sq = v.mul_add(v, sq);
+            }
+            let inv = 1.0f32 / ((sq / 128.0f32) + rms_eps).sqrt();
+            for d in 0..128 {
+                mean_k[d] = mean_k[d] * inv * (1.0f32 + kn[d]);
+            }
+        }
+        if rotary_dim > 0 && rotary_dim <= 128 {
+            apply_partial_rope_fast(&mut mean_k, group_start, rotary_dim, 10_000_000.0);
+        }
+        self.block_summaries.extend_from_slice(&mean_k);
+    }
+
+    /// Batched KV append with single pre-resize and parallel AVX-512 INT4 packing for `batch >= 8`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn append_kv_batch_exact(
+        &mut self,
+        k_batch: &[f32],
+        v_batch: &[f32],
+        raw_ik_batch: &[f32],
+        k_layernorm: Option<&[f32]>,
+        rms_eps: f32,
+        rotary_dim: usize,
+        pool: &Zen5SpinPool,
+    ) {
+        let batch = k_batch.len() / 512;
+        if batch == 0 {
+            return;
+        }
+        debug_assert!(v_batch.len() >= batch * 512);
+        debug_assert!(raw_ik_batch.len() >= batch * 128);
+        let prev_len = self.seq_len();
+        match self.precision {
+            QsaKvPrecision::Int4 => {
+                let kp_base = self.k_packed_i4.len();
+                let ks_base = self.k_scales32.len();
+                self.k_packed_i4.resize(kp_base + batch * 256, 0);
+                self.v_packed_i4.resize(kp_base + batch * 256, 0);
+                self.k_scales32.resize(ks_base + batch * 16, 0.0);
+                self.v_scales32.resize(ks_base + batch * 16, 0.0);
+                if batch >= 8 && pool.num_threads() > 1 {
+                    let kp_addr = self.k_packed_i4.as_mut_ptr() as usize;
+                    let vp_addr = self.v_packed_i4.as_mut_ptr() as usize;
+                    let ks_addr = self.k_scales32.as_mut_ptr() as usize;
+                    let vs_addr = self.v_scales32.as_mut_ptr() as usize;
+                    let k_addr = k_batch.as_ptr() as usize;
+                    let v_addr = v_batch.as_ptr() as usize;
+                    pool.parallel_for_dynamic(batch, 8, move |t0, t1| {
+                        for t in t0..t1 {
+                            unsafe {
+                                let k_src = std::slice::from_raw_parts(
+                                    (k_addr as *const f32).add(t * 512),
+                                    512,
+                                );
+                                let v_src = std::slice::from_raw_parts(
+                                    (v_addr as *const f32).add(t * 512),
+                                    512,
+                                );
+                                let kp_dst = std::slice::from_raw_parts_mut(
+                                    (kp_addr as *mut u8).add(kp_base + t * 256),
+                                    256,
+                                );
+                                let vp_dst = std::slice::from_raw_parts_mut(
+                                    (vp_addr as *mut u8).add(kp_base + t * 256),
+                                    256,
+                                );
+                                let ks_dst = std::slice::from_raw_parts_mut(
+                                    (ks_addr as *mut f32).add(ks_base + t * 16),
+                                    16,
+                                );
+                                let vs_dst = std::slice::from_raw_parts_mut(
+                                    (vs_addr as *mut f32).add(ks_base + t * 16),
+                                    16,
+                                );
+                                pack_512_to_int4_slice(k_src, kp_dst, ks_dst);
+                                pack_512_to_int4_slice(v_src, vp_dst, vs_dst);
+                            }
+                        }
+                    });
+                } else {
+                    for t in 0..batch {
+                        pack_512_to_int4_slice(
+                            &k_batch[t * 512..(t + 1) * 512],
+                            &mut self.k_packed_i4[kp_base + t * 256..kp_base + (t + 1) * 256],
+                            &mut self.k_scales32[ks_base + t * 16..ks_base + (t + 1) * 16],
+                        );
+                        pack_512_to_int4_slice(
+                            &v_batch[t * 512..(t + 1) * 512],
+                            &mut self.v_packed_i4[kp_base + t * 256..kp_base + (t + 1) * 256],
+                            &mut self.v_scales32[ks_base + t * 16..ks_base + (t + 1) * 16],
+                        );
+                    }
                 }
-                let inv = 1.0f32 / ((sq / 128.0f32) + rms_eps).sqrt();
-                for d in 0..128 {
-                    mean_k[d] = mean_k[d] * inv * (1.0f32 + kn[d]);
+            }
+            QsaKvPrecision::Bf16 => {
+                let kb_base = self.k_bf16.len();
+                self.k_bf16.resize(kb_base + batch * 512, 0);
+                self.v_bf16.resize(kb_base + batch * 512, 0);
+                for t in 0..batch {
+                    let dst_k = &mut self.k_bf16[kb_base + t * 512..kb_base + (t + 1) * 512];
+                    let dst_v = &mut self.v_bf16[kb_base + t * 512..kb_base + (t + 1) * 512];
+                    let src_k = &k_batch[t * 512..(t + 1) * 512];
+                    let src_v = &v_batch[t * 512..(t + 1) * 512];
+                    for d in 0..512 {
+                        dst_k[d] = f32_to_bf16(src_k[d]);
+                        dst_v[d] = f32_to_bf16(src_v[d]);
+                    }
                 }
             }
-            if rotary_dim > 0 && rotary_dim <= 128 {
-                apply_partial_rope_fast(&mut mean_k, group_start, rotary_dim, 10_000_000.0);
+        }
+        self.raw_indexer_k.extend_from_slice(&raw_ik_batch[..batch * 128]);
+        let new_len = prev_len + batch;
+        let old_blks = prev_len / self.compress_ratio;
+        let new_blks = new_len / self.compress_ratio;
+        if new_blks > old_blks {
+            self.block_summaries.reserve((new_blks - old_blks) * 128);
+            for blk in old_blks..new_blks {
+                self.push_block_summary(blk * self.compress_ratio, k_layernorm, rms_eps, rotary_dim);
             }
-            self.block_summaries.extend_from_slice(&mean_k);
         }
     }
 
@@ -382,10 +664,6 @@ impl Int4QsaKvCache {
         let use_avx512 = false;
 
         let scale = 1.0f32 / (256.0f32).sqrt();
-        let k_pack_ref = &self.k_packed_i4;
-        let k_sc_ref = &self.k_scales32;
-        let v_pack_ref = &self.v_packed_i4;
-        let v_sc_ref = &self.v_scales32;
 
         // FlashDecoding Split-K for long decode sequences: up to 4 chunks per KV head = 8 parallel tasks
         const MAX_SPLIT_CHUNKS: usize = 4;
@@ -400,7 +678,7 @@ impl Int4QsaKvCache {
             let pmax_addr = partials_max.as_mut_ptr() as usize;
             let psum_addr = partials_sum.as_mut_ptr() as usize;
 
-            pool.parallel_for(total_tasks, move |t_start, t_end| {
+            pool.parallel_for_dynamic(total_tasks, 1, move |t_start, t_end| {
                 let mut kv_buf = [0.0f32; 256];
                 for task in t_start..t_end {
                     let kvh = task / num_chunks;
@@ -423,9 +701,7 @@ impl Int4QsaKvCache {
                         let mut idx = 0usize;
                         for_each_selected_kv_token_slice(sel_ref, cr, tail_start, seq_len, kv_start, kv_end, |t| {
                             tok_ids[idx] = t;
-                            let kp = &k_pack_ref[t * 256 + kvh * 128..t * 256 + (kvh + 1) * 128];
-                            let ks = &k_sc_ref[t * 16 + kvh * 8..t * 16 + (kvh + 1) * 8];
-                            let dots = unpack_and_dot_8q(q_grp, kp, ks, scale, &mut kv_buf, use_avx512);
+                            let dots = self.dot_8q_k_head(t, kvh, q_grp, scale, &mut kv_buf, use_avx512);
                             for h in 0..8 {
                                 scores_8[h * chunk_len + idx] = dots[h];
                             }
@@ -436,20 +712,12 @@ impl Int4QsaKvCache {
                         }
                         for h in 0..8 {
                             let sc = &mut scores_8[h * chunk_len..h * chunk_len + idx];
-                            let mx = sc.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+                            let (mx, esum) = fast_softmax_exp_stats_inplace_zen5(sc);
                             m_slot[h] = mx;
-                            let mut esum = 0.0f32;
-                            for v in sc.iter_mut() {
-                                let e = (*v - mx).exp();
-                                *v = e;
-                                esum += e;
-                            }
                             s_slot[h] = esum;
                         }
                         for i in 0..idx {
                             let t = tok_ids[i];
-                            let vp = &v_pack_ref[t * 256 + kvh * 128..t * 256 + (kvh + 1) * 128];
-                            let vs = &v_sc_ref[t * 16 + kvh * 8..t * 16 + (kvh + 1) * 8];
                             let mut w8 = [0.0f32; 8];
                             for h in 0..8 {
                                 w8[h] = scores_8[h * chunk_len + i];
@@ -457,7 +725,7 @@ impl Int4QsaKvCache {
                             let o_flat = unsafe {
                                 std::slice::from_raw_parts_mut(o_slot.as_mut_ptr() as *mut f32, 2048)
                             };
-                            unpack_and_axpy_8o(&w8, vp, vs, &mut kv_buf, o_flat, use_avx512);
+                            self.axpy_8o_v_head(t, kvh, &w8, &mut kv_buf, o_flat, use_avx512);
                         }
                     } else {
                         let mut tok_ids = Vec::with_capacity(chunk_len);
@@ -465,9 +733,7 @@ impl Int4QsaKvCache {
                         let mut idx = 0usize;
                         for_each_selected_kv_token_slice(sel_ref, cr, tail_start, seq_len, kv_start, kv_end, |t| {
                             tok_ids.push(t);
-                            let kp = &k_pack_ref[t * 256 + kvh * 128..t * 256 + (kvh + 1) * 128];
-                            let ks = &k_sc_ref[t * 16 + kvh * 8..t * 16 + (kvh + 1) * 8];
-                            let dots = unpack_and_dot_8q(q_grp, kp, ks, scale, &mut kv_buf, use_avx512);
+                            let dots = self.dot_8q_k_head(t, kvh, q_grp, scale, &mut kv_buf, use_avx512);
                             for h in 0..8 {
                                 scores_8[h * chunk_len + idx] = dots[h];
                             }
@@ -478,27 +744,19 @@ impl Int4QsaKvCache {
                         }
                         for h in 0..8 {
                             let sc = &mut scores_8[h * chunk_len..h * chunk_len + idx];
-                            let mx = sc.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+                            let (mx, esum) = fast_softmax_exp_stats_inplace_zen5(sc);
                             m_slot[h] = mx;
-                            let mut esum = 0.0f32;
-                            for v in sc.iter_mut() {
-                                let e = (*v - mx).exp();
-                                *v = e;
-                                esum += e;
-                            }
                             s_slot[h] = esum;
                         }
                         let o_flat = unsafe {
                             std::slice::from_raw_parts_mut(o_slot.as_mut_ptr() as *mut f32, 2048)
                         };
                         for (i, &t) in tok_ids.iter().enumerate() {
-                            let vp = &v_pack_ref[t * 256 + kvh * 128..t * 256 + (kvh + 1) * 128];
-                            let vs = &v_sc_ref[t * 16 + kvh * 8..t * 16 + (kvh + 1) * 8];
                             let mut w8 = [0.0f32; 8];
                             for h in 0..8 {
                                 w8[h] = scores_8[h * chunk_len + i];
                             }
-                            unpack_and_axpy_8o(&w8, vp, vs, &mut kv_buf, o_flat, use_avx512);
+                            self.axpy_8o_v_head(t, kvh, &w8, &mut kv_buf, o_flat, use_avx512);
                         }
                     }
                 }
@@ -570,7 +828,45 @@ impl Int4QsaKvCache {
     /// Batched causal QSA attention for Prefill & speculative verification (`batch >= 2`).
     /// Runs ONE dynamic SpinPool barrier per layer, zero heap allocations in the common case,
     /// GQA 8:1 grouped INT4 KV unpacking, AVX-512 fast softmax, and optional fused output gate.
-    #[allow(clippy::too_many_arguments)]
+    /// Overwrite slot `prev_seq_len + 1` with the slot-0 alt branch stored at `prev_seq_len + alt_idx`,
+    /// truncate to `prev_seq_len + 2`, and refresh the tail block summary when landing on a block boundary.
+    pub fn commit_alt_slot0(
+        &mut self,
+        prev_seq_len: usize,
+        alt_idx: usize,
+        k_layernorm: Option<&[f32]>,
+        rms_eps: f32,
+        rotary_dim: usize,
+    ) {
+        let src_tok = prev_seq_len + alt_idx;
+        let dst_tok = prev_seq_len + 1;
+        if src_tok >= self.seq_len() || dst_tok >= src_tok {
+            return;
+        }
+        match self.precision {
+            QsaKvPrecision::Int4 => {
+                self.k_packed_i4.copy_within(src_tok * 256..(src_tok + 1) * 256, dst_tok * 256);
+                self.v_packed_i4.copy_within(src_tok * 256..(src_tok + 1) * 256, dst_tok * 256);
+                self.k_scales32.copy_within(src_tok * 16..(src_tok + 1) * 16, dst_tok * 16);
+                self.v_scales32.copy_within(src_tok * 16..(src_tok + 1) * 16, dst_tok * 16);
+            }
+            QsaKvPrecision::Bf16 => {
+                self.k_bf16.copy_within(src_tok * 512..(src_tok + 1) * 512, dst_tok * 512);
+                self.v_bf16.copy_within(src_tok * 512..(src_tok + 1) * 512, dst_tok * 512);
+            }
+        }
+        self.raw_indexer_k.copy_within(src_tok * 128..(src_tok + 1) * 128, dst_tok * 128);
+        let new_len = prev_seq_len + 2;
+        self.truncate(new_len);
+        let cr = self.compress_ratio;
+        let complete_blks = new_len / cr;
+        if complete_blks > 0 && new_len % cr == 0 {
+            let keep_blks = complete_blks - 1;
+            self.block_summaries.truncate(keep_blks * 128);
+            self.push_block_summary(keep_blks * cr, k_layernorm, rms_eps, rotary_dim);
+        }
+    }
+
     pub fn attend_span_causal(
         &self,
         prev_seq_len: usize,
@@ -578,6 +874,32 @@ impl Int4QsaKvCache {
         iq_batch: &[f32],
         iq_stride: usize,
         gate_batch: Option<(&[f32], usize)>,
+        out_batch: &mut [f32],
+        pool: &Zen5SpinPool,
+    ) {
+        self.attend_span_causal_with_alt(
+            prev_seq_len,
+            q_batch,
+            iq_batch,
+            iq_stride,
+            gate_batch,
+            None,
+            out_batch,
+            pool,
+        );
+    }
+
+    /// Batched causal QSA attention with optional slot-0 sibling alt token at `alt_slot0_idx`.
+    /// For `t == alt_idx`, attends causally to `0..prev_seq_len + 1` plus self (`prev_seq_len + alt_idx`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn attend_span_causal_with_alt(
+        &self,
+        prev_seq_len: usize,
+        q_batch: &[f32],
+        iq_batch: &[f32],
+        iq_stride: usize,
+        gate_batch: Option<(&[f32], usize)>,
+        alt_slot0_idx: Option<usize>,
         out_batch: &mut [f32],
         pool: &Zen5SpinPool,
     ) {
@@ -601,246 +923,401 @@ impl Int4QsaKvCache {
         let block_budget = self.block_budget;
 
         let t_chunk = (batch / (pool.num_threads().max(1) * 4)).clamp(4, 16);
-        let k_pack_ref = &self.k_packed_i4;
-        let k_sc_ref = &self.k_scales32;
-        let v_pack_ref = &self.v_packed_i4;
-        let v_sc_ref = &self.v_scales32;
+        let num_threads = pool.num_threads().max(1);
 
-        pool.parallel_for_dynamic(batch, t_chunk, |t_start, t_end| {
-            let mut sel_4 = [[0usize; 1024]; 4];
-            let mut sel_heap: Vec<usize> = Vec::new();
-            let mut kv_buf = [0.0f32; 256];
-            let mut union_blks: Vec<(usize, u8)> = Vec::new();
-            let mut tok_list: Vec<(usize, u8)> = Vec::new();
-            let mut scores_all: Vec<f32> = Vec::new();
-            const STACK_KV_CAP: usize = 2080;
-
-            let mut t0 = t_start;
-            while t0 < t_end {
-                let n_q = (t_end - t0).min(4);
-                let mut causal_seqs = [0usize; 4];
-                let mut n_sels = [0usize; 4];
-                let mut tail_starts = [0usize; 4];
-                let mut total_kvs = [0usize; 4];
-                let mut max_kv_g = 0usize;
-                let mut total_sel_blks = 0usize;
-                let mut all_nonzero = true;
-                for qi in 0..n_q {
-                    let t = t0 + qi;
-                    let cs = (prev_seq_len + t + 1).min(self.seq_len());
-                    causal_seqs[qi] = cs;
-                    if cs == 0 {
-                        let out_t = unsafe {
-                            std::slice::from_raw_parts_mut((out_addr as *mut f32).add(t * 4096), 4096)
-                        };
-                        out_t.fill(0.0);
-                        all_nonzero = false;
-                        continue;
-                    }
-                    let iq_t = &iq_batch[t * iq_stride..(t + 1) * iq_stride];
-                    if block_budget <= sel_4[qi].len() {
-                        let (ns, ts) = self.select_top_blocks_causal(iq_t, cs, &mut sel_4[qi]);
-                        n_sels[qi] = ns;
-                        tail_starts[qi] = ts;
-                        total_sel_blks += ns;
-                        let tk = ns * cr + cs.saturating_sub(ts);
-                        total_kvs[qi] = tk;
-                        if tk > max_kv_g {
-                            max_kv_g = tk;
-                        }
-                    } else {
-                        all_nonzero = false;
-                    }
-                }
-
-                let can_batch_4 = n_q >= 2
-                    && all_nonzero
-                    && block_budget <= 1024
-                    && max_kv_g > 0
-                    && max_kv_g <= STACK_KV_CAP
-                    && total_sel_blks <= 1024;
-
-                if can_batch_4 {
-                    // Build sorted union of selected blocks with 4-bit query membership mask
-                    union_blks.clear();
-                    let mut min_tail = usize::MAX;
-                    let mut max_cs = 0usize;
-                    for qi in 0..n_q {
-                        let bit = 1u8 << qi;
-                        for &b in &sel_4[qi][..n_sels[qi]] {
-                            union_blks.push((b, bit));
-                        }
-                        if tail_starts[qi] < min_tail {
-                            min_tail = tail_starts[qi];
-                        }
-                        if causal_seqs[qi] > max_cs {
-                            max_cs = causal_seqs[qi];
-                        }
-                    }
-                    union_blks.sort_unstable_by_key(|x| x.0);
-                    let mut w = 0usize;
-                    for i in 0..union_blks.len() {
-                        let (blk, m) = union_blks[i];
-                        if w > 0 && union_blks[w - 1].0 == blk {
-                            union_blks[w - 1].1 |= m;
+        // Speculative verify / small batch (`B < 16`): parallelize over `(qi, kvh)` instead of
+        // clamping `t_chunk >= 4` (which starved 9/10 cores at B=2..9).
+        if batch < 16 && num_threads >= 4 {
+            let total_pairs = batch * 2;
+            pool.parallel_for_dynamic(total_pairs, 1, |p_start, p_end| {
+                let mut kv_buf = [0.0f32; 256];
+                const STACK_KV_CAP: usize = 2080;
+                QSA_SPAN_TLS.with(|cell| {
+                    let mut tls = cell.borrow_mut();
+                    for pair in p_start..p_end {
+                        let t = pair / 2;
+                        let kvh = pair % 2;
+                        let is_alt = alt_slot0_idx == Some(t) && t >= 2;
+                        let causal_seq = if is_alt {
+                            (prev_seq_len + 1).min(self.seq_len())
                         } else {
-                            union_blks[w] = (blk, m);
-                            w += 1;
-                        }
-                    }
-                    union_blks.truncate(w);
-
-                    // Build exact token list covering union blocks + tails in O(1) per block (no linear .contains()!)
-                    tok_list.clear();
-                    for &(blk, m) in &union_blks {
-                        let ts = blk * cr;
-                        let te_full = (ts + cr).min(min_tail);
-                        if ts < te_full {
-                            // Every token in [ts, te_full) is strictly < min_tail <= tail_starts[qi], so mask `m` is exact.
-                            for tok in ts..te_full {
-                                tok_list.push((tok, m));
-                            }
-                        }
-                    }
-                    for tok in min_tail..max_cs {
-                        let blk = tok / cr;
-                        let blk_mask = if tok < tail_starts[n_q - 1] {
-                            union_blks
-                                .binary_search_by_key(&blk, |x| x.0)
-                                .map(|idx| union_blks[idx].1)
-                                .unwrap_or(0)
-                        } else {
-                            0
+                            (prev_seq_len + t + 1).min(self.seq_len())
                         };
-                        let mut tm = 0u8;
-                        for qi in 0..n_q {
-                            if tok < causal_seqs[qi]
-                                && (tok >= tail_starts[qi] || (blk_mask & (1u8 << qi)) != 0)
-                            {
-                                tm |= 1u8 << qi;
-                            }
+                        let extra_tok = if is_alt && prev_seq_len + t < self.seq_len() {
+                            Some(prev_seq_len + t)
+                        } else {
+                            None
+                        };
+                        let o_grp = unsafe {
+                            std::slice::from_raw_parts_mut(
+                                (out_addr as *mut f32).add(t * 4096 + kvh * 2048),
+                                2048,
+                            )
+                        };
+                        if causal_seq == 0 && extra_tok.is_none() {
+                            o_grp.fill(0.0);
+                            continue;
                         }
-                        if tm != 0 {
-                            tok_list.push((tok, tm));
-                        }
-                    }
-
-                    // Only use union path if total union tokens stays bounded (avoids pathological scatter)
-                    if tok_list.len() <= max_kv_g.saturating_mul(2).max(256) {
-                        let stride_q = 8 * max_kv_g;
-                        let need = n_q * stride_q;
-                        if scores_all.len() < need {
-                            scores_all.resize(need, 0.0);
-                        }
-                        for kvh in 0..2 {
-                            let mut q_n = [0usize; 4];
-                            for &(tok, mask) in &tok_list {
-                                let kp = &k_pack_ref[tok * 256 + kvh * 128..tok * 256 + (kvh + 1) * 128];
-                                let ks = &k_sc_ref[tok * 16 + kvh * 8..tok * 16 + (kvh + 1) * 8];
-                                unpack_int4_kv_256(kp, ks, &mut kv_buf, use_avx512);
-                                for qi in 0..n_q {
-                                    if (mask & (1u8 << qi)) == 0 {
-                                        continue;
-                                    }
-                                    let t = t0 + qi;
-                                    let q_grp = &q_batch[t * 4096 + kvh * 2048..t * 4096 + (kvh + 1) * 2048];
-                                    let dots = if use_avx512 {
-                                        #[cfg(target_arch = "x86_64")]
-                                        unsafe {
-                                            dot_8q_with_k256_avx512(q_grp, &kv_buf, scale)
-                                        }
-                                        #[cfg(not(target_arch = "x86_64"))]
-                                        {
-                                            [0.0f32; 8]
-                                        }
-                                    } else {
-                                        let mut d8 = [0.0f32; 8];
-                                        for h in 0..8 {
-                                            let qv = &q_grp[h * 256..(h + 1) * 256];
-                                            let mut s = 0.0f32;
-                                            for d in 0..256 {
-                                                s = qv[d].mul_add(kv_buf[d], s);
-                                            }
-                                            d8[h] = s * scale;
-                                        }
-                                        d8
-                                    };
-                                    let col = q_n[qi];
-                                    let q_base = qi * stride_q;
-                                    for h in 0..8 {
-                                        scores_all[q_base + h * max_kv_g + col] = dots[h];
-                                    }
-                                    q_n[qi] = col + 1;
-                                }
+                        let iq_t = &iq_batch[t * iq_stride..(t + 1) * iq_stride];
+                        let (ns, ts) = if block_budget <= 1024 {
+                            self.select_top_blocks_causal(iq_t, causal_seq, &mut tls.sel_8[0])
+                        } else {
+                            if tls.sel_heap.len() < block_budget {
+                                tls.sel_heap.resize(block_budget, 0);
                             }
-                            for qi in 0..n_q {
-                                let n = q_n[qi];
-                                let t = t0 + qi;
-                                let o_grp = unsafe {
-                                    std::slice::from_raw_parts_mut(
-                                        (out_addr as *mut f32).add(t * 4096 + kvh * 2048),
-                                        2048,
-                                    )
-                                };
-                                o_grp.fill(0.0);
-                                if n == 0 {
-                                    continue;
-                                }
-                                let q_base = qi * stride_q;
-                                for h in 0..8 {
-                                    let off = q_base + h * max_kv_g;
-                                    fast_softmax_inplace_zen5(&mut scores_all[off..off + n]);
-                                }
-                            }
-                            let mut q_idx_v = [0usize; 4];
-                            for &(tok, mask) in &tok_list {
-                                let vp = &v_pack_ref[tok * 256 + kvh * 128..tok * 256 + (kvh + 1) * 128];
-                                let vs = &v_sc_ref[tok * 16 + kvh * 8..tok * 16 + (kvh + 1) * 8];
-                                unpack_int4_kv_256(vp, vs, &mut kv_buf, use_avx512);
-                                for qi in 0..n_q {
-                                    if (mask & (1u8 << qi)) == 0 {
-                                        continue;
-                                    }
-                                    let col = q_idx_v[qi];
-                                    let q_base = qi * stride_q;
-                                    let mut w8 = [0.0f32; 8];
-                                    for h in 0..8 {
-                                        w8[h] = scores_all[q_base + h * max_kv_g + col];
-                                    }
-                                    let t = t0 + qi;
-                                    let o_grp = unsafe {
-                                        std::slice::from_raw_parts_mut(
-                                            (out_addr as *mut f32).add(t * 4096 + kvh * 2048),
-                                            2048,
-                                        )
-                                    };
-                                    if use_avx512 {
-                                        #[cfg(target_arch = "x86_64")]
-                                        unsafe {
-                                            axpy_8o_with_v256_avx512(&w8, &kv_buf, o_grp);
-                                        }
-                                    } else {
-                                        for h in 0..8 {
-                                            let w = w8[h];
-                                            let ov = &mut o_grp[h * 256..(h + 1) * 256];
-                                            for d in 0..256 {
-                                                ov[d] = w.mul_add(kv_buf[d], ov[d]);
-                                            }
-                                        }
-                                    }
-                                    q_idx_v[qi] = col + 1;
-                                }
-                            }
-                        }
+                            self.select_top_blocks_causal(
+                                iq_t,
+                                causal_seq,
+                                &mut tls.sel_heap[..block_budget],
+                            )
+                        };
+                        let sel_ref: &[usize] = if block_budget <= 1024 {
+                            &tls.sel_8[0][..ns]
+                        } else {
+                            &tls.sel_heap[..ns]
+                        };
+                        let total_kv = ns * cr + causal_seq.saturating_sub(ts) + usize::from(extra_tok.is_some());
+                        let q_grp = &q_batch[t * 4096 + kvh * 2048..t * 4096 + (kvh + 1) * 2048];
+                        self.attend_kv_group_single_tok_with_extra(
+                            kvh,
+                            sel_ref,
+                            ts,
+                            causal_seq,
+                            extra_tok,
+                            total_kv,
+                            q_grp,
+                            scale,
+                            use_avx512,
+                            STACK_KV_CAP,
+                            &mut kv_buf,
+                            o_grp,
+                        );
                         if let Some((qg, qg_stride)) = gate_batch {
-                            for qi in 0..n_q {
-                                let t = t0 + qi;
+                            let qg_t = &qg[t * qg_stride..(t + 1) * qg_stride];
+                            for h in 0..8 {
+                                let qh = kvh * 8 + h;
+                                sigmoid_gate_mul_inplace_zen5(
+                                    &mut o_grp[h * 256..(h + 1) * 256],
+                                    &qg_t[qh * 512 + 256..(qh + 1) * 512],
+                                );
+                            }
+                        }
+                    }
+                });
+            });
+            return;
+        }
+
+        // Reverse chunk scheduling: heaviest causal positions execute first (LPT) to avoid tail stragglers.
+        let num_chunks = (batch + t_chunk - 1) / t_chunk;
+        let next_rev_chunk = std::sync::atomic::AtomicUsize::new(0);
+        pool.parallel_for_workers(|_, _| {
+            let mut kv_buf = [0.0f32; 256];
+            const STACK_KV_CAP: usize = 2080;
+            QSA_SPAN_TLS.with(|cell| {
+                let mut tls = cell.borrow_mut();
+                loop {
+                    let rev = next_rev_chunk.fetch_add(1, Ordering::Relaxed);
+                    if rev >= num_chunks {
+                        break;
+                    }
+                    let ch = num_chunks - 1 - rev;
+                    let t_start = ch * t_chunk;
+                    let t_end = (t_start + t_chunk).min(batch);
+
+                    let mut t0 = t_start;
+                    while t0 < t_end {
+                        let n_q = (t_end - t0).min(8);
+                        let mut causal_seqs = [0usize; 8];
+                        let mut n_sels = [0usize; 8];
+                        let mut tail_starts = [0usize; 8];
+                        let mut total_kvs = [0usize; 8];
+                        let mut max_kv_g = 0usize;
+                        let mut total_sel_blks = 0usize;
+                        let mut all_nonzero = true;
+                        for qi in 0..n_q {
+                            let t = t0 + qi;
+                            let cs = (prev_seq_len + t + 1).min(self.seq_len());
+                            causal_seqs[qi] = cs;
+                            if cs == 0 {
                                 let out_t = unsafe {
                                     std::slice::from_raw_parts_mut(
                                         (out_addr as *mut f32).add(t * 4096),
                                         4096,
                                     )
                                 };
+                                out_t.fill(0.0);
+                                all_nonzero = false;
+                                continue;
+                            }
+                            let iq_t = &iq_batch[t * iq_stride..(t + 1) * iq_stride];
+                            if block_budget <= 1024 {
+                                let (ns, ts) =
+                                    self.select_top_blocks_causal(iq_t, cs, &mut tls.sel_8[qi]);
+                                n_sels[qi] = ns;
+                                tail_starts[qi] = ts;
+                                total_sel_blks += ns;
+                                let tk = ns * cr + cs.saturating_sub(ts);
+                                total_kvs[qi] = tk;
+                                if tk > max_kv_g {
+                                    max_kv_g = tk;
+                                }
+                            } else {
+                                all_nonzero = false;
+                            }
+                        }
+
+                        let max_union_sel_blks = 8 * block_budget.max(512);
+                        let can_batch = n_q >= 2
+                            && all_nonzero
+                            && block_budget <= 1024
+                            && max_kv_g > 0
+                            && max_kv_g <= STACK_KV_CAP
+                            && total_sel_blks <= max_union_sel_blks;
+
+                        if can_batch {
+                            let QsaSpanTls {
+                                sel_8,
+                                union_blks,
+                                tok_list,
+                                scores_all,
+                                ..
+                            } = &mut *tls;
+                            union_blks.clear();
+                            let mut min_tail = usize::MAX;
+                            let mut max_cs = 0usize;
+                            for qi in 0..n_q {
+                                let bit = 1u8 << qi;
+                                for &b in &sel_8[qi][..n_sels[qi]] {
+                                    union_blks.push((b, bit));
+                                }
+                                if tail_starts[qi] < min_tail {
+                                    min_tail = tail_starts[qi];
+                                }
+                                if causal_seqs[qi] > max_cs {
+                                    max_cs = causal_seqs[qi];
+                                }
+                            }
+                            union_blks.sort_unstable_by_key(|x| x.0);
+                            let mut w = 0usize;
+                            for i in 0..union_blks.len() {
+                                let (blk, m) = union_blks[i];
+                                if w > 0 && union_blks[w - 1].0 == blk {
+                                    union_blks[w - 1].1 |= m;
+                                } else {
+                                    union_blks[w] = (blk, m);
+                                    w += 1;
+                                }
+                            }
+                            union_blks.truncate(w);
+
+                            tok_list.clear();
+                            for &(blk, m) in union_blks.iter() {
+                                let ts = blk * cr;
+                                let te_full = (ts + cr).min(min_tail);
+                                if ts < te_full {
+                                    for tok in ts..te_full {
+                                        tok_list.push((tok, m));
+                                    }
+                                }
+                            }
+                            for tok in min_tail..max_cs {
+                                let blk = tok / cr;
+                                let blk_mask = if tok < tail_starts[n_q - 1] {
+                                    union_blks
+                                        .binary_search_by_key(&blk, |x| x.0)
+                                        .map(|idx| union_blks[idx].1)
+                                        .unwrap_or(0)
+                                } else {
+                                    0
+                                };
+                                let mut tm = 0u8;
+                                for qi in 0..n_q {
+                                    if tok < causal_seqs[qi]
+                                        && (tok >= tail_starts[qi] || (blk_mask & (1u8 << qi)) != 0)
+                                    {
+                                        tm |= 1u8 << qi;
+                                    }
+                                }
+                                if tm != 0 {
+                                    tok_list.push((tok, tm));
+                                }
+                            }
+
+                            if tok_list.len() <= max_kv_g.saturating_mul(2).max(256) {
+                                let stride_q = 8 * max_kv_g;
+                                let need = n_q * stride_q;
+                                if scores_all.len() < need {
+                                    scores_all.resize(need, 0.0);
+                                }
+                                for kvh in 0..2 {
+                                    let mut q_n = [0usize; 8];
+                                    for &(tok, mask) in tok_list.iter() {
+                                        self.unpack_k_head(tok, kvh, &mut kv_buf, use_avx512);
+                                        let mut rem = mask;
+                                        while rem != 0 {
+                                            let qi = rem.trailing_zeros() as usize;
+                                            rem &= rem - 1;
+                                            let t = t0 + qi;
+                                            let q_grp = &q_batch
+                                                [t * 4096 + kvh * 2048..t * 4096 + (kvh + 1) * 2048];
+                                            let dots = if use_avx512 {
+                                                #[cfg(target_arch = "x86_64")]
+                                                unsafe {
+                                                    dot_8q_with_k256_avx512(q_grp, &kv_buf, scale)
+                                                }
+                                                #[cfg(not(target_arch = "x86_64"))]
+                                                {
+                                                    [0.0f32; 8]
+                                                }
+                                            } else {
+                                                let mut d8 = [0.0f32; 8];
+                                                for h in 0..8 {
+                                                    let qv = &q_grp[h * 256..(h + 1) * 256];
+                                                    let mut s = 0.0f32;
+                                                    for d in 0..256 {
+                                                        s = qv[d].mul_add(kv_buf[d], s);
+                                                    }
+                                                    d8[h] = s * scale;
+                                                }
+                                                d8
+                                            };
+                                            let col = q_n[qi];
+                                            let q_base = qi * stride_q;
+                                            for h in 0..8 {
+                                                scores_all[q_base + h * max_kv_g + col] = dots[h];
+                                            }
+                                            q_n[qi] = col + 1;
+                                        }
+                                    }
+                                    for qi in 0..n_q {
+                                        let n = q_n[qi];
+                                        let t = t0 + qi;
+                                        let o_grp = unsafe {
+                                            std::slice::from_raw_parts_mut(
+                                                (out_addr as *mut f32).add(t * 4096 + kvh * 2048),
+                                                2048,
+                                            )
+                                        };
+                                        o_grp.fill(0.0);
+                                        if n == 0 {
+                                            continue;
+                                        }
+                                        let q_base = qi * stride_q;
+                                        for h in 0..8 {
+                                            let off = q_base + h * max_kv_g;
+                                            fast_softmax_inplace_zen5(
+                                                &mut scores_all[off..off + n],
+                                            );
+                                        }
+                                    }
+                                    let mut q_idx_v = [0usize; 8];
+                                    for &(tok, mask) in tok_list.iter() {
+                                        self.unpack_v_head(tok, kvh, &mut kv_buf, use_avx512);
+                                        let mut rem = mask;
+                                        while rem != 0 {
+                                            let qi = rem.trailing_zeros() as usize;
+                                            rem &= rem - 1;
+                                            let col = q_idx_v[qi];
+                                            let q_base = qi * stride_q;
+                                            let mut w8 = [0.0f32; 8];
+                                            for h in 0..8 {
+                                                w8[h] = scores_all[q_base + h * max_kv_g + col];
+                                            }
+                                            let t = t0 + qi;
+                                            let o_grp = unsafe {
+                                                std::slice::from_raw_parts_mut(
+                                                    (out_addr as *mut f32)
+                                                        .add(t * 4096 + kvh * 2048),
+                                                    2048,
+                                                )
+                                            };
+                                            if use_avx512 {
+                                                #[cfg(target_arch = "x86_64")]
+                                                unsafe {
+                                                    axpy_8o_with_v256_avx512(&w8, &kv_buf, o_grp);
+                                                }
+                                            } else {
+                                                for h in 0..8 {
+                                                    let w = w8[h];
+                                                    let ov = &mut o_grp[h * 256..(h + 1) * 256];
+                                                    for d in 0..256 {
+                                                        ov[d] = w.mul_add(kv_buf[d], ov[d]);
+                                                    }
+                                                }
+                                            }
+                                            q_idx_v[qi] = col + 1;
+                                        }
+                                    }
+                                }
+                                if let Some((qg, qg_stride)) = gate_batch {
+                                    for qi in 0..n_q {
+                                        let t = t0 + qi;
+                                        let out_t = unsafe {
+                                            std::slice::from_raw_parts_mut(
+                                                (out_addr as *mut f32).add(t * 4096),
+                                                4096,
+                                            )
+                                        };
+                                        let qg_t = &qg[t * qg_stride..(t + 1) * qg_stride];
+                                        for h in 0..16 {
+                                            sigmoid_gate_mul_inplace_zen5(
+                                                &mut out_t[h * 256..(h + 1) * 256],
+                                                &qg_t[h * 512 + 256..(h + 1) * 512],
+                                            );
+                                        }
+                                    }
+                                }
+                                t0 += n_q;
+                                continue;
+                            }
+                        }
+
+                        for qi in 0..n_q {
+                            let t = t0 + qi;
+                            let causal_seq = causal_seqs[qi];
+                            if causal_seq == 0 {
+                                continue;
+                            }
+                            let out_t = unsafe {
+                                std::slice::from_raw_parts_mut(
+                                    (out_addr as *mut f32).add(t * 4096),
+                                    4096,
+                                )
+                            };
+                            let (sel_ref, tail_start): (&[usize], usize) =
+                                if block_budget <= 1024 {
+                                    (&tls.sel_8[qi][..n_sels[qi]], tail_starts[qi])
+                                } else {
+                                    let iq_t = &iq_batch[t * iq_stride..(t + 1) * iq_stride];
+                                    if tls.sel_heap.len() < block_budget {
+                                        tls.sel_heap.resize(block_budget, 0);
+                                    }
+                                    let (ns, ts) = self.select_top_blocks_causal(
+                                        iq_t,
+                                        causal_seq,
+                                        &mut tls.sel_heap[..block_budget],
+                                    );
+                                    (&tls.sel_heap[..ns], ts)
+                                };
+                            let total_kv = sel_ref.len() * cr + causal_seq.saturating_sub(tail_start);
+                            let q_t = &q_batch[t * 4096..(t + 1) * 4096];
+                            for kvh in 0..2 {
+                                self.attend_kv_group_single_tok(
+                                    kvh,
+                                    sel_ref,
+                                    tail_start,
+                                    causal_seq,
+                                    total_kv,
+                                    &q_t[kvh * 2048..(kvh + 1) * 2048],
+                                    scale,
+                                    use_avx512,
+                                    STACK_KV_CAP,
+                                    &mut kv_buf,
+                                    &mut out_t[kvh * 2048..(kvh + 1) * 2048],
+                                );
+                            }
+                            if let Some((qg, qg_stride)) = gate_batch {
                                 let qg_t = &qg[t * qg_stride..(t + 1) * qg_stride];
                                 for h in 0..16 {
                                     sigmoid_gate_mul_inplace_zen5(
@@ -851,57 +1328,9 @@ impl Int4QsaKvCache {
                             }
                         }
                         t0 += n_q;
-                        continue;
                     }
                 }
-
-                // Fallback: exact single-query path for tail / huge budget / non-overlapping sparse blocks
-                for qi in 0..n_q {
-                    let t = t0 + qi;
-                    let causal_seq = causal_seqs[qi];
-                    if causal_seq == 0 {
-                        continue;
-                    }
-                    let out_t = unsafe {
-                        std::slice::from_raw_parts_mut((out_addr as *mut f32).add(t * 4096), 4096)
-                    };
-                    let (sel_ref, tail_start) = if block_budget <= sel_4[qi].len() {
-                        (&sel_4[qi][..n_sels[qi]], tail_starts[qi])
-                    } else {
-                        let iq_t = &iq_batch[t * iq_stride..(t + 1) * iq_stride];
-                        sel_heap.resize(block_budget, 0);
-                        let (ns, ts) = self.select_top_blocks_causal(iq_t, causal_seq, &mut sel_heap);
-                        (&sel_heap[..ns], ts)
-                    };
-                    let total_kv = sel_ref.len() * cr + causal_seq.saturating_sub(tail_start);
-                    let q_t = &q_batch[t * 4096..(t + 1) * 4096];
-                    for kvh in 0..2 {
-                        self.attend_kv_group_single_tok(
-                            kvh,
-                            sel_ref,
-                            tail_start,
-                            causal_seq,
-                            total_kv,
-                            &q_t[kvh * 2048..(kvh + 1) * 2048],
-                            scale,
-                            use_avx512,
-                            STACK_KV_CAP,
-                            &mut kv_buf,
-                            &mut out_t[kvh * 2048..(kvh + 1) * 2048],
-                        );
-                    }
-                    if let Some((qg, qg_stride)) = gate_batch {
-                        let qg_t = &qg[t * qg_stride..(t + 1) * qg_stride];
-                        for h in 0..16 {
-                            sigmoid_gate_mul_inplace_zen5(
-                                &mut out_t[h * 256..(h + 1) * 256],
-                                &qg_t[h * 512 + 256..(h + 1) * 512],
-                            );
-                        }
-                    }
-                }
-                t0 += n_q;
-            }
+            });
         });
     }
 
@@ -1007,11 +1436,39 @@ impl Int4QsaKvCache {
         kv_buf: &mut [f32; 256],
         o_grp: &mut [f32],
     ) {
+        self.attend_kv_group_single_tok_with_extra(
+            kvh,
+            sel_blocks,
+            tail_start,
+            seq_len,
+            None,
+            max_kv,
+            q_grp,
+            scale,
+            use_avx512,
+            stack_kv_cap,
+            kv_buf,
+            o_grp,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn attend_kv_group_single_tok_with_extra(
+        &self,
+        kvh: usize,
+        sel_blocks: &[usize],
+        tail_start: usize,
+        seq_len: usize,
+        extra_tok: Option<usize>,
+        max_kv: usize,
+        q_grp: &[f32],
+        scale: f32,
+        use_avx512: bool,
+        stack_kv_cap: usize,
+        kv_buf: &mut [f32; 256],
+        o_grp: &mut [f32],
+    ) {
         let cr = self.compress_ratio;
-        let k_pack_ref = &self.k_packed_i4;
-        let k_sc_ref = &self.k_scales32;
-        let v_pack_ref = &self.v_packed_i4;
-        let v_sc_ref = &self.v_scales32;
 
         o_grp.fill(0.0);
         if max_kv == 0 {
@@ -1026,9 +1483,7 @@ impl Int4QsaKvCache {
                 let te = (ts + cr).min(tail_start);
                 for t in ts..te {
                     tok_ids[n] = t;
-                    let kp = &k_pack_ref[t * 256 + kvh * 128..t * 256 + (kvh + 1) * 128];
-                    let ks = &k_sc_ref[t * 16 + kvh * 8..t * 16 + (kvh + 1) * 8];
-                    let dots = unpack_and_dot_8q(q_grp, kp, ks, scale, kv_buf, use_avx512);
+                    let dots = self.dot_8q_k_head(t, kvh, q_grp, scale, kv_buf, use_avx512);
                     for h in 0..8 {
                         scores_8[h * max_kv + n] = dots[h];
                     }
@@ -1037,9 +1492,15 @@ impl Int4QsaKvCache {
             }
             for t in tail_start..seq_len {
                 tok_ids[n] = t;
-                let kp = &k_pack_ref[t * 256 + kvh * 128..t * 256 + (kvh + 1) * 128];
-                let ks = &k_sc_ref[t * 16 + kvh * 8..t * 16 + (kvh + 1) * 8];
-                let dots = unpack_and_dot_8q(q_grp, kp, ks, scale, kv_buf, use_avx512);
+                let dots = self.dot_8q_k_head(t, kvh, q_grp, scale, kv_buf, use_avx512);
+                for h in 0..8 {
+                    scores_8[h * max_kv + n] = dots[h];
+                }
+                n += 1;
+            }
+            if let Some(t) = extra_tok {
+                tok_ids[n] = t;
+                let dots = self.dot_8q_k_head(t, kvh, q_grp, scale, kv_buf, use_avx512);
                 for h in 0..8 {
                     scores_8[h * max_kv + n] = dots[h];
                 }
@@ -1053,13 +1514,11 @@ impl Int4QsaKvCache {
             }
             for i in 0..n {
                 let t = tok_ids[i];
-                let vp = &v_pack_ref[t * 256 + kvh * 128..t * 256 + (kvh + 1) * 128];
-                let vs = &v_sc_ref[t * 16 + kvh * 8..t * 16 + (kvh + 1) * 8];
                 let mut w8 = [0.0f32; 8];
                 for h in 0..8 {
                     w8[h] = scores_8[h * max_kv + i];
                 }
-                unpack_and_axpy_8o(&w8, vp, vs, kv_buf, o_grp, use_avx512);
+                self.axpy_8o_v_head(t, kvh, &w8, kv_buf, o_grp, use_avx512);
             }
         } else {
             let mut tok_ids = Vec::with_capacity(max_kv);
@@ -1070,9 +1529,7 @@ impl Int4QsaKvCache {
                 let te = (ts + cr).min(tail_start);
                 for t in ts..te {
                     tok_ids.push(t);
-                    let kp = &k_pack_ref[t * 256 + kvh * 128..t * 256 + (kvh + 1) * 128];
-                    let ks = &k_sc_ref[t * 16 + kvh * 8..t * 16 + (kvh + 1) * 8];
-                    let dots = unpack_and_dot_8q(q_grp, kp, ks, scale, kv_buf, use_avx512);
+                    let dots = self.dot_8q_k_head(t, kvh, q_grp, scale, kv_buf, use_avx512);
                     for h in 0..8 {
                         scores_8[h * max_kv + n] = dots[h];
                     }
@@ -1081,9 +1538,15 @@ impl Int4QsaKvCache {
             }
             for t in tail_start..seq_len {
                 tok_ids.push(t);
-                let kp = &k_pack_ref[t * 256 + kvh * 128..t * 256 + (kvh + 1) * 128];
-                let ks = &k_sc_ref[t * 16 + kvh * 8..t * 16 + (kvh + 1) * 8];
-                let dots = unpack_and_dot_8q(q_grp, kp, ks, scale, kv_buf, use_avx512);
+                let dots = self.dot_8q_k_head(t, kvh, q_grp, scale, kv_buf, use_avx512);
+                for h in 0..8 {
+                    scores_8[h * max_kv + n] = dots[h];
+                }
+                n += 1;
+            }
+            if let Some(t) = extra_tok {
+                tok_ids.push(t);
+                let dots = self.dot_8q_k_head(t, kvh, q_grp, scale, kv_buf, use_avx512);
                 for h in 0..8 {
                     scores_8[h * max_kv + n] = dots[h];
                 }
@@ -1096,13 +1559,11 @@ impl Int4QsaKvCache {
                 fast_softmax_inplace_zen5(&mut scores_8[h * max_kv..h * max_kv + n]);
             }
             for (i, &t) in tok_ids.iter().enumerate() {
-                let vp = &v_pack_ref[t * 256 + kvh * 128..t * 256 + (kvh + 1) * 128];
-                let vs = &v_sc_ref[t * 16 + kvh * 8..t * 16 + (kvh + 1) * 8];
                 let mut w8 = [0.0f32; 8];
                 for h in 0..8 {
                     w8[h] = scores_8[h * max_kv + i];
                 }
-                unpack_and_axpy_8o(&w8, vp, vs, kv_buf, o_grp, use_avx512);
+                self.axpy_8o_v_head(t, kvh, &w8, kv_buf, o_grp, use_avx512);
             }
         }
     }
@@ -1263,7 +1724,7 @@ fn score_indexer_blocks(
 }
 
 #[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx512f,fma")]
+#[target_feature(enable = "avx512f,fma,avx512dq")]
 unsafe fn score_indexer_blocks_avx512(
     summaries: &[f32],
     indexer_q: &[f32],
@@ -1323,7 +1784,7 @@ unsafe fn score_indexer_blocks_avx512(
 }
 
 #[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx512f")]
+#[target_feature(enable = "avx512f,avx512dq")]
 #[inline]
 unsafe fn hsum4_local_avx512(
     a0: std::arch::x86_64::__m512,
@@ -1353,6 +1814,166 @@ unsafe fn hsum4_local_avx512(
 }
 
 #[inline]
+fn unpack_bf16_kv_256(src_256: &[u16], dst_256: &mut [f32; 256], use_avx512: bool) {
+    if use_avx512 {
+        #[cfg(target_arch = "x86_64")]
+        unsafe {
+            unpack_bf16_kv_256_avx512(src_256, dst_256);
+            return;
+        }
+    }
+    for i in 0..256 {
+        dst_256[i] = f32::from_bits((src_256[i] as u32) << 16);
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,avx512dq")]
+unsafe fn unpack_bf16_kv_256_avx512(src_256: &[u16], dst_256: &mut [f32; 256]) {
+    use std::arch::x86_64::*;
+
+    let sp = src_256.as_ptr();
+    let dp = dst_256.as_mut_ptr();
+    let mut i = 0usize;
+    while i < 256 {
+        let v16 = _mm256_loadu_si256(sp.add(i) as *const __m256i);
+        let f = _mm512_castsi512_ps(_mm512_slli_epi32(_mm512_cvtepu16_epi32(v16), 16));
+        _mm512_storeu_ps(dp.add(i), f);
+        i += 16;
+    }
+}
+
+#[inline]
+fn unpack_bf16_and_dot_8q(
+    q_8x256: &[f32],
+    src_256: &[u16],
+    scale: f32,
+    kv_buf: &mut [f32; 256],
+    use_avx512: bool,
+) -> [f32; 8] {
+    if use_avx512 {
+        #[cfg(target_arch = "x86_64")]
+        unsafe {
+            return unpack_bf16_and_dot_8q_avx512(q_8x256, src_256, scale);
+        }
+    }
+    unpack_bf16_kv_256(src_256, kv_buf, false);
+    let mut dots = [0.0f32; 8];
+    for h in 0..8 {
+        let qv = &q_8x256[h * 256..(h + 1) * 256];
+        let mut s = 0.0f32;
+        for d in 0..256 {
+            s = qv[d].mul_add(kv_buf[d], s);
+        }
+        dots[h] = s * scale;
+    }
+    dots
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,fma,avx512dq")]
+unsafe fn unpack_bf16_and_dot_8q_avx512(
+    q_8x256: &[f32],
+    src_256: &[u16],
+    scale: f32,
+) -> [f32; 8] {
+    use std::arch::x86_64::*;
+
+    let sp = src_256.as_ptr();
+    let qp = q_8x256.as_ptr();
+    let mut a0 = _mm512_setzero_ps();
+    let mut a1 = _mm512_setzero_ps();
+    let mut a2 = _mm512_setzero_ps();
+    let mut a3 = _mm512_setzero_ps();
+    let mut a4 = _mm512_setzero_ps();
+    let mut a5 = _mm512_setzero_ps();
+    let mut a6 = _mm512_setzero_ps();
+    let mut a7 = _mm512_setzero_ps();
+    let mut d = 0usize;
+    while d < 256 {
+        let v16 = _mm256_loadu_si256(sp.add(d) as *const __m256i);
+        let kv = _mm512_castsi512_ps(_mm512_slli_epi32(_mm512_cvtepu16_epi32(v16), 16));
+        a0 = _mm512_fmadd_ps(_mm512_loadu_ps(qp.add(d)), kv, a0);
+        a1 = _mm512_fmadd_ps(_mm512_loadu_ps(qp.add(256 + d)), kv, a1);
+        a2 = _mm512_fmadd_ps(_mm512_loadu_ps(qp.add(512 + d)), kv, a2);
+        a3 = _mm512_fmadd_ps(_mm512_loadu_ps(qp.add(768 + d)), kv, a3);
+        a4 = _mm512_fmadd_ps(_mm512_loadu_ps(qp.add(1024 + d)), kv, a4);
+        a5 = _mm512_fmadd_ps(_mm512_loadu_ps(qp.add(1280 + d)), kv, a5);
+        a6 = _mm512_fmadd_ps(_mm512_loadu_ps(qp.add(1536 + d)), kv, a6);
+        a7 = _mm512_fmadd_ps(_mm512_loadu_ps(qp.add(1792 + d)), kv, a7);
+        d += 16;
+    }
+    let sc = _mm_set1_ps(scale);
+    let mut out = [0.0f32; 8];
+    _mm_storeu_ps(out.as_mut_ptr(), _mm_mul_ps(hsum4_local_avx512(a0, a1, a2, a3), sc));
+    _mm_storeu_ps(
+        out.as_mut_ptr().add(4),
+        _mm_mul_ps(hsum4_local_avx512(a4, a5, a6, a7), sc),
+    );
+    out
+}
+
+#[inline]
+fn unpack_bf16_and_axpy_8o(
+    weights_8: &[f32; 8],
+    src_256: &[u16],
+    kv_buf: &mut [f32; 256],
+    out_8x256: &mut [f32],
+    use_avx512: bool,
+) {
+    if use_avx512 {
+        #[cfg(target_arch = "x86_64")]
+        unsafe {
+            unpack_bf16_and_axpy_8o_avx512(weights_8, src_256, out_8x256);
+            return;
+        }
+    }
+    unpack_bf16_kv_256(src_256, kv_buf, false);
+    for h in 0..8 {
+        let w = weights_8[h];
+        let ov = &mut out_8x256[h * 256..(h + 1) * 256];
+        for d in 0..256 {
+            ov[d] = w.mul_add(kv_buf[d], ov[d]);
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,fma,avx512dq")]
+unsafe fn unpack_bf16_and_axpy_8o_avx512(
+    weights_8: &[f32; 8],
+    src_256: &[u16],
+    out_8x256: &mut [f32],
+) {
+    use std::arch::x86_64::*;
+
+    let sp = src_256.as_ptr();
+    let op = out_8x256.as_mut_ptr();
+    let w0 = _mm512_set1_ps(weights_8[0]);
+    let w1 = _mm512_set1_ps(weights_8[1]);
+    let w2 = _mm512_set1_ps(weights_8[2]);
+    let w3 = _mm512_set1_ps(weights_8[3]);
+    let w4 = _mm512_set1_ps(weights_8[4]);
+    let w5 = _mm512_set1_ps(weights_8[5]);
+    let w6 = _mm512_set1_ps(weights_8[6]);
+    let w7 = _mm512_set1_ps(weights_8[7]);
+    let mut d = 0usize;
+    while d < 256 {
+        let v16 = _mm256_loadu_si256(sp.add(d) as *const __m256i);
+        let vv = _mm512_castsi512_ps(_mm512_slli_epi32(_mm512_cvtepu16_epi32(v16), 16));
+        _mm512_storeu_ps(op.add(d), _mm512_fmadd_ps(w0, vv, _mm512_loadu_ps(op.add(d))));
+        _mm512_storeu_ps(op.add(256 + d), _mm512_fmadd_ps(w1, vv, _mm512_loadu_ps(op.add(256 + d))));
+        _mm512_storeu_ps(op.add(512 + d), _mm512_fmadd_ps(w2, vv, _mm512_loadu_ps(op.add(512 + d))));
+        _mm512_storeu_ps(op.add(768 + d), _mm512_fmadd_ps(w3, vv, _mm512_loadu_ps(op.add(768 + d))));
+        _mm512_storeu_ps(op.add(1024 + d), _mm512_fmadd_ps(w4, vv, _mm512_loadu_ps(op.add(1024 + d))));
+        _mm512_storeu_ps(op.add(1280 + d), _mm512_fmadd_ps(w5, vv, _mm512_loadu_ps(op.add(1280 + d))));
+        _mm512_storeu_ps(op.add(1536 + d), _mm512_fmadd_ps(w6, vv, _mm512_loadu_ps(op.add(1536 + d))));
+        _mm512_storeu_ps(op.add(1792 + d), _mm512_fmadd_ps(w7, vv, _mm512_loadu_ps(op.add(1792 + d))));
+        d += 16;
+    }
+}
+
+#[inline]
 fn unpack_int4_kv_256(packed_128: &[u8], scales_8: &[f32], dst_256: &mut [f32; 256], use_avx512: bool) {
     if use_avx512 {
         #[cfg(target_arch = "x86_64")]
@@ -1373,7 +1994,7 @@ fn unpack_int4_kv_256(packed_128: &[u8], scales_8: &[f32], dst_256: &mut [f32; 2
 }
 
 #[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx512f,avx512bw,fma")]
+#[target_feature(enable = "avx512f,avx512bw,fma,avx512dq")]
 unsafe fn unpack_int4_kv_256_avx512(
     packed_128: &[u8],
     scales_8: &[f32],
@@ -1414,13 +2035,13 @@ fn unpack_and_dot_8q(
     kv_buf: &mut [f32; 256],
     use_avx512: bool,
 ) -> [f32; 8] {
-    unpack_int4_kv_256(packed_128, scales_8, kv_buf, use_avx512);
     if use_avx512 {
         #[cfg(target_arch = "x86_64")]
         unsafe {
-            return dot_8q_with_k256_avx512(q_8x256, kv_buf, scale);
+            return unpack_int4_and_dot_8q_avx512(q_8x256, packed_128, scales_8, scale);
         }
     }
+    unpack_int4_kv_256(packed_128, scales_8, kv_buf, false);
     let mut dots = [0.0f32; 8];
     for h in 0..8 {
         let qv = &q_8x256[h * 256..(h + 1) * 256];
@@ -1434,7 +2055,74 @@ fn unpack_and_dot_8q(
 }
 
 #[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx512f,fma")]
+#[target_feature(enable = "avx512f,avx512bw,fma,avx512dq")]
+unsafe fn unpack_int4_and_dot_8q_avx512(
+    q_8x256: &[f32],
+    packed_128: &[u8],
+    scales_8: &[f32],
+    scale: f32,
+) -> [f32; 8] {
+    use std::arch::x86_64::*;
+
+    let mask0f = _mm_set1_epi8(0x0f);
+    let eight_i32 = _mm512_set1_epi32(8);
+    let pp = packed_128.as_ptr();
+    let qp = q_8x256.as_ptr();
+    let mut a0 = _mm512_setzero_ps();
+    let mut a1 = _mm512_setzero_ps();
+    let mut a2 = _mm512_setzero_ps();
+    let mut a3 = _mm512_setzero_ps();
+    let mut a4 = _mm512_setzero_ps();
+    let mut a5 = _mm512_setzero_ps();
+    let mut a6 = _mm512_setzero_ps();
+    let mut a7 = _mm512_setzero_ps();
+    for g in 0..8 {
+        let sc_v = _mm512_set1_ps(scales_8[g]);
+        let pb = _mm_loadu_si128(pp.add(g * 16) as *const __m128i);
+        let lo = _mm_and_si128(pb, mask0f);
+        let hi = _mm_and_si128(_mm_srli_epi16(pb, 4), mask0f);
+        let eo_lo = _mm_unpacklo_epi8(lo, hi);
+        let eo_hi = _mm_unpackhi_epi8(lo, hi);
+        let k0 = _mm512_mul_ps(
+            _mm512_cvtepi32_ps(_mm512_sub_epi32(_mm512_cvtepu8_epi32(eo_lo), eight_i32)),
+            sc_v,
+        );
+        let k1 = _mm512_mul_ps(
+            _mm512_cvtepi32_ps(_mm512_sub_epi32(_mm512_cvtepu8_epi32(eo_hi), eight_i32)),
+            sc_v,
+        );
+        let d0 = g * 32;
+        let d1 = d0 + 16;
+        a0 = _mm512_fmadd_ps(_mm512_loadu_ps(qp.add(d0)), k0, a0);
+        a1 = _mm512_fmadd_ps(_mm512_loadu_ps(qp.add(256 + d0)), k0, a1);
+        a2 = _mm512_fmadd_ps(_mm512_loadu_ps(qp.add(512 + d0)), k0, a2);
+        a3 = _mm512_fmadd_ps(_mm512_loadu_ps(qp.add(768 + d0)), k0, a3);
+        a4 = _mm512_fmadd_ps(_mm512_loadu_ps(qp.add(1024 + d0)), k0, a4);
+        a5 = _mm512_fmadd_ps(_mm512_loadu_ps(qp.add(1280 + d0)), k0, a5);
+        a6 = _mm512_fmadd_ps(_mm512_loadu_ps(qp.add(1536 + d0)), k0, a6);
+        a7 = _mm512_fmadd_ps(_mm512_loadu_ps(qp.add(1792 + d0)), k0, a7);
+
+        a0 = _mm512_fmadd_ps(_mm512_loadu_ps(qp.add(d1)), k1, a0);
+        a1 = _mm512_fmadd_ps(_mm512_loadu_ps(qp.add(256 + d1)), k1, a1);
+        a2 = _mm512_fmadd_ps(_mm512_loadu_ps(qp.add(512 + d1)), k1, a2);
+        a3 = _mm512_fmadd_ps(_mm512_loadu_ps(qp.add(768 + d1)), k1, a3);
+        a4 = _mm512_fmadd_ps(_mm512_loadu_ps(qp.add(1024 + d1)), k1, a4);
+        a5 = _mm512_fmadd_ps(_mm512_loadu_ps(qp.add(1280 + d1)), k1, a5);
+        a6 = _mm512_fmadd_ps(_mm512_loadu_ps(qp.add(1536 + d1)), k1, a6);
+        a7 = _mm512_fmadd_ps(_mm512_loadu_ps(qp.add(1792 + d1)), k1, a7);
+    }
+    let sc = _mm_set1_ps(scale);
+    let mut out = [0.0f32; 8];
+    _mm_storeu_ps(out.as_mut_ptr(), _mm_mul_ps(hsum4_local_avx512(a0, a1, a2, a3), sc));
+    _mm_storeu_ps(
+        out.as_mut_ptr().add(4),
+        _mm_mul_ps(hsum4_local_avx512(a4, a5, a6, a7), sc),
+    );
+    out
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,fma,avx512dq")]
 unsafe fn dot_8q_with_k256_avx512(q_8x256: &[f32], k_256: &[f32; 256], scale: f32) -> [f32; 8] {
     use std::arch::x86_64::*;
 
@@ -1480,14 +2168,14 @@ fn unpack_and_axpy_8o(
     out_8x256: &mut [f32],
     use_avx512: bool,
 ) {
-    unpack_int4_kv_256(packed_128, scales_8, kv_buf, use_avx512);
     if use_avx512 {
         #[cfg(target_arch = "x86_64")]
         unsafe {
-            axpy_8o_with_v256_avx512(weights_8, kv_buf, out_8x256);
+            unpack_int4_and_axpy_8o_avx512(weights_8, packed_128, scales_8, out_8x256);
             return;
         }
     }
+    unpack_int4_kv_256(packed_128, scales_8, kv_buf, false);
     for h in 0..8 {
         let w = weights_8[h];
         let ov = &mut out_8x256[h * 256..(h + 1) * 256];
@@ -1498,7 +2186,66 @@ fn unpack_and_axpy_8o(
 }
 
 #[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx512f,fma")]
+#[target_feature(enable = "avx512f,avx512bw,fma,avx512dq")]
+unsafe fn unpack_int4_and_axpy_8o_avx512(
+    weights_8: &[f32; 8],
+    packed_128: &[u8],
+    scales_8: &[f32],
+    out_8x256: &mut [f32],
+) {
+    use std::arch::x86_64::*;
+
+    let mask0f = _mm_set1_epi8(0x0f);
+    let eight_i32 = _mm512_set1_epi32(8);
+    let pp = packed_128.as_ptr();
+    let op = out_8x256.as_mut_ptr();
+    let w0 = _mm512_set1_ps(weights_8[0]);
+    let w1 = _mm512_set1_ps(weights_8[1]);
+    let w2 = _mm512_set1_ps(weights_8[2]);
+    let w3 = _mm512_set1_ps(weights_8[3]);
+    let w4 = _mm512_set1_ps(weights_8[4]);
+    let w5 = _mm512_set1_ps(weights_8[5]);
+    let w6 = _mm512_set1_ps(weights_8[6]);
+    let w7 = _mm512_set1_ps(weights_8[7]);
+    for g in 0..8 {
+        let sc_v = _mm512_set1_ps(scales_8[g]);
+        let pb = _mm_loadu_si128(pp.add(g * 16) as *const __m128i);
+        let lo = _mm_and_si128(pb, mask0f);
+        let hi = _mm_and_si128(_mm_srli_epi16(pb, 4), mask0f);
+        let eo_lo = _mm_unpacklo_epi8(lo, hi);
+        let eo_hi = _mm_unpackhi_epi8(lo, hi);
+        let v0 = _mm512_mul_ps(
+            _mm512_cvtepi32_ps(_mm512_sub_epi32(_mm512_cvtepu8_epi32(eo_lo), eight_i32)),
+            sc_v,
+        );
+        let v1 = _mm512_mul_ps(
+            _mm512_cvtepi32_ps(_mm512_sub_epi32(_mm512_cvtepu8_epi32(eo_hi), eight_i32)),
+            sc_v,
+        );
+        let d0 = g * 32;
+        let d1 = d0 + 16;
+        _mm512_storeu_ps(op.add(d0), _mm512_fmadd_ps(w0, v0, _mm512_loadu_ps(op.add(d0))));
+        _mm512_storeu_ps(op.add(256 + d0), _mm512_fmadd_ps(w1, v0, _mm512_loadu_ps(op.add(256 + d0))));
+        _mm512_storeu_ps(op.add(512 + d0), _mm512_fmadd_ps(w2, v0, _mm512_loadu_ps(op.add(512 + d0))));
+        _mm512_storeu_ps(op.add(768 + d0), _mm512_fmadd_ps(w3, v0, _mm512_loadu_ps(op.add(768 + d0))));
+        _mm512_storeu_ps(op.add(1024 + d0), _mm512_fmadd_ps(w4, v0, _mm512_loadu_ps(op.add(1024 + d0))));
+        _mm512_storeu_ps(op.add(1280 + d0), _mm512_fmadd_ps(w5, v0, _mm512_loadu_ps(op.add(1280 + d0))));
+        _mm512_storeu_ps(op.add(1536 + d0), _mm512_fmadd_ps(w6, v0, _mm512_loadu_ps(op.add(1536 + d0))));
+        _mm512_storeu_ps(op.add(1792 + d0), _mm512_fmadd_ps(w7, v0, _mm512_loadu_ps(op.add(1792 + d0))));
+
+        _mm512_storeu_ps(op.add(d1), _mm512_fmadd_ps(w0, v1, _mm512_loadu_ps(op.add(d1))));
+        _mm512_storeu_ps(op.add(256 + d1), _mm512_fmadd_ps(w1, v1, _mm512_loadu_ps(op.add(256 + d1))));
+        _mm512_storeu_ps(op.add(512 + d1), _mm512_fmadd_ps(w2, v1, _mm512_loadu_ps(op.add(512 + d1))));
+        _mm512_storeu_ps(op.add(768 + d1), _mm512_fmadd_ps(w3, v1, _mm512_loadu_ps(op.add(768 + d1))));
+        _mm512_storeu_ps(op.add(1024 + d1), _mm512_fmadd_ps(w4, v1, _mm512_loadu_ps(op.add(1024 + d1))));
+        _mm512_storeu_ps(op.add(1280 + d1), _mm512_fmadd_ps(w5, v1, _mm512_loadu_ps(op.add(1280 + d1))));
+        _mm512_storeu_ps(op.add(1536 + d1), _mm512_fmadd_ps(w6, v1, _mm512_loadu_ps(op.add(1536 + d1))));
+        _mm512_storeu_ps(op.add(1792 + d1), _mm512_fmadd_ps(w7, v1, _mm512_loadu_ps(op.add(1792 + d1))));
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,fma,avx512dq")]
 unsafe fn axpy_8o_with_v256_avx512(weights_8: &[f32; 8], v_256: &[f32; 256], out_8x256: &mut [f32]) {
     use std::arch::x86_64::*;
 
@@ -1527,8 +2274,52 @@ unsafe fn axpy_8o_with_v256_avx512(weights_8: &[f32; 8], v_256: &[f32; 256], out
     }
 }
 
+struct QsaSpanTls {
+    sel_8: Box<[[usize; 1024]; 8]>,
+    sel_heap: Vec<usize>,
+    union_blks: Vec<(usize, u8)>,
+    tok_list: Vec<(usize, u8)>,
+    scores_all: Vec<f32>,
+}
+
+impl QsaSpanTls {
+    fn new() -> Self {
+        Self {
+            sel_8: Box::new([[0usize; 1024]; 8]),
+            sel_heap: Vec::new(),
+            union_blks: Vec::new(),
+            tok_list: Vec::new(),
+            scores_all: Vec::new(),
+        }
+    }
+}
+
+thread_local! {
+    static QSA_SPAN_TLS: std::cell::RefCell<QsaSpanTls> =
+        std::cell::RefCell::new(QsaSpanTls::new());
+}
+
 #[inline]
-fn pack_512_to_int4(src_512: &[f32], dst_packed: &mut Vec<u8>, dst_scales: &mut Vec<f32>) {
+fn pack_512_to_int4_slice(src_512: &[f32], dst_packed_256: &mut [u8], dst_scales_16: &mut [f32]) {
+    #[cfg(target_arch = "x86_64")]
+    if std::is_x86_feature_detected!("avx512f")
+        && std::is_x86_feature_detected!("avx512bw")
+        && std::is_x86_feature_detected!("fma")
+    {
+        unsafe {
+            pack_512_to_int4_slice_avx512(src_512, dst_packed_256, dst_scales_16);
+            return;
+        }
+    }
+    pack_512_to_int4_slice_scalar(src_512, dst_packed_256, dst_scales_16);
+}
+
+#[inline]
+fn pack_512_to_int4_slice_scalar(
+    src_512: &[f32],
+    dst_packed_256: &mut [u8],
+    dst_scales_16: &mut [f32],
+) {
     for grp in 0..16 {
         let seg = &src_512[grp * 32..(grp + 1) * 32];
         let mut amax = 1e-8f32;
@@ -1540,12 +2331,65 @@ fn pack_512_to_int4(src_512: &[f32], dst_packed: &mut Vec<u8>, dst_scales: &mut 
         }
         let sc = amax / 7.0;
         let inv = 7.0 / amax;
-        dst_scales.push(sc);
+        dst_scales_16[grp] = sc;
+        let pb = &mut dst_packed_256[grp * 16..(grp + 1) * 16];
         for i in 0..16 {
             let q0 = ((seg[2 * i] * inv).round() as i32 + 8).clamp(1, 15) as u8;
             let q1 = ((seg[2 * i + 1] * inv).round() as i32 + 8).clamp(1, 15) as u8;
-            dst_packed.push(q0 | (q1 << 4));
+            pb[i] = q0 | (q1 << 4);
         }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,avx512bw,fma,avx512dq")]
+unsafe fn pack_512_to_int4_slice_avx512(
+    src_512: &[f32],
+    dst_packed_256: &mut [u8],
+    dst_scales_16: &mut [f32],
+) {
+    use std::arch::x86_64::*;
+
+    let sp = src_512.as_ptr();
+    let pp = dst_packed_256.as_mut_ptr();
+    let scp = dst_scales_16.as_mut_ptr();
+    let abs_mask = _mm512_set1_epi32(0x7fff_ffff);
+    let min_amax = 1e-8f32;
+    let seven = _mm512_set1_ps(7.0f32);
+    let eight = _mm512_set1_epi32(8);
+    let one = _mm512_set1_epi32(1);
+    let fifteen = _mm512_set1_epi32(15);
+    let even_idx = _mm512_setr_epi32(0, 2, 4, 6, 8, 10, 12, 14, 16, 18, 20, 22, 24, 26, 28, 30);
+    let odd_idx = _mm512_setr_epi32(1, 3, 5, 7, 9, 11, 13, 15, 17, 19, 21, 23, 25, 27, 29, 31);
+
+    for grp in 0..16 {
+        let v0 = _mm512_loadu_ps(sp.add(grp * 32));
+        let v1 = _mm512_loadu_ps(sp.add(grp * 32 + 16));
+        let a0 = _mm512_castsi512_ps(_mm512_and_si512(_mm512_castps_si512(v0), abs_mask));
+        let a1 = _mm512_castsi512_ps(_mm512_and_si512(_mm512_castps_si512(v1), abs_mask));
+        let amax = _mm512_reduce_max_ps(_mm512_max_ps(a0, a1)).max(min_amax);
+        *scp.add(grp) = amax / 7.0;
+        let inv = _mm512_div_ps(seven, _mm512_set1_ps(amax));
+
+        let q0 = _mm512_min_epi32(
+            fifteen,
+            _mm512_max_epi32(
+                one,
+                _mm512_add_epi32(_mm512_cvtps_epi32(_mm512_mul_ps(v0, inv)), eight),
+            ),
+        );
+        let q1 = _mm512_min_epi32(
+            fifteen,
+            _mm512_max_epi32(
+                one,
+                _mm512_add_epi32(_mm512_cvtps_epi32(_mm512_mul_ps(v1, inv)), eight),
+            ),
+        );
+        let even = _mm512_permutex2var_epi32(q0, even_idx, q1);
+        let odd = _mm512_permutex2var_epi32(q0, odd_idx, q1);
+        let packed32 = _mm512_or_si512(even, _mm512_slli_epi32(odd, 4));
+        let packed8 = _mm512_cvtepi32_epi8(packed32);
+        _mm_storeu_si128(pp.add(grp * 16) as *mut __m128i, packed8);
     }
 }
 
@@ -1591,6 +2435,7 @@ fn axpy_int4_kv(weight: f32, packed_128: &[u8], scales_8: &[f32], out_256: &mut 
 pub struct PrefixSnapshot {
     pub prefix_tokens: Vec<u32>,
     pub gdn_fp16_snapshots: Vec<Vec<u16>>,
+    pub gdn_f32_snapshots: Vec<Vec<f32>>,
     pub gdn_conv_snapshots: Vec<Vec<f32>>,
     pub ple_conv_snapshot: Vec<f32>,
     pub qsa_kv_snapshots: Vec<Int4QsaKvCache>,
@@ -1601,7 +2446,8 @@ pub struct PrefixSnapshot {
 }
 
 const RADIX_ALIGN: usize = 16;
-const RADIX_DISK_MAGIC: &[u8; 8] = b"TFRDX001";
+const RADIX_DISK_MAGIC_V1: &[u8; 8] = b"TFRDX001";
+const RADIX_DISK_MAGIC: &[u8; 8] = b"TFRDX002";
 const RADIX_MIN_DISK_LEN: usize = 128;
 const RADIX_DEFAULT_MAX_DISK_FILES: usize = 16;
 
@@ -1802,13 +2648,26 @@ fn write_u8_vec(buf: &mut Vec<u8>, v: &[u8]) {
     buf.extend_from_slice(v);
 }
 
-fn write_qsa_cache(buf: &mut Vec<u8>, c: &Int4QsaKvCache) {
+fn write_qsa_cache_v2(buf: &mut Vec<u8>, c: &Int4QsaKvCache) {
+    let tag = match c.precision {
+        QsaKvPrecision::Int4 => 0u8,
+        QsaKvPrecision::Bf16 => 1u8,
+    };
+    buf.push(tag);
     buf.extend_from_slice(&(c.compress_ratio as u32).to_le_bytes());
     buf.extend_from_slice(&(c.block_budget as u32).to_le_bytes());
-    write_u8_vec(buf, &c.k_packed_i4);
-    write_f32_vec(buf, &c.k_scales32);
-    write_u8_vec(buf, &c.v_packed_i4);
-    write_f32_vec(buf, &c.v_scales32);
+    match c.precision {
+        QsaKvPrecision::Int4 => {
+            write_u8_vec(buf, &c.k_packed_i4);
+            write_f32_vec(buf, &c.k_scales32);
+            write_u8_vec(buf, &c.v_packed_i4);
+            write_f32_vec(buf, &c.v_scales32);
+        }
+        QsaKvPrecision::Bf16 => {
+            write_u16_vec(buf, &c.k_bf16);
+            write_u16_vec(buf, &c.v_bf16);
+        }
+    }
     write_f32_vec(buf, &c.raw_indexer_k);
     write_f32_vec(buf, &c.block_summaries);
 }
@@ -1874,7 +2733,7 @@ fn read_f32_vec(bytes: &[u8], off: &mut usize) -> Option<Vec<f32>> {
     Some(out)
 }
 
-fn read_qsa_cache(bytes: &[u8], off: &mut usize) -> Option<Int4QsaKvCache> {
+fn read_qsa_cache_v1(bytes: &[u8], off: &mut usize) -> Option<Int4QsaKvCache> {
     let compress_ratio = read_u32(bytes, off)? as usize;
     let block_budget = read_u32(bytes, off)? as usize;
     let k_packed_i4 = read_u8_vec(bytes, off)?;
@@ -1884,10 +2743,58 @@ fn read_qsa_cache(bytes: &[u8], off: &mut usize) -> Option<Int4QsaKvCache> {
     let raw_indexer_k = read_f32_vec(bytes, off)?;
     let block_summaries = read_f32_vec(bytes, off)?;
     Some(Int4QsaKvCache {
+        precision: QsaKvPrecision::Int4,
         k_packed_i4,
         k_scales32,
         v_packed_i4,
         v_scales32,
+        k_bf16: Vec::new(),
+        v_bf16: Vec::new(),
+        raw_indexer_k,
+        block_summaries,
+        compress_ratio,
+        block_budget,
+    })
+}
+
+fn read_qsa_cache_v2(bytes: &[u8], off: &mut usize) -> Option<Int4QsaKvCache> {
+    let tag = *bytes.get(*off)?;
+    *off += 1;
+    let precision = match tag {
+        0 => QsaKvPrecision::Int4,
+        1 => QsaKvPrecision::Bf16,
+        _ => return None,
+    };
+    let compress_ratio = read_u32(bytes, off)? as usize;
+    let block_budget = read_u32(bytes, off)? as usize;
+    let (k_packed_i4, k_scales32, v_packed_i4, v_scales32, k_bf16, v_bf16) = match precision {
+        QsaKvPrecision::Int4 => (
+            read_u8_vec(bytes, off)?,
+            read_f32_vec(bytes, off)?,
+            read_u8_vec(bytes, off)?,
+            read_f32_vec(bytes, off)?,
+            Vec::new(),
+            Vec::new(),
+        ),
+        QsaKvPrecision::Bf16 => (
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            read_u16_vec(bytes, off)?,
+            read_u16_vec(bytes, off)?,
+        ),
+    };
+    let raw_indexer_k = read_f32_vec(bytes, off)?;
+    let block_summaries = read_f32_vec(bytes, off)?;
+    Some(Int4QsaKvCache {
+        precision,
+        k_packed_i4,
+        k_scales32,
+        v_packed_i4,
+        v_scales32,
+        k_bf16,
+        v_bf16,
         raw_indexer_k,
         block_summaries,
         compress_ratio,
@@ -1911,23 +2818,37 @@ fn save_prefix_snapshot_disk(
     buf.extend_from_slice(&fingerprint.to_le_bytes());
     buf.extend_from_slice(&key.to_le_bytes());
     write_u32_vec(&mut buf, &snap.prefix_tokens);
-    buf.extend_from_slice(&(snap.gdn_fp16_snapshots.len() as u32).to_le_bytes());
-    for (st, cv) in snap
-        .gdn_fp16_snapshots
-        .iter()
-        .zip(snap.gdn_conv_snapshots.iter())
-    {
-        write_u16_vec(&mut buf, st);
-        write_f32_vec(&mut buf, cv);
+    let gdn_is_f32 = !snap.gdn_f32_snapshots.is_empty();
+    buf.push(u8::from(gdn_is_f32));
+    if gdn_is_f32 {
+        buf.extend_from_slice(&(snap.gdn_f32_snapshots.len() as u32).to_le_bytes());
+        for (st, cv) in snap
+            .gdn_f32_snapshots
+            .iter()
+            .zip(snap.gdn_conv_snapshots.iter())
+        {
+            write_f32_vec(&mut buf, st);
+            write_f32_vec(&mut buf, cv);
+        }
+    } else {
+        buf.extend_from_slice(&(snap.gdn_fp16_snapshots.len() as u32).to_le_bytes());
+        for (st, cv) in snap
+            .gdn_fp16_snapshots
+            .iter()
+            .zip(snap.gdn_conv_snapshots.iter())
+        {
+            write_u16_vec(&mut buf, st);
+            write_f32_vec(&mut buf, cv);
+        }
     }
     write_f32_vec(&mut buf, &snap.ple_conv_snapshot);
     buf.extend_from_slice(&(snap.qsa_kv_snapshots.len() as u32).to_le_bytes());
     for q in &snap.qsa_kv_snapshots {
-        write_qsa_cache(&mut buf, q);
+        write_qsa_cache_v2(&mut buf, q);
     }
     if let Some(ref mtp_q) = snap.mtp_qsa_snapshot {
         buf.push(1);
-        write_qsa_cache(&mut buf, mtp_q);
+        write_qsa_cache_v2(&mut buf, mtp_q);
     } else {
         buf.push(0);
     }
@@ -1952,7 +2873,12 @@ fn load_prefix_snapshot_disk(
     expected_tokens: &[u32],
 ) -> Option<PrefixSnapshot> {
     let bytes = std::fs::read(path).ok()?;
-    if bytes.len() < 24 || &bytes[0..8] != RADIX_DISK_MAGIC {
+    if bytes.len() < 24 {
+        return None;
+    }
+    let is_v2 = &bytes[0..8] == RADIX_DISK_MAGIC;
+    let is_v1 = &bytes[0..8] == RADIX_DISK_MAGIC_V1;
+    if !is_v1 && !is_v2 {
         return None;
     }
     let mut off = 8usize;
@@ -1965,23 +2891,58 @@ fn load_prefix_snapshot_disk(
     if prefix_tokens != expected_tokens {
         return None;
     }
-    let n_gdn = read_u32(&bytes, &mut off)? as usize;
-    let mut gdn_fp16_snapshots = Vec::with_capacity(n_gdn);
-    let mut gdn_conv_snapshots = Vec::with_capacity(n_gdn);
-    for _ in 0..n_gdn {
-        gdn_fp16_snapshots.push(read_u16_vec(&bytes, &mut off)?);
-        gdn_conv_snapshots.push(read_f32_vec(&bytes, &mut off)?);
+    let mut gdn_fp16_snapshots = Vec::new();
+    let mut gdn_f32_snapshots = Vec::new();
+    let mut gdn_conv_snapshots = Vec::new();
+    if is_v2 {
+        let gdn_mode = *bytes.get(off)?;
+        off += 1;
+        let n_gdn = read_u32(&bytes, &mut off)? as usize;
+        if gdn_mode == 1 {
+            gdn_f32_snapshots.reserve(n_gdn);
+            gdn_conv_snapshots.reserve(n_gdn);
+            for _ in 0..n_gdn {
+                gdn_f32_snapshots.push(read_f32_vec(&bytes, &mut off)?);
+                gdn_conv_snapshots.push(read_f32_vec(&bytes, &mut off)?);
+            }
+        } else if gdn_mode == 0 {
+            gdn_fp16_snapshots.reserve(n_gdn);
+            gdn_conv_snapshots.reserve(n_gdn);
+            for _ in 0..n_gdn {
+                gdn_fp16_snapshots.push(read_u16_vec(&bytes, &mut off)?);
+                gdn_conv_snapshots.push(read_f32_vec(&bytes, &mut off)?);
+            }
+        } else {
+            return None;
+        }
+    } else {
+        let n_gdn = read_u32(&bytes, &mut off)? as usize;
+        gdn_fp16_snapshots.reserve(n_gdn);
+        gdn_conv_snapshots.reserve(n_gdn);
+        for _ in 0..n_gdn {
+            gdn_fp16_snapshots.push(read_u16_vec(&bytes, &mut off)?);
+            gdn_conv_snapshots.push(read_f32_vec(&bytes, &mut off)?);
+        }
     }
     let ple_conv_snapshot = read_f32_vec(&bytes, &mut off)?;
     let n_qsa = read_u32(&bytes, &mut off)? as usize;
     let mut qsa_kv_snapshots = Vec::with_capacity(n_qsa);
     for _ in 0..n_qsa {
-        qsa_kv_snapshots.push(read_qsa_cache(&bytes, &mut off)?);
+        let q = if is_v2 {
+            read_qsa_cache_v2(&bytes, &mut off)?
+        } else {
+            read_qsa_cache_v1(&bytes, &mut off)?
+        };
+        qsa_kv_snapshots.push(q);
     }
     let has_mtp = *bytes.get(off)?;
     off += 1;
     let mtp_qsa_snapshot = if has_mtp != 0 {
-        Some(read_qsa_cache(&bytes, &mut off)?)
+        Some(if is_v2 {
+            read_qsa_cache_v2(&bytes, &mut off)?
+        } else {
+            read_qsa_cache_v1(&bytes, &mut off)?
+        })
     } else {
         None
     };
@@ -1989,6 +2950,7 @@ fn load_prefix_snapshot_disk(
     Some(PrefixSnapshot {
         prefix_tokens,
         gdn_fp16_snapshots,
+        gdn_f32_snapshots,
         gdn_conv_snapshots,
         ple_conv_snapshot,
         qsa_kv_snapshots,
@@ -2005,6 +2967,9 @@ pub struct ExpertWorkingSetTracker {
     pub counts: Vec<[u32; 256]>,
     resident_bits: Arc<Vec<[AtomicU64; 4]>>,
     pub total_routings: u64,
+    /// Per-expert last-use epoch for LRU-granular working-set eviction (`0` = never used).
+    last_use: Vec<[u32; 256]>,
+    epoch: u32,
 }
 
 impl ExpertWorkingSetTracker {
@@ -2017,7 +2982,50 @@ impl ExpertWorkingSetTracker {
                     .collect(),
             ),
             total_routings: 0,
+            last_use: vec![[0u32; 256]; num_layers],
+            epoch: 1,
         }
+    }
+
+    /// Advance the LRU epoch (call once per forward span / decode turn).
+    #[inline]
+    pub fn bump_epoch(&mut self) {
+        self.epoch = self.epoch.saturating_add(1);
+    }
+
+    #[inline]
+    pub fn epoch(&self) -> u32 {
+        self.epoch
+    }
+
+    /// Resident experts ordered from least- to most-recently used, excluding any expert used
+    /// at or after `protect_since_epoch`. Returns `(last_use, layer_idx, expert_id)`.
+    pub fn lru_resident_experts(&self, protect_since_epoch: u32) -> Vec<(u32, usize, usize)> {
+        let mut out = Vec::new();
+        for (l, words) in self.resident_bits.iter().enumerate() {
+            for (w, word) in words.iter().enumerate() {
+                let mut bits = word.load(Ordering::Acquire);
+                while bits != 0 {
+                    let b = bits.trailing_zeros() as usize;
+                    bits &= bits - 1;
+                    let e = w * 64 + b;
+                    let lu = self.last_use.get(l).map(|r| r[e]).unwrap_or(0);
+                    if lu < protect_since_epoch {
+                        out.push((lu, l, e));
+                    }
+                }
+            }
+        }
+        out.sort_unstable();
+        out
+    }
+
+    /// Clear the resident bit of one expert after its pages were evicted.
+    #[inline]
+    pub fn mark_cold(&self, layer_idx: usize, expert_id: usize) {
+        let word = expert_id >> 6;
+        let mask = 1u64 << (expert_id & 63);
+        self.resident_bits[layer_idx][word].fetch_and(!mask, Ordering::AcqRel);
     }
 
     #[inline]
@@ -2029,6 +3037,7 @@ impl ExpertWorkingSetTracker {
     pub fn record(&mut self, layer_idx: usize, expert_id: usize) {
         self.counts[layer_idx][expert_id] = self.counts[layer_idx][expert_id].saturating_add(1);
         self.total_routings += 1;
+        self.last_use[layer_idx][expert_id] = self.epoch;
     }
 
     /// 记录路由并首次置位常驻位图；若该专家此前未触达（冷页），返回 `true`。
@@ -2036,6 +3045,7 @@ impl ExpertWorkingSetTracker {
     pub fn record_and_was_cold(&mut self, layer_idx: usize, expert_id: usize) -> bool {
         self.counts[layer_idx][expert_id] = self.counts[layer_idx][expert_id].saturating_add(1);
         self.total_routings += 1;
+        self.last_use[layer_idx][expert_id] = self.epoch;
         let word = expert_id >> 6;
         let mask = 1u64 << (expert_id & 63);
         let prev = self.resident_bits[layer_idx][word].fetch_or(mask, Ordering::AcqRel);
@@ -2518,6 +3528,7 @@ mod tests {
             PrefixSnapshot {
                 prefix_tokens: toks,
                 gdn_fp16_snapshots: vec![vec![0x3c00u16; 16]],
+                gdn_f32_snapshots: Vec::new(),
                 gdn_conv_snapshots: vec![vec![seed; 8]],
                 ple_conv_snapshot: vec![seed * 2.0; 4],
                 qsa_kv_snapshots: vec![q.clone()],
@@ -2557,6 +3568,154 @@ mod tests {
         assert!(wrong_fp.find_longest_match(&q2).is_none());
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_radix_prefix_cache_v2_bf16_f32_disk_roundtrip() {
+        let dir = std::env::temp_dir().join(format!("triforge_radix_v2_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let fp = 0xfeed_beef_cafe_0002u64;
+        let p: Vec<u32> = (1..=128).collect();
+        let mut q = Int4QsaKvCache::new_with_precision(4, 128, QsaKvPrecision::Bf16);
+        let k_vals: Vec<f32> = (0..512).map(|i| ((i as f32) * 0.03).sin()).collect();
+        let v_vals: Vec<f32> = (0..512).map(|i| ((i as f32) * 0.05).cos()).collect();
+        q.append_kv_token(&k_vals, &v_vals, &vec![0.1; 128]);
+        assert_eq!(q.seq_len(), 1);
+        assert!(q.k_packed_i4.is_empty());
+
+        {
+            let mut cache = RadixPrefixCache::new_persistent(4, Some(dir.clone()), fp);
+            cache.insert_snapshot(PrefixSnapshot {
+                prefix_tokens: p.clone(),
+                gdn_fp16_snapshots: Vec::new(),
+                gdn_f32_snapshots: vec![vec![0.1234567f32; 16]],
+                gdn_conv_snapshots: vec![vec![0.5f32; 8]],
+                ple_conv_snapshot: vec![1.25f32; 4],
+                qsa_kv_snapshots: vec![q.clone()],
+                mtp_qsa_snapshot: Some(q),
+                mtp_last_hc_snapshot: vec![0.25f32; 8],
+                dflash2_kv_snapshot: None,
+            });
+        }
+
+        let mut reloaded = RadixPrefixCache::new_persistent(4, Some(dir.clone()), fp);
+        let mut query = p.clone();
+        query.push(777);
+        let (mlen, snap) = reloaded.find_longest_match(&query).expect("expected v2 hit");
+        assert_eq!(mlen, p.len());
+        assert!(snap.gdn_fp16_snapshots.is_empty());
+        assert_eq!(snap.gdn_f32_snapshots[0][0], 0.1234567f32);
+        assert_eq!(snap.qsa_kv_snapshots[0].precision, QsaKvPrecision::Bf16);
+        assert_eq!(snap.qsa_kv_snapshots[0].seq_len(), 1);
+        assert_eq!(
+            snap.mtp_qsa_snapshot.as_ref().unwrap().precision,
+            QsaKvPrecision::Bf16
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_qsa_bf16_kv_attention_matches_fp32_and_beats_int4() {
+        let pool = Zen5SpinPool::new(4, false);
+        let scale = 1.0f32 / (256.0f32).sqrt();
+
+        // Check both short (<256) and Split-K (>=256) decode paths, plus 4-query union prefill & multi-slot
+        for &seq in &[32usize, 300usize] {
+            let mut k_all = Vec::with_capacity(seq * 512);
+            let mut v_all = Vec::with_capacity(seq * 512);
+            let mut c_bf16 = Int4QsaKvCache::new_with_precision(4, 1024, QsaKvPrecision::Bf16);
+            let mut c_i4 = Int4QsaKvCache::new_with_precision(4, 1024, QsaKvPrecision::Int4);
+            for t in 0..seq {
+                let k: Vec<f32> = (0..512)
+                    .map(|d| (((t * 13 + d * 7) as f32) * 0.031).sin() * 1.2 + if d == 3 { 8.0 } else { 0.0 })
+                    .collect();
+                let v: Vec<f32> = (0..512)
+                    .map(|d| (((t * 11 + d * 5) as f32) * 0.023).cos() * 1.1)
+                    .collect();
+                let ik: Vec<f32> = (0..128)
+                    .map(|d| (((t * 3 + d) as f32) * 0.05).sin())
+                    .collect();
+                c_bf16.append_kv_token(&k, &v, &ik);
+                c_i4.append_kv_token(&k, &v, &ik);
+                k_all.extend_from_slice(&k);
+                v_all.extend_from_slice(&v);
+            }
+
+            let q: Vec<f32> = (0..4096).map(|i| ((i as f32) * 0.017).sin() * 0.7).collect();
+            let iq: Vec<f32> = (0..512).map(|i| ((i as f32) * 0.029).cos()).collect();
+            let mut out_bf16 = vec![0.0f32; 4096];
+            let mut out_i4 = vec![0.0f32; 4096];
+            c_bf16.attend_query(&q, &iq, &mut out_bf16, &pool);
+            c_i4.attend_query(&q, &iq, &mut out_i4, &pool);
+
+            // Compute exact FP32 reference over the same selected blocks
+            let mut sel = [0usize; 1024];
+            let (ns, ts) = c_bf16.select_top_blocks_causal(&iq, seq, &mut sel);
+            let mut toks = Vec::new();
+            for &b in &sel[..ns] {
+                for t in (b * 4)..((b * 4 + 4).min(ts)) {
+                    toks.push(t);
+                }
+            }
+            for t in ts..seq {
+                toks.push(t);
+            }
+            let mut out_ref = vec![0.0f32; 4096];
+            for kvh in 0..2 {
+                for h in 0..8 {
+                    let qh = kvh * 8 + h;
+                    let qv = &q[qh * 256..(qh + 1) * 256];
+                    let mut sc: Vec<f32> = toks
+                        .iter()
+                        .map(|&t| {
+                            let kv = &k_all[t * 512 + kvh * 256..t * 512 + (kvh + 1) * 256];
+                            qv.iter().zip(kv).map(|(a, b)| a * b).sum::<f32>() * scale
+                        })
+                        .collect();
+                    fast_softmax_inplace_zen5(&mut sc);
+                    for (idx, &t) in toks.iter().enumerate() {
+                        let vv = &v_all[t * 512 + kvh * 256..t * 512 + (kvh + 1) * 256];
+                        for d in 0..256 {
+                            out_ref[qh * 256 + d] += sc[idx] * vv[d];
+                        }
+                    }
+                }
+            }
+
+            let err_bf16 = out_bf16.iter().zip(&out_ref).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+            let err_i4 = out_i4.iter().zip(&out_ref).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+            assert!(err_bf16 < 5e-3, "seq={seq} bf16 err={err_bf16}");
+            assert!(err_bf16 < err_i4, "seq={seq} expected bf16 err ({err_bf16}) < int4 err ({err_i4})");
+
+            if seq == 32 {
+                // Span causal (4-query union) check
+                let q4: Vec<f32> = (0..4 * 4096).map(|i| ((i as f32) * 0.013).sin() * 0.6).collect();
+                let iq4: Vec<f32> = (0..4 * 512).map(|i| ((i as f32) * 0.019).cos()).collect();
+                let mut o4 = vec![0.0f32; 4 * 4096];
+                c_bf16.attend_span_causal(seq - 4, &q4, &iq4, 512, None, &mut o4, &pool);
+                let mut o_last_ref = vec![0.0f32; 4096];
+                c_bf16.attend_query(&q4[3 * 4096..], &iq4[3 * 512..], &mut o_last_ref, &pool);
+                let err_span = o4[3 * 4096..]
+                    .iter()
+                    .zip(&o_last_ref)
+                    .map(|(a, b)| (a - b).abs())
+                    .fold(0.0f32, f32::max);
+                assert!(err_span < 1e-4, "bf16 span causal err={err_span}");
+
+                // Multi-slot check
+                let refs = [&c_bf16, &c_bf16];
+                let q2 = [q.as_slice(), q.as_slice()].concat();
+                let iq2 = [iq.as_slice(), iq.as_slice()].concat();
+                let mut o2 = vec![0.0f32; 2 * 4096];
+                Int4QsaKvCache::attend_multi_slot_query(&refs, &q2, &iq2, 512, None, &mut o2, &pool);
+                let err_ms = o2[..4096]
+                    .iter()
+                    .zip(&out_bf16)
+                    .map(|(a, b)| (a - b).abs())
+                    .fold(0.0f32, f32::max);
+                assert!(err_ms < 1e-4, "bf16 multi-slot err={err_ms}");
+            }
+        }
     }
 
     #[test]
@@ -2689,6 +3848,214 @@ mod tests {
                 .map(|(a, b)| (a - b).abs())
                 .fold(0.0f32, f32::max);
             assert!(diff < 1e-4, "sparse union t={t} max_diff={diff}");
+        }
+    }
+
+    #[test]
+    fn test_qsa_attend_span_causal_long_seq_and_small_batch() {
+        let pool = Zen5SpinPool::new(4, false);
+        let cr = 4usize;
+        let block_budget = 256usize;
+        let seq_len = 1600usize;
+        let kn = vec![0.1f32; 128];
+        let mut cache = Int4QsaKvCache::new(cr, block_budget);
+        let k_all: Vec<f32> = (0..seq_len * 512)
+            .map(|i| (((i * 3) as f32) * 0.011).cos() * 0.5)
+            .collect();
+        let v_all: Vec<f32> = (0..seq_len * 512)
+            .map(|i| (((i * 5) as f32) * 0.013).sin() * 0.4)
+            .collect();
+        let ik_all: Vec<f32> = (0..seq_len * 128)
+            .map(|i| (((i * 7) as f32) * 0.019).sin())
+            .collect();
+        cache.append_kv_batch_exact(&k_all, &v_all, &ik_all, Some(&kn), 1e-6, 64, &pool);
+        assert_eq!(cache.seq_len(), seq_len);
+
+        for &span in &[8usize, 3usize] {
+            let prev_len = seq_len - span;
+            let q_batch: Vec<f32> = (0..span * 4096)
+                .map(|i| ((i as f32) * 0.017).sin() * 0.35)
+                .collect();
+            let iq_batch: Vec<f32> = (0..span * 512)
+                .map(|i| ((i as f32) * 0.037).cos())
+                .collect();
+            let mut out_span = vec![0.0f32; span * 4096];
+            cache.attend_span_causal(
+                prev_len,
+                &q_batch,
+                &iq_batch,
+                512,
+                None,
+                &mut out_span,
+                &pool,
+            );
+            for t in 0..span {
+                let mut sub = cache.clone();
+                sub.truncate(prev_len + t + 1);
+                let mut out_ref = vec![0.0f32; 4096];
+                sub.attend_query(
+                    &q_batch[t * 4096..(t + 1) * 4096],
+                    &iq_batch[t * 512..(t + 1) * 512],
+                    &mut out_ref,
+                    &pool,
+                );
+                let diff = out_span[t * 4096..(t + 1) * 4096]
+                    .iter()
+                    .zip(&out_ref)
+                    .map(|(a, b)| (a - b).abs())
+                    .fold(0.0f32, f32::max);
+                assert!(diff < 1e-4, "long_seq span={span} t={t} max_diff={diff}");
+            }
+        }
+    }
+
+    #[test]
+    fn test_pack_512_to_int4_avx512_and_batch_append_parity() {
+        let pool = Zen5SpinPool::new(4, false);
+        let src: Vec<f32> = (0..512).map(|i| ((i as f32) * 0.173).sin() * 3.1).collect();
+        let mut p_sc = [0u8; 256];
+        let mut s_sc = [0.0f32; 16];
+        let mut p_fast = [0u8; 256];
+        let mut s_fast = [0.0f32; 16];
+        pack_512_to_int4_slice_scalar(&src, &mut p_sc, &mut s_sc);
+        pack_512_to_int4_slice(&src, &mut p_fast, &mut s_fast);
+        for g in 0..16 {
+            assert!((s_sc[g] - s_fast[g]).abs() < 1e-6);
+        }
+        for i in 0..256 {
+            let a0 = (p_sc[i] & 0x0f) as i32;
+            let b0 = (p_fast[i] & 0x0f) as i32;
+            let a1 = (p_sc[i] >> 4) as i32;
+            let b1 = (p_fast[i] >> 4) as i32;
+            assert!((a0 - b0).abs() <= 1 && (a1 - b1).abs() <= 1, "i={i} {a0}/{b0} {a1}/{b1}");
+        }
+
+        let kn = vec![0.2f32; 128];
+        let mut c1 = Int4QsaKvCache::new(4, 512);
+        let mut c2 = Int4QsaKvCache::new(4, 512);
+        let k_all: Vec<f32> = (0..19 * 512).map(|i| ((i as f32) * 0.031).sin()).collect();
+        let v_all: Vec<f32> = (0..19 * 512).map(|i| ((i as f32) * 0.047).cos()).collect();
+        let ik_all: Vec<f32> = (0..19 * 128).map(|i| ((i as f32) * 0.029).sin()).collect();
+        for t in 0..19 {
+            c1.append_kv_token_exact(
+                &k_all[t * 512..(t + 1) * 512],
+                &v_all[t * 512..(t + 1) * 512],
+                &ik_all[t * 128..(t + 1) * 128],
+                Some(&kn),
+                1e-6,
+                64,
+            );
+        }
+        c2.append_kv_batch_exact(&k_all, &v_all, &ik_all, Some(&kn), 1e-6, 64, &pool);
+        assert_eq!(c1.k_packed_i4, c2.k_packed_i4);
+        assert_eq!(c1.v_packed_i4, c2.v_packed_i4);
+        assert_eq!(c1.block_summaries, c2.block_summaries);
+    }
+
+    #[test]
+    fn test_lru_resident_experts_evicts_prewarmed_at_epoch_1() {
+        let mut tracker = ExpertWorkingSetTracker::new(2);
+        assert_eq!(tracker.epoch(), 1);
+        let bits = tracker.resident_bits_arc();
+        // Prewarmed expert: resident bit set, last_use stays 0.
+        ExpertWorkingSetTracker::mark_warm_atomic(&bits, 0, 5);
+        // Actively used expert at epoch 1: last_use becomes 1.
+        tracker.record(0, 7);
+        let _ = tracker.record_and_was_cold(0, 7);
+
+        let protect = tracker.epoch().saturating_sub(2).max(1);
+        let lru = tracker.lru_resident_experts(protect);
+        assert_eq!(lru, vec![(0, 0, 5)]);
+    }
+
+    #[test]
+    fn test_qsa_alt_slot0_and_commit_bit_exact() {
+        let pool = Zen5SpinPool::new(4, false);
+        let kn: Vec<f32> = (0..128).map(|i| 0.1 + (i % 5) as f32 * 0.05).collect();
+        for precision in [QsaKvPrecision::Int4, QsaKvPrecision::Bf16] {
+            for prev_len in [2usize, 6usize, 7usize] {
+                let total_tree = prev_len + 4; // prefix + [t0, t1_main, t2_main, t1_alt]
+                let k_all: Vec<f32> = (0..total_tree * 512)
+                    .map(|i| (((i * 19 + 3) % 97) as f32 - 48.0) * 0.02)
+                    .collect();
+                let v_all: Vec<f32> = (0..total_tree * 512)
+                    .map(|i| (((i * 23 + 7) % 89) as f32 - 44.0) * 0.02)
+                    .collect();
+                let ik_all: Vec<f32> = (0..total_tree * 128)
+                    .map(|i| (((i * 13 + 5) % 79) as f32 - 39.0) * 0.03)
+                    .collect();
+                let q_tree: Vec<f32> = (0..4 * 4096)
+                    .map(|i| (((i * 29 + 11) % 101) as f32 - 50.0) * 0.015)
+                    .collect();
+                let iq_tree: Vec<f32> = (0..4 * 512)
+                    .map(|i| (((i * 17 + 1) % 73) as f32 - 36.0) * 0.02)
+                    .collect();
+
+                let mut c_tree = Int4QsaKvCache::new_with_precision(4, 2048, precision);
+                c_tree.append_kv_batch_exact(
+                    &k_all[..prev_len * 512],
+                    &v_all[..prev_len * 512],
+                    &ik_all[..prev_len * 128],
+                    Some(&kn),
+                    1e-6,
+                    64,
+                    &pool,
+                );
+                c_tree.append_kv_batch_exact(
+                    &k_all[prev_len * 512..total_tree * 512],
+                    &v_all[prev_len * 512..total_tree * 512],
+                    &ik_all[prev_len * 128..total_tree * 128],
+                    Some(&kn),
+                    1e-6,
+                    64,
+                    &pool,
+                );
+                let mut out_tree = vec![0.0f32; 4 * 4096];
+                c_tree.attend_span_causal_with_alt(
+                    prev_len,
+                    &q_tree,
+                    &iq_tree,
+                    512,
+                    None,
+                    Some(3),
+                    &mut out_tree,
+                    &pool,
+                );
+                c_tree.commit_alt_slot0(prev_len, 3, Some(&kn), 1e-6, 64);
+
+                // Reference standalone [prefix, t0, t1_alt]
+                let mut k_ref = Vec::with_capacity((prev_len + 2) * 512);
+                let mut v_ref = Vec::with_capacity((prev_len + 2) * 512);
+                let mut ik_ref = Vec::with_capacity((prev_len + 2) * 128);
+                k_ref.extend_from_slice(&k_all[..(prev_len + 1) * 512]);
+                k_ref.extend_from_slice(&k_all[(prev_len + 3) * 512..(prev_len + 4) * 512]);
+                v_ref.extend_from_slice(&v_all[..(prev_len + 1) * 512]);
+                v_ref.extend_from_slice(&v_all[(prev_len + 3) * 512..(prev_len + 4) * 512]);
+                ik_ref.extend_from_slice(&ik_all[..(prev_len + 1) * 128]);
+                ik_ref.extend_from_slice(&ik_all[(prev_len + 3) * 128..(prev_len + 4) * 128]);
+
+                let mut q_ref = Vec::with_capacity(2 * 4096);
+                let mut iq_ref = Vec::with_capacity(2 * 512);
+                q_ref.extend_from_slice(&q_tree[..4096]);
+                q_ref.extend_from_slice(&q_tree[3 * 4096..4 * 4096]);
+                iq_ref.extend_from_slice(&iq_tree[..512]);
+                iq_ref.extend_from_slice(&iq_tree[3 * 512..4 * 512]);
+
+                let mut c_ref = Int4QsaKvCache::new_with_precision(4, 2048, precision);
+                c_ref.append_kv_batch_exact(&k_ref, &v_ref, &ik_ref, Some(&kn), 1e-6, 64, &pool);
+                let mut out_ref = vec![0.0f32; 2 * 4096];
+                c_ref.attend_span_causal(prev_len, &q_ref, &iq_ref, 512, None, &mut out_ref, &pool);
+
+                for i in 0..4096 {
+                    assert_eq!(out_tree[3 * 4096 + i].to_bits(), out_ref[4096 + i].to_bits());
+                }
+                assert_eq!(c_tree.seq_len(), c_ref.seq_len());
+                assert_eq!(c_tree.k_packed_i4, c_ref.k_packed_i4);
+                assert_eq!(c_tree.v_packed_i4, c_ref.v_packed_i4);
+                assert_eq!(c_tree.k_bf16, c_ref.k_bf16);
+                assert_eq!(c_tree.v_bf16, c_ref.v_bf16);
+                assert_eq!(c_tree.block_summaries, c_ref.block_summaries);
+            }
         }
     }
 }

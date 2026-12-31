@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <meta name="color-scheme" content="light dark" />
   <meta name="text-scale" content="scale" />
-  <title>TriForge（三硅锻炉）Control Plane v2.1.2 — Foundry Local &amp; Tri-Silicon Studio</title>
+  <title>TriForge（三硅锻炉）Control Plane v2.2.0 — Foundry Local &amp; Tri-Silicon Studio</title>
   <link rel="icon" type="image/jpeg" href="/assets/triforge-logo.jpg" />
   <style>
     @layer reset, tokens, base, components, utilities;
@@ -1346,7 +1346,7 @@
           <div style="min-width: 0;">
             <div class="brand-title-row">
               <h1 class="brand-title">TriForge（三硅锻炉）Control Plane</h1>
-              <span class="chip mono">v2.1.2 · Zero-CDN</span>
+              <span class="chip mono">v2.2.0 · Zero-CDN</span>
               <span id="daemonBadge" class="chip chip-success mono">
                 <span class="status-dot" aria-hidden="true"></span>
                 <span id="daemonBadgeText">RUNNING · 127.0.0.1:8000</span>
@@ -1451,7 +1451,7 @@
               <label for="chatModelSelect" class="card-subtitle" style="font-weight: 600;">路由目标</label>
               <select id="chatModelSelect" class="control control-sm mono">
                 <option value="auto">自动路由 (Tri-Silicon Auto)</option>
-                <option value="qwen3.5-4b-npu">XDNA 2 NPU · qwen3.5-4b-npu</option>
+                <option value="lfm3-1.7b-npu">XDNA 2 NPU · lfm3-1.7b-npu</option>
                 <option value="unsloth/Qwen4-35B-A3B-unsloth-bnb-4bit">35B 主引擎 · Qwen4-35B-A3B</option>
               </select>
 
@@ -1481,7 +1481,7 @@
 
           <div id="chatNpuStandbyBanner" class="connection-banner hidden" role="status" aria-live="polite" style="margin: 0.625rem 0.75rem 0; border-radius: 0.4375rem;">
             <span id="chatNpuStandbyMsg">XDNA 2 NPU 当前未加载（待命）— 启动后可在此一键加载本地模型，或通过 CLI 执行 <code class="inline-code">triforge npu load</code></span>
-            <button id="btnChatQuickLoadNpu" type="button" class="btn btn-sm btn-primary" onclick="quickToggleNpuSidecar()">一键加载 qwen3.5-4b-npu</button>
+            <button id="btnChatQuickLoadNpu" type="button" class="btn btn-sm btn-primary" onclick="quickToggleNpuSidecar()">一键加载 lfm3-1.7b-npu</button>
           </div>
 
           <div id="chatMessagesBox" class="chat-messages"></div>
@@ -1567,10 +1567,10 @@
                 <h2 class="card-title">本地模型目录一键热挂载（Q4NX NPU / 35B Safetensors）</h2>
                 <p class="card-subtitle">支持直接挂载含 <code class="inline-code">model.q4nx</code> 的 NPU 模型目录或 <code class="inline-code">*.safetensors</code> 主模型目录，无需重启服务</p>
               </div>
-              <button type="button" class="btn btn-sm" onclick="fillPresetNpuDir()">填入默认 qwen3.5-4b-npu</button>
+              <button type="button" class="btn btn-sm" onclick="fillPresetNpuDir()">填入默认 lfm3-1.7b-npu</button>
             </div>
             <div class="row-gap-sm">
-              <input id="quickMountDirInput" type="text" class="control mono" style="flex: 1; min-width: 12rem;" placeholder="例如: D:\projects\TriForge\models\qwen3.5-4b-npu" />
+              <input id="quickMountDirInput" type="text" class="control mono" style="flex: 1; min-width: 12rem;" placeholder="例如: D:\projects\TriForge\models\lfm3-1.7b-npu" />
               <button id="btnQuickMount" type="button" class="btn btn-primary" onclick="quickMountLocalModelDir()">热挂载模型</button>
             </div>
           </div>
@@ -1733,7 +1733,7 @@
 
                 <div class="field field-full">
                   <label for="cfgModelDirInput">本地模型目录 (--model-dir：Q4NX NPU 目录或 35B Safetensors 目录)</label>
-                  <input id="cfgModelDirInput" type="text" class="control mono" placeholder="D:\projects\TriForge\models\qwen3.5-4b-npu" oninput="markConfigDirty()" />
+                  <input id="cfgModelDirInput" type="text" class="control mono" placeholder="D:\projects\TriForge\models\Qwen4-35B-A3B-unsloth-bnb-4bit" oninput="markConfigDirty()" />
                 </div>
               </div>
 
@@ -1825,7 +1825,7 @@
               <div class="row-gap-sm">
                 <button type="button" class="btn btn-sm mono" onclick="runQuickCli('triforge status')">status</button>
                 <button type="button" class="btn btn-sm mono" onclick="runQuickCli('triforge npu status')">npu status</button>
-                <button type="button" class="btn btn-sm btn-primary mono" onclick="runQuickCli('triforge npu load qwen3.5-4b-npu')">npu load</button>
+                <button type="button" class="btn btn-sm btn-primary mono" onclick="runQuickCli('triforge npu load lfm3-1.7b-npu')">npu load</button>
                 <button type="button" class="btn btn-sm mono" onclick="runQuickCli('triforge npu stop')">npu stop</button>
                 <button type="button" class="btn btn-sm mono" onclick="runQuickCli('triforge model list --verbose')">model list</button>
                 <button type="button" class="btn btn-sm mono" onclick="runQuickCli('triforge server status')">server status</button>
@@ -1844,7 +1844,7 @@
                 type="text"
                 class="control mono"
                 style="flex: 1;"
-                placeholder="输入 triforge npu load / triforge model load qwen3.5-4b-npu / triforge npu stop / triforge status..."
+                placeholder="输入 triforge npu load / triforge model load lfm3-1.7b-npu / triforge npu stop / triforge status..."
                 onkeydown="handleCliKeydown(event)"
               />
               <button type="submit" class="btn btn-primary">执行指令</button>
@@ -1917,36 +1917,6 @@
         activeRamGiB: 10.05,
         contextLen: '1,048,576',
         speedNote: '30.48× W4A8 VBMI+VNNI · 20.5G Engram IOCP 直读',
-        license: 'Apache-2.0',
-        cached: false,
-        loaded: false
-      },
-      {
-        id: 'qwen3.5:4b',
-        alias: 'qwen3.5-4b-npu',
-        device: 'npu',
-        engineLabel: 'AMD XDNA 2 NPU (FastFlowLM Q4NX)',
-        format: 'Q4NX (W4A16 · 8-bit KV)',
-        task: 'chat',
-        diskGiB: 2.56,
-        activeRamGiB: 3.22,
-        contextLen: '8,192 / 32,768',
-        speedNote: 'turbo 实测 Prefill 648–1,643 tok/s · Decode 17.5–18.3 tok/s',
-        license: 'Apache-2.0',
-        cached: true,
-        loaded: true
-      },
-      {
-        id: 'qwen3.5-dflash2:4b',
-        alias: 'qwen3.5-4b-dflash2',
-        device: 'npu',
-        engineLabel: 'AMD XDNA 2 NPU (DFlash2 + verify.xclbin)',
-        format: 'Q4NX + DFlash2 (0.5B 并行块验证)',
-        task: 'chat',
-        diskGiB: 3.15,
-        activeRamGiB: 3.90,
-        contextLen: '32,768',
-        speedNote: '激活 verify.xclbin 并行验证，无损单流提速 2.5x–4x',
         license: 'Apache-2.0',
         cached: false,
         loaded: false
@@ -2078,14 +2048,19 @@
       flmBinaryDetected: false,
       flmSidecarLive: false,
       flmSidecarStarting: false,
-      activeNpuModel: 'qwen3.5:4b',
+      activeNpuModel: 'lfm3:1.7b',
       fastNpuModel: '',
       npuActionBusy: false,
       loadingModelId: null,
       safetensorsMounted: false,
+      weightBackend: 'unloaded',
+      engramFormat: 'none',
+      ggufArch: '',
+      ggufTensors: 0,
+      precisionProfile: 'dense-q4',
       visionMounted: false,
       cacheLocation: 'D:\\projects\\TriForge\\models',
-      primaryModelDir: 'D:\\projects\\TriForge\\models\\qwen3.5-4b-npu',
+      primaryModelDir: 'D:\\projects\\TriForge\\models\\Qwen4-35B-A3B-unsloth-bnb-4bit',
       configDirty: false,
       snippetLang: 'python',
       logFilter: 'ALL',
@@ -2303,9 +2278,9 @@
       { id: 'tab-cli', label: '切换到：终端与诊断', hint: '快捷键 4', run: function () { switchTab('cli'); } },
       { id: 'toggle-theme', label: '切换 亮色 / 暗色 光学主题', hint: '外观', run: function () { toggleColorTheme(); } },
       { id: 'copy-url', label: '复制 OpenAI Base URL', hint: 'API', run: function () { copyEndpointUrl(); } },
-      { id: 'load-npu', label: '一键加载 XDNA 2 NPU 模型 (qwen3.5-4b-npu)', hint: 'NPU', run: function () { if (!state.flmSidecarLive) quickToggleNpuSidecar(); else showToast('XDNA 2 NPU 已处于在线状态'); } },
+      { id: 'load-npu', label: '一键加载 XDNA 2 NPU 模型 (lfm3-1.7b-npu)', hint: 'NPU', run: function () { if (!state.flmSidecarLive) quickToggleNpuSidecar(); else showToast('XDNA 2 NPU 已处于在线状态'); } },
       { id: 'stop-npu', label: '停止 / 卸载 XDNA 2 NPU 旁路', hint: 'NPU', run: function () { if (state.flmSidecarLive) quickToggleNpuSidecar(); else showToast('XDNA 2 NPU 当前未运行'); } },
-      { id: 'mount-npu', label: '热挂载本地 qwen3.5-4b-npu 目录', hint: 'Models', run: function () { switchTab('models'); fillPresetNpuDir(); quickMountLocalModelDir(); } },
+      { id: 'mount-npu', label: '热挂载本地 lfm3-1.7b-npu 目录', hint: 'Models', run: function () { switchTab('models'); fillPresetNpuDir(); quickMountLocalModelDir(); } },
       { id: 'new-chat', label: '清空并开启新对话', hint: 'Chat', run: function () { switchTab('chat'); clearChatSession(); } },
       { id: 'bench-10x', label: '执行 AVX-512 算子基准测试 (bench-10x)', hint: 'CLI', run: function () { switchTab('cli'); runQuickCli('triforge bench-10x'); } },
       { id: 'cache-cd', label: '更改本地模型缓存目录', hint: 'Cache', run: function () { openCacheDirModal(); } },
@@ -2450,14 +2425,14 @@
       {
         title: 'NPU 极速直出测速',
         desc: '自动识别简单问答并关闭冗余思考链，测试 XDNA 2 首字与直出响应',
-        model: 'qwen3.5-4b-npu',
+        model: 'lfm3-1.7b-npu',
         effort: 'auto',
         prompt: 'If a train travels 90 km in 1.5 hours, what is its speed in km/h? Give only the final number.'
       },
       {
         title: '深度思考推导 (high)',
         desc: '开启完整思考链，在折叠思考区内实时观察模型逐步推演',
-        model: 'qwen3.5-4b-npu',
+        model: 'lfm3-1.7b-npu',
         effort: 'high',
         prompt: '从内存带宽受限（Memory-Bandwidth Bound）角度推导为什么 4-bit 推测解码能在不降低精度的前提下成倍放大 Decode 吞吐。'
       },
@@ -2471,7 +2446,7 @@
       {
         title: '多轮 Prefix Cache 复用',
         desc: '结合 --prefix-min-gain 32 测试多轮对话前缀命中效果',
-        model: 'qwen3.5-4b-npu',
+        model: 'lfm3-1.7b-npu',
         effort: 'off',
         prompt: '请用一句话记住内部编号 TF-2026，并在下一轮回答中确认。'
       }
@@ -2955,7 +2930,7 @@
           ? '<span class="chip chip-npu mono">XDNA 2 NPU</span>'
           : '<span class="chip chip-gpu mono">Zen5 + 880M</span>';
         const isThisLoading = state.loadingModelId === m.id
-          || (m.device === 'npu' && (state.flmSidecarStarting || state.npuActionBusy) && (m.id === state.activeNpuModel || m.id === 'qwen3.5:4b'));
+          || (m.device === 'npu' && (state.flmSidecarStarting || state.npuActionBusy) && (m.id === state.activeNpuModel || m.id === 'lfm3:1.7b'));
         const isActuallyLoaded = m.device === 'npu'
           ? (state.backendOnline ? (m.loaded && state.flmSidecarLive) : m.loaded)
           : m.loaded;
@@ -3013,7 +2988,7 @@
 
     function fillPresetNpuDir() {
       const inp = document.getElementById('quickMountDirInput');
-      if (inp) inp.value = 'D:\\projects\\TriForge\\models\\qwen3.5-4b-npu';
+      if (inp) inp.value = 'D:\\projects\\TriForge\\models\\lfm3-1.7b-npu';
     }
 
     async function quickMountLocalModelDir() {
@@ -3049,7 +3024,7 @@
       if (state.npuActionBusy) return;
       if (!state.backendOnline) {
         state.flmSidecarLive = !state.flmSidecarLive;
-        const npuM = findModel('qwen3.5:4b');
+        const npuM = findModel('lfm3:1.7b');
         if (npuM) npuM.loaded = state.flmSidecarLive;
         renderAll();
         showToast(state.flmSidecarLive ? '预览态：已加载 NPU 模型' : '预览态：已卸载 NPU 模型');
@@ -3057,15 +3032,15 @@
       }
       const unloading = state.flmSidecarLive;
       state.npuActionBusy = true;
-      state.loadingModelId = unloading ? null : 'qwen3.5:4b';
+      state.loadingModelId = unloading ? null : 'lfm3:1.7b';
       renderAll();
-      showToast(unloading ? '正在停止 FastFlowLM XDNA 2 NPU 旁路...' : '正在启动 FastFlowLM 并加载 qwen3.5-4b-npu（约 6–12 秒）...');
+      showToast(unloading ? '正在停止 FastFlowLM XDNA 2 NPU 旁路...' : '正在启动 FastFlowLM 并加载 lfm3-1.7b-npu（约 6–12 秒）...');
       try {
         const res = unloading
           ? await postRustAdmin('/foundry/admin/models', { action: 'unload_npu' })
           : await postRustAdmin('/foundry/admin/models', {
               action: 'load',
-              model: 'qwen3.5:4b',
+              model: 'lfm3:1.7b',
               model_dir: state.primaryModelDir || undefined
             });
         if (res && res.error) showToast(res.error);
@@ -3323,7 +3298,7 @@
           '',
           `client = OpenAI(base_url="${url}", api_key="EMPTY")`,
           'stream = client.chat.completions.create(',
-          '    model="qwen3.5-4b-npu",  # 或 unsloth/Qwen4-35B-A3B-unsloth-bnb-4bit',
+          '    model="lfm3-1.7b-npu",  # 或 unsloth/Qwen4-35B-A3B-unsloth-bnb-4bit',
           '    messages=[{"role": "user", "content": "推导 Gated DeltaNet 的空间复杂度"}],',
           '    stream=True',
           ')',
@@ -3333,14 +3308,14 @@
         curl: [
           `curl.exe -s ${url}/chat/completions \``,
           '  -H "Content-Type: application/json" `',
-          '  -d \'{"model":"qwen3.5-4b-npu","messages":[{"role":"user","content":"1+1=?"}]}\''
+          '  -d \'{"model":"lfm3-1.7b-npu","messages":[{"role":"user","content":"1+1=?"}]}\''
         ].join('\n'),
         js: [
           `const res = await fetch("${url}/chat/completions", {`,
           '  method: "POST",',
           '  headers: { "Content-Type": "application/json" },',
           '  body: JSON.stringify({',
-          '    model: "qwen3.5-4b-npu",',
+          '    model: "lfm3-1.7b-npu",',
           '    messages: [{ role: "user", content: "Hello TriForge" }],',
           '    stream: false',
           '  })',
@@ -3370,7 +3345,7 @@
 
     function exportRuntimeConfigJson() {
       const payload = {
-        runtime: 'triforge-rust-hyperengine-v2.1.2',
+        runtime: 'triforge-rust-hyperengine-v2.2.0',
         server: { host: state.host, port: state.port, idle_timeout_minutes: state.idleTimeoutMin },
         tri_silicon: { npu_policy: state.npuPolicy, flm_port: state.flmPort, npu_pmode: state.npuPmode, mtp_draft_depth: state.mtpDepth },
         primary_model_dir: state.primaryModelDir,
@@ -3614,7 +3589,7 @@
       }
       if (chatLoadBtn) {
         chatLoadBtn.disabled = npuBusy;
-        chatLoadBtn.textContent = npuBusy ? 'NPU 加载中…' : '一键加载 qwen3.5-4b-npu';
+        chatLoadBtn.textContent = npuBusy ? 'NPU 加载中…' : '一键加载 lfm3-1.7b-npu';
       }
       document.getElementById('btnPowerToggle').textContent = state.onBattery ? `电池 ${state.batteryPercent}%` : 'AC 供电';
 
@@ -3626,7 +3601,11 @@
       document.getElementById('railBarOs').style.width = `${pOs.toFixed(1)}%`;
       document.getElementById('railBarMain').style.width = `${pMain.toFixed(1)}%`;
       document.getElementById('railBarNpu').style.width = `${pNpu.toFixed(1)}%`;
-      document.getElementById('railMainState').textContent = state.safetensorsMounted ? '已挂载' : '未挂载';
+      document.getElementById('railMainState').textContent = state.safetensorsMounted
+        ? (state.weightBackend === 'gguf'
+            ? `GGUF (${state.engramFormat !== 'none' ? state.engramFormat : 'inline'})`
+            : '已挂载 (ST)')
+        : '未挂载';
       document.getElementById('railNpuState').textContent = state.flmSidecarLive ? `在线 (${state.npuPmode})` : '未运行';
       document.getElementById('railVitState').textContent = state.visionMounted ? '27层已挂载' : '省内存休眠';
 
@@ -3649,7 +3628,12 @@
 
       const loadedCnt = state.models.filter(function (m) { return m.loaded; }).length;
       document.getElementById('kpiLoadedCount').textContent = `${loadedCnt} 已加载`;
-      document.getElementById('kpiEngineMountStatus').textContent = `${state.safetensorsMounted ? '35B已挂' : '35B未挂'} · ${state.flmSidecarLive ? 'FLM在线' : 'FLM待机'}`;
+      const mainMountLabel = state.safetensorsMounted
+        ? (state.weightBackend === 'gguf'
+            ? `35B GGUF${state.engramFormat !== 'none' ? '/' + state.engramFormat : ''}`
+            : '35B ST已挂')
+        : '35B未挂';
+      document.getElementById('kpiEngineMountStatus').textContent = `${mainMountLabel} · ${state.flmSidecarLive ? 'FLM在线' : 'FLM待机'}`;
       document.getElementById('kpiVisionStatus').textContent = state.visionMounted ? 'ViT 编码器: 27层已流式挂载' : 'ViT 编码器: 按需休眠 (--no-vision)';
       document.getElementById('kpiThroughput').textContent = state.mtpDepth >= 6 ? '34.2 tok/s' : '25.4 tok/s';
 
@@ -3713,7 +3697,12 @@
         if (typeof st.active_npu_model === 'string' && st.active_npu_model) {
           state.activeNpuModel = st.active_npu_model;
         }
-        state.safetensorsMounted = Boolean(st.safetensors_mounted || hl.safetensors_loaded);
+        state.safetensorsMounted = Boolean(st.safetensors_mounted || hl.safetensors_loaded || hl.gguf_loaded);
+        state.weightBackend = st.weight_backend || hl.weight_backend || (hl.gguf_loaded ? 'gguf' : (hl.safetensors_loaded ? 'safetensors' : 'unloaded'));
+        state.engramFormat = st.engram_format || hl.engram_format || 'none';
+        state.ggufArch = st.gguf_architecture || hl.gguf_architecture || '';
+        state.ggufTensors = Number(st.gguf_tensors || hl.gguf_tensors || 0);
+        state.precisionProfile = st.precision_profile || hl.precision_profile || 'dense-q4';
         state.visionMounted = Boolean(st.vision_encoder_mounted);
         state.rocmActive = Boolean(hl.rocm_gfx1150_active);
         if (typeof hl.avx512_bf16 === 'boolean') state.avx512Bf16 = hl.avx512_bf16;

@@ -11,11 +11,13 @@
 
 use std::path::Path;
 
+use qwen4_hal_rocm::{RocmDriverContext, RocmPrefillArena, RocmZeroCopyView};
 use qwen4_kernels_zen5::{
-    bf16_to_f32, dot_bf16_f32_zen5, f32_to_bf16, fast_softmax_inplace_zen5, q4_0_batched_gemm,
-    q4_0_lm_head_topk_par, quantize_activations_even_odd_w4a8, rmsnorm_std_zen5, swiglu_zen5,
-    weighted_accum_bf16_f32_zen5, CompactQ4Matrix, CompactQ4MatrixView, QuantActBlock64,
-    Zen5SpinPool,
+    bf16_to_f32, dot_bf16_f32_zen5, f32_to_bf16, fast_softmax_inplace_zen5,
+    ggml_q8_0_lm_head_topk_par, q4_0_batched_gemm, q4_0_lm_head_topk_par,
+    quantize_activations_even_odd_w4a8, quantize_activations_q8_32_par, rmsnorm_std_zen5,
+    swiglu_zen5, weighted_accum_bf16_f32_zen5, CompactQ4Matrix, CompactQ4MatrixView,
+    QuantActBlock64, QuantActBlockQ8_32, Zen5SpinPool, GGML_QK8_0,
 };
 
 use crate::safetensors::{MultiShardSafetensors, TensorDtype};
@@ -279,6 +281,85 @@ impl DFlash2RollingKv {
     }
 }
 
+struct DFlash2LayerRocmViews {
+    q_proj: RocmZeroCopyView,
+    k_proj: RocmZeroCopyView,
+    v_proj: RocmZeroCopyView,
+    o_proj: RocmZeroCopyView,
+    gate_up_proj: RocmZeroCopyView,
+    down_proj: RocmZeroCopyView,
+}
+
+struct DFlash2RocmCache {
+    fc_view: RocmZeroCopyView,
+    layer_views: Vec<DFlash2LayerRocmViews>,
+    arena: RocmPrefillArena,
+}
+
+#[inline]
+fn q4_gemm_rocm_or_cpu(
+    rocm_opt: Option<(&RocmDriverContext, &mut RocmPrefillArena, &RocmZeroCopyView)>,
+    mat: &CompactQ4Matrix,
+    x_f32: &[f32],
+    qx: &[QuantActBlock64],
+    batch: usize,
+    y_out: &mut [f32],
+    pool: &Zen5SpinPool,
+) {
+    if let Some((ctx, arena, view)) = rocm_opt {
+        if mat.cols % 64 == 0
+            && mat.rows > 0
+            && batch > 0
+            && ctx.stage_wmma_activations(arena, x_f32, batch, mat.cols).is_ok()
+            && unsafe {
+                ctx.launch_q4_dense_wmma_prefill_async(
+                    view.dev_ptr,
+                    arena,
+                    0,
+                    mat.rows as u32,
+                    mat.cols as u32,
+                    mat.panel_bytes as u32,
+                    mat.scales_bytes as u32,
+                    batch as u32,
+                )
+            }
+            .is_ok()
+            && ctx.synchronize().is_ok()
+            && arena.read_y_slot(0, y_out).is_ok()
+        {
+            return;
+        }
+    }
+    q4_0_batched_gemm(mat, qx, batch, y_out, pool);
+}
+
+/// Truncate scored draft tokens by cumulative marginal confidence (`cum_p >= cum_threshold`).
+/// Always retains at least `min_k` tokens (capped by `max_k` and `scored.len()`).
+pub fn truncate_by_cumulative_confidence(
+    scored: &[(u32, f32)],
+    min_k: usize,
+    max_k: usize,
+    cum_threshold: f32,
+) -> Vec<u32> {
+    let lim = scored.len().min(max_k);
+    if lim == 0 {
+        return Vec::new();
+    }
+    if cum_threshold <= 0.0 {
+        return scored.iter().take(lim).map(|&(t, _)| t).collect();
+    }
+    let mut out = Vec::with_capacity(lim);
+    let mut cum_p = 1.0f32;
+    for (idx, &(tok, prob)) in scored.iter().take(lim).enumerate() {
+        cum_p *= prob.clamp(0.0, 1.0);
+        if idx >= min_k && cum_p < cum_threshold {
+            break;
+        }
+        out.push(tok);
+    }
+    out
+}
+
 pub struct DFlash2Drafter {
     pub cfg: DFlash2Config,
     /// Keeps `model.safetensors` mmap alive for zero-copy codebook lookups (0 MB private RAM)
@@ -290,6 +371,7 @@ pub struct DFlash2Drafter {
     final_norm: Vec<f32>,
     hidden_projection: CompactQ4Matrix,
     layers: Vec<DFlash2LayerWeights>,
+    rocm_cache: Option<DFlash2RocmCache>,
     kv: DFlash2RollingKv,
     inv_freq: [f32; 64],
     // Reusable scratch buffers for zero-alloc block drafting
@@ -311,6 +393,166 @@ pub struct DFlash2Drafter {
     scr_lm_merged: Vec<(usize, f32)>,
     scr_lm_counts: Vec<usize>,
     scr_h_gate: Vec<f32>,
+}
+
+/// Target `lm_head` view supported by `DFlash2Drafter` (Safetensors `CompactQ4` or GGUF `Q8_0`).
+#[derive(Clone, Copy)]
+pub enum DraftLmHead<'a> {
+    Q4(CompactQ4MatrixView<'a>),
+    GgufQ8_0 {
+        raw: &'a [u8],
+        rows: usize,
+        cols: usize,
+    },
+}
+
+/// Zero-alloc KV-shared GQA attention over `[ctx_kv, blk_kv[0..bs_eff]]` (strictly causal intra-block).
+/// Groups up to 2 block tokens x all `gqa` Q heads per KV head so every `ctx_k`/`ctx_v` row is read once.
+#[allow(clippy::too_many_arguments)]
+fn dflash2_gqa_kv_shared_causal(
+    q_ref: &[f32],
+    k_blk_ref: &[f32],
+    v_blk_ref: &[f32],
+    ctx_k: &[u16],
+    ctx_v: &[u16],
+    ctx_len: usize,
+    bs_eff: usize,
+    n_q: usize,
+    n_kv: usize,
+    hd: usize,
+    scale: f32,
+    out_buf: &mut [f32],
+    pool: &Zen5SpinPool,
+) {
+    let h = n_q * hd;
+    let kv_dim = n_kv * hd;
+    let gqa = n_q / n_kv;
+    let total_kv = ctx_len + bs_eff;
+    let out_addr = out_buf.as_mut_ptr() as usize;
+
+    thread_local! {
+        static DF2_GQA_SCORES_TLS: std::cell::RefCell<Vec<f32>> =
+            std::cell::RefCell::new(Vec::new());
+    }
+
+    let pairs_per_kv = (bs_eff + 1) / 2;
+    let n_tasks = n_kv * pairs_per_kv;
+    pool.parallel_for_dynamic(n_tasks, 1, |t_start, t_end| {
+        DF2_GQA_SCORES_TLS.with(|cell| {
+            let mut scores = cell.borrow_mut();
+            let max_rows = 2 * gqa;
+            let need = max_rows * total_kv;
+            if scores.len() < need {
+                scores.resize(need, 0.0);
+            }
+            for task in t_start..t_end {
+                let kvh = task / pairs_per_kv;
+                let pair_idx = task % pairs_per_kv;
+                let bi_start = pair_idx * 2;
+                let bi_end = (bi_start + 2).min(bs_eff);
+                let n_bi = bi_end - bi_start;
+                let n_rows = n_bi * gqa;
+
+                // Pass 1: read each ctx_k[c_i] ONCE across all n_rows = n_bi * gqa queries
+                for c_i in 0..ctx_len {
+                    let k_off = c_i * kv_dim + kvh * hd;
+                    let kv_row = &ctx_k[k_off..k_off + hd];
+                    for b_rel in 0..n_bi {
+                        let bi = bi_start + b_rel;
+                        for g_i in 0..gqa {
+                            let qh = kvh * gqa + g_i;
+                            let qv = &q_ref[bi * h + qh * hd..bi * h + (qh + 1) * hd];
+                            let r_idx = b_rel * gqa + g_i;
+                            scores[r_idx * total_kv + c_i] =
+                                dot_bf16_f32_zen5(qv, kv_row) * scale;
+                        }
+                    }
+                }
+                // Causal intra-block Q*K^T
+                for b_rel in 0..n_bi {
+                    let bi = bi_start + b_rel;
+                    let active_blk = bi + 1;
+                    for b_j in 0..active_blk {
+                        let k_off = b_j * kv_dim + kvh * hd;
+                        let kv_blk = &k_blk_ref[k_off..k_off + hd];
+                        for g_i in 0..gqa {
+                            let qh = kvh * gqa + g_i;
+                            let qv = &q_ref[bi * h + qh * hd..bi * h + (qh + 1) * hd];
+                            let mut dot = 0.0f32;
+                            for d in 0..hd {
+                                dot = qv[d].mul_add(kv_blk[d], dot);
+                            }
+                            let r_idx = b_rel * gqa + g_i;
+                            scores[r_idx * total_kv + ctx_len + b_j] = dot * scale;
+                        }
+                    }
+                }
+                // Softmax + clear output
+                for b_rel in 0..n_bi {
+                    let bi = bi_start + b_rel;
+                    let active_kv = ctx_len + bi + 1;
+                    for g_i in 0..gqa {
+                        let r_idx = b_rel * gqa + g_i;
+                        fast_softmax_inplace_zen5(
+                            &mut scores[r_idx * total_kv..r_idx * total_kv + active_kv],
+                        );
+                        let qh = kvh * gqa + g_i;
+                        let ov = unsafe {
+                            std::slice::from_raw_parts_mut(
+                                (out_addr as *mut f32).add(bi * h + qh * hd),
+                                hd,
+                            )
+                        };
+                        ov.fill(0.0);
+                    }
+                }
+                // Pass 2: read each ctx_v[c_i] ONCE across all n_rows = n_bi * gqa queries
+                for c_i in 0..ctx_len {
+                    let v_off = c_i * kv_dim + kvh * hd;
+                    let vv_row = &ctx_v[v_off..v_off + hd];
+                    for b_rel in 0..n_bi {
+                        let bi = bi_start + b_rel;
+                        for g_i in 0..gqa {
+                            let r_idx = b_rel * gqa + g_i;
+                            let w = scores[r_idx * total_kv + c_i];
+                            let qh = kvh * gqa + g_i;
+                            let ov = unsafe {
+                                std::slice::from_raw_parts_mut(
+                                    (out_addr as *mut f32).add(bi * h + qh * hd),
+                                    hd,
+                                )
+                            };
+                            weighted_accum_bf16_f32_zen5(ov, vv_row, w);
+                        }
+                    }
+                }
+                // Intra-block P*V
+                for b_rel in 0..n_bi {
+                    let bi = bi_start + b_rel;
+                    let active_blk = bi + 1;
+                    for b_j in 0..active_blk {
+                        let v_off = b_j * kv_dim + kvh * hd;
+                        let vv_blk = &v_blk_ref[v_off..v_off + hd];
+                        for g_i in 0..gqa {
+                            let r_idx = b_rel * gqa + g_i;
+                            let w = scores[r_idx * total_kv + ctx_len + b_j];
+                            let qh = kvh * gqa + g_i;
+                            let ov = unsafe {
+                                std::slice::from_raw_parts_mut(
+                                    (out_addr as *mut f32).add(bi * h + qh * hd),
+                                    hd,
+                                )
+                            };
+                            for d in 0..hd {
+                                ov[d] = w.mul_add(vv_blk[d], ov[d]);
+                            }
+                        }
+                    }
+                }
+                let _ = n_rows;
+            }
+        });
+    });
 }
 
 impl DFlash2Drafter {
@@ -464,7 +706,46 @@ impl DFlash2Drafter {
             final_norm,
             hidden_projection,
             layers,
+            rocm_cache: None,
         })
+    }
+
+    /// Upload DFlash2's compact 5-layer Q4 weights into Radeon 880M Carveout VRAM (~120-260 MiB)
+    /// to eliminate CPU L3 cache thrashing and draft latency during single-stream decode.
+    pub fn attach_rocm(&mut self, ctx: &RocmDriverContext) -> Result<(), String> {
+        if !ctx.is_wmma_prefill_ready() {
+            return Err("ROCm WMMA prefill kernels not loaded".into());
+        }
+        let max_in = self.concat_dim().max(self.cfg.intermediate_size).max(self.cfg.hidden_size);
+        let arena = ctx.alloc_prefill_arena(64, max_in, 4 * 1024 * 1024)?;
+        let fc_view = ctx.upload_vram_view(&self.fc.panel_data)?;
+        let mut layer_views = Vec::with_capacity(self.layers.len());
+        for l in &self.layers {
+            layer_views.push(DFlash2LayerRocmViews {
+                q_proj: ctx.upload_vram_view(&l.q_proj.panel_data)?,
+                k_proj: ctx.upload_vram_view(&l.k_proj.panel_data)?,
+                v_proj: ctx.upload_vram_view(&l.v_proj.panel_data)?,
+                o_proj: ctx.upload_vram_view(&l.o_proj.panel_data)?,
+                gate_up_proj: ctx.upload_vram_view(&l.gate_up_proj.panel_data)?,
+                down_proj: ctx.upload_vram_view(&l.down_proj.panel_data)?,
+            });
+        }
+        self.rocm_cache = Some(DFlash2RocmCache {
+            fc_view,
+            layer_views,
+            arena,
+        });
+        Ok(())
+    }
+
+    /// Release all Radeon 880M VRAM views before dropping `RocmDriverContext`.
+    pub fn detach_rocm(&mut self) {
+        self.rocm_cache = None;
+    }
+
+    #[inline]
+    pub fn is_rocm_attached(&self) -> bool {
+        self.rocm_cache.is_some()
     }
 
     #[inline]
@@ -502,6 +783,17 @@ impl DFlash2Drafter {
         n_tokens: usize,
         pool: &Zen5SpinPool,
     ) {
+        self.ingest_target_hidden_with_rocm(target_hidden_concat, start_pos, n_tokens, pool, None);
+    }
+
+    pub fn ingest_target_hidden_with_rocm(
+        &mut self,
+        target_hidden_concat: &[f32],
+        start_pos: usize,
+        n_tokens: usize,
+        pool: &Zen5SpinPool,
+        rocm_ctx: Option<&RocmDriverContext>,
+    ) {
         if n_tokens == 0 {
             return;
         }
@@ -536,7 +828,19 @@ impl DFlash2Drafter {
                     &mut qx_c[t * c_blks..(t + 1) * c_blks],
                 );
             }
-            q4_0_batched_gemm(&self.fc, &qx_c[..chunk * c_blks], chunk, &mut ctx_h[..chunk * h], pool);
+            let fc_rocm = match (rocm_ctx, self.rocm_cache.as_mut()) {
+                (Some(c), Some(rc)) => Some((c, &mut rc.arena, &rc.fc_view)),
+                _ => None,
+            };
+            q4_gemm_rocm_or_cpu(
+                fc_rocm,
+                &self.fc,
+                &target_hidden_concat[src_base..src_base + chunk * c_dim],
+                &qx_c[..chunk * c_blks],
+                chunk,
+                &mut ctx_h[..chunk * h],
+                pool,
+            );
             for t in 0..chunk {
                 let sl = &mut ctx_h[t * h..(t + 1) * h];
                 rmsnorm_std_zen5(sl, &self.hidden_norm, eps, &mut norm_tmp[..h]);
@@ -545,15 +849,27 @@ impl DFlash2Drafter {
             }
 
             for (l_idx, layer) in self.layers.iter().enumerate() {
-                q4_0_batched_gemm(
+                let k_rocm = match (rocm_ctx, self.rocm_cache.as_mut()) {
+                    (Some(c), Some(rc)) => Some((c, &mut rc.arena, &rc.layer_views[l_idx].k_proj)),
+                    _ => None,
+                };
+                q4_gemm_rocm_or_cpu(
+                    k_rocm,
                     &layer.k_proj,
+                    &ctx_h[..chunk * h],
                     &qx_h[..chunk * h_blks],
                     chunk,
                     &mut k_buf[..chunk * kv_dim],
                     pool,
                 );
-                q4_0_batched_gemm(
+                let v_rocm = match (rocm_ctx, self.rocm_cache.as_mut()) {
+                    (Some(c), Some(rc)) => Some((c, &mut rc.arena, &rc.layer_views[l_idx].v_proj)),
+                    _ => None,
+                };
+                q4_gemm_rocm_or_cpu(
+                    v_rocm,
                     &layer.v_proj,
+                    &ctx_h[..chunk * h],
                     &qx_h[..chunk * h_blks],
                     chunk,
                     &mut v_buf[..chunk * kv_dim],
@@ -587,25 +903,98 @@ impl DFlash2Drafter {
         lm_head_q4: CompactQ4MatrixView<'_>,
         pool: &Zen5SpinPool,
     ) -> Result<Vec<u32>, String> {
-        let bs = self.cfg.block_size;
-        let n_draft = bs - 1;
-        let h = self.cfg.hidden_size;
-        let h_blks = h / 64;
-        let inter = self.cfg.intermediate_size;
-        let i_blks = inter / 64;
-        let n_q = self.cfg.num_attention_heads;
-        let n_kv = self.cfg.num_key_value_heads;
-        let kv_dim = self.kv.kv_dim;
-        let hd = self.cfg.head_dim;
-        let gqa = n_q / n_kv;
-        let eps = self.cfg.rms_norm_eps;
-        let scale = 1.0f32 / (hd as f32).sqrt();
-        let top_k = self.cfg.selector_top_k;
+        let scored = self.propose_block_scored_with_rocm(
+            anchor_tok,
+            anchor_pos,
+            embed_tokens_bf16,
+            DraftLmHead::Q4(lm_head_q4),
+            self.cfg.block_size.saturating_sub(1),
+            pool,
+            None,
+        )?;
+        Ok(scored.into_iter().map(|(t, _)| t).collect())
+    }
 
-        // 1. Embed [anchor_tok, MASK, MASK, ..., MASK]
+    /// Adaptive block drafting with causal `bs_eff = (1 + max_k).clamp(2, block_size)`,
+    /// optional Radeon 880M VRAM execution, and cumulative confidence truncation.
+    #[allow(clippy::too_many_arguments)]
+    pub fn propose_block_adaptive(
+        &mut self,
+        anchor_tok: u32,
+        anchor_pos: usize,
+        embed_tokens_bf16: &[u8],
+        lm_head_q4: CompactQ4MatrixView<'_>,
+        pool: &Zen5SpinPool,
+        min_k: usize,
+        max_k: usize,
+        cum_threshold: f32,
+        rocm_ctx: Option<&RocmDriverContext>,
+    ) -> Result<Vec<u32>, String> {
+        let scored = self.propose_block_scored_with_rocm(
+            anchor_tok,
+            anchor_pos,
+            embed_tokens_bf16,
+            DraftLmHead::Q4(lm_head_q4),
+            max_k,
+            pool,
+            rocm_ctx,
+        )?;
+        Ok(truncate_by_cumulative_confidence(&scored, min_k, max_k, cum_threshold))
+    }
+
+    /// Adaptive block drafting from pre-decoded FP32 `[bs_eff * hidden_size]` embeddings
+    /// (enables GGUF target models with `Q8_0` or `CompactQ4` `lm_head`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn propose_block_adaptive_from_embeds(
+        &mut self,
+        anchor_tok: u32,
+        anchor_pos: usize,
+        block_embeds_f32: &[f32],
+        lm_head: DraftLmHead<'_>,
+        pool: &Zen5SpinPool,
+        min_k: usize,
+        max_k: usize,
+        cum_threshold: f32,
+        rocm_ctx: Option<&RocmDriverContext>,
+    ) -> Result<Vec<u32>, String> {
+        let bs_eff = (1 + max_k).clamp(2, self.cfg.block_size);
+        let h = self.cfg.hidden_size;
+        if block_embeds_f32.len() < bs_eff * h {
+            return Err(format!(
+                "DFlash2 block_embeds_f32 too short: got {}, need {}",
+                block_embeds_f32.len(),
+                bs_eff * h
+            ));
+        }
+        self.scr_hidden[..bs_eff * h].copy_from_slice(&block_embeds_f32[..bs_eff * h]);
+        let scored = self.propose_block_scored_inner(
+            anchor_tok,
+            anchor_pos,
+            bs_eff,
+            lm_head,
+            pool,
+            rocm_ctx,
+        )?;
+        Ok(truncate_by_cumulative_confidence(&scored, min_k, max_k, cum_threshold))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn propose_block_scored_with_rocm(
+        &mut self,
+        anchor_tok: u32,
+        anchor_pos: usize,
+        embed_tokens_bf16: &[u8],
+        lm_head: DraftLmHead<'_>,
+        max_k: usize,
+        pool: &Zen5SpinPool,
+        rocm_ctx: Option<&RocmDriverContext>,
+    ) -> Result<Vec<(u32, f32)>, String> {
+        let bs_eff = (1 + max_k).clamp(2, self.cfg.block_size);
+        let h = self.cfg.hidden_size;
+        // 1. Embed [anchor_tok, MASK, MASK, ..., MASK] (length bs_eff)
         let mut block_ids = [self.cfg.mask_token_id; 16];
         block_ids[0] = anchor_tok;
-        for i in 0..bs {
+        for i in 0..bs_eff {
             let tid = block_ids[i] as usize;
             let byte_off = tid * h * 2;
             if byte_off + h * 2 > embed_tokens_bf16.len() {
@@ -617,9 +1006,32 @@ impl DFlash2Drafter {
                 dst[d] = bf16_to_f32(u16::from_le_bytes([src[2 * d], src[2 * d + 1]]));
             }
         }
+        self.propose_block_scored_inner(anchor_tok, anchor_pos, bs_eff, lm_head, pool, rocm_ctx)
+    }
+
+    fn propose_block_scored_inner(
+        &mut self,
+        anchor_tok: u32,
+        anchor_pos: usize,
+        bs: usize,
+        lm_head: DraftLmHead<'_>,
+        pool: &Zen5SpinPool,
+        rocm_ctx: Option<&RocmDriverContext>,
+    ) -> Result<Vec<(u32, f32)>, String> {
+        let n_draft = bs - 1;
+        let h = self.cfg.hidden_size;
+        let h_blks = h / 64;
+        let inter = self.cfg.intermediate_size;
+        let i_blks = inter / 64;
+        let n_q = self.cfg.num_attention_heads;
+        let n_kv = self.cfg.num_key_value_heads;
+        let kv_dim = self.kv.kv_dim;
+        let hd = self.cfg.head_dim;
+        let eps = self.cfg.rms_norm_eps;
+        let scale = 1.0f32 / (hd as f32).sqrt();
+        let top_k = self.cfg.selector_top_k;
 
         let ctx_len = self.kv.cached_len();
-        let total_kv = ctx_len + bs;
         let mut norm_tmp = [0.0f32; 128];
 
         // 2. Five decoder layers with GroupedDynamicCausalConv + causal intra-block GQA over [ctx_kv, blk_kv[0..=bi]]
@@ -658,27 +1070,69 @@ impl DFlash2Drafter {
                 );
             }
 
-            q4_0_batched_gemm(
-                &layer.q_proj,
-                &self.scr_qx_h[..bs * h_blks],
-                bs,
-                &mut self.scr_q,
-                pool,
-            );
-            q4_0_batched_gemm(
-                &layer.k_proj,
-                &self.scr_qx_h[..bs * h_blks],
-                bs,
-                &mut self.scr_k,
-                pool,
-            );
-            q4_0_batched_gemm(
-                &layer.v_proj,
-                &self.scr_qx_h[..bs * h_blks],
-                bs,
-                &mut self.scr_v,
-                pool,
-            );
+            // Batched Q+K+V in 1 stage + 3 async launches + 1 sync when attached to Radeon 880M
+            let mut qkv_gpu_done = false;
+            if let (Some(ctx), Some(rc)) = (rocm_ctx, self.rocm_cache.as_mut()) {
+                let lv = &rc.layer_views[l_idx];
+                let q_off = 0usize;
+                let k_off = align_up_256(bs * h * 4);
+                let v_off = k_off + align_up_256(bs * kv_dim * 4);
+                if ctx.stage_wmma_activations(&mut rc.arena, &self.scr_pre[..bs * h], bs, h).is_ok()
+                    && unsafe {
+                        ctx.launch_q4_dense_wmma_prefill_async(
+                            lv.q_proj.dev_ptr, &rc.arena, q_off,
+                            layer.q_proj.rows as u32, layer.q_proj.cols as u32,
+                            layer.q_proj.panel_bytes as u32, layer.q_proj.scales_bytes as u32,
+                            bs as u32,
+                        )
+                    }.is_ok()
+                    && unsafe {
+                        ctx.launch_q4_dense_wmma_prefill_async(
+                            lv.k_proj.dev_ptr, &rc.arena, k_off,
+                            layer.k_proj.rows as u32, layer.k_proj.cols as u32,
+                            layer.k_proj.panel_bytes as u32, layer.k_proj.scales_bytes as u32,
+                            bs as u32,
+                        )
+                    }.is_ok()
+                    && unsafe {
+                        ctx.launch_q4_dense_wmma_prefill_async(
+                            lv.v_proj.dev_ptr, &rc.arena, v_off,
+                            layer.v_proj.rows as u32, layer.v_proj.cols as u32,
+                            layer.v_proj.panel_bytes as u32, layer.v_proj.scales_bytes as u32,
+                            bs as u32,
+                        )
+                    }.is_ok()
+                    && ctx.synchronize().is_ok()
+                    && rc.arena.read_y_slot(q_off, &mut self.scr_q[..bs * h]).is_ok()
+                    && rc.arena.read_y_slot(k_off, &mut self.scr_k[..bs * kv_dim]).is_ok()
+                    && rc.arena.read_y_slot(v_off, &mut self.scr_v[..bs * kv_dim]).is_ok()
+                {
+                    qkv_gpu_done = true;
+                }
+            }
+            if !qkv_gpu_done {
+                q4_0_batched_gemm(
+                    &layer.q_proj,
+                    &self.scr_qx_h[..bs * h_blks],
+                    bs,
+                    &mut self.scr_q,
+                    pool,
+                );
+                q4_0_batched_gemm(
+                    &layer.k_proj,
+                    &self.scr_qx_h[..bs * h_blks],
+                    bs,
+                    &mut self.scr_k,
+                    pool,
+                );
+                q4_0_batched_gemm(
+                    &layer.v_proj,
+                    &self.scr_qx_h[..bs * h_blks],
+                    bs,
+                    &mut self.scr_v,
+                    pool,
+                );
+            }
 
             for i in 0..bs {
                 let pos = anchor_pos + i;
@@ -698,56 +1152,22 @@ impl DFlash2Drafter {
                 }
             }
 
-            // Causal intra-block GQA 8:1 attention across the 16 Q heads in parallel (AVX-512 BF16)
-            let ctx_k = &self.kv.k_bf16[l_idx];
-            let ctx_v = &self.kv.v_bf16[l_idx];
-            let q_ref = &self.scr_q;
-            let k_blk_ref = &self.scr_k;
-            let v_blk_ref = &self.scr_v;
-            let out_addr = self.scr_attn_out.as_mut_ptr() as usize;
-            pool.parallel_for_dynamic(bs * n_q, 2, |t_start, t_end| {
-                let mut scores = vec![0.0f32; total_kv];
-                for task in t_start..t_end {
-                    let bi = task / n_q;
-                    let qh = task % n_q;
-                    let kvh = qh / gqa;
-                    let qv = &q_ref[bi * h + qh * hd..bi * h + (qh + 1) * hd];
-                    let active_blk = bi + 1;
-                    let active_kv = ctx_len + active_blk;
-                    for c_i in 0..ctx_len {
-                        let k_off = c_i * kv_dim + kvh * hd;
-                        scores[c_i] = dot_bf16_f32_zen5(qv, &ctx_k[k_off..k_off + hd]) * scale;
-                    }
-                    for b_j in 0..active_blk {
-                        let k_off = b_j * kv_dim + kvh * hd;
-                        let mut dot = 0.0f32;
-                        for d in 0..hd {
-                            dot = qv[d].mul_add(k_blk_ref[k_off + d], dot);
-                        }
-                        scores[ctx_len + b_j] = dot * scale;
-                    }
-                    fast_softmax_inplace_zen5(&mut scores[..active_kv]);
-                    let ov = unsafe {
-                        std::slice::from_raw_parts_mut(
-                            (out_addr as *mut f32).add(bi * h + qh * hd),
-                            hd,
-                        )
-                    };
-                    ov.fill(0.0);
-                    for c_i in 0..ctx_len {
-                        let w = scores[c_i];
-                        let v_off = c_i * kv_dim + kvh * hd;
-                        weighted_accum_bf16_f32_zen5(ov, &ctx_v[v_off..v_off + hd], w);
-                    }
-                    for b_j in 0..active_blk {
-                        let w = scores[ctx_len + b_j];
-                        let v_off = b_j * kv_dim + kvh * hd;
-                        for d in 0..hd {
-                            ov[d] = w.mul_add(v_blk_ref[v_off + d], ov[d]);
-                        }
-                    }
-                }
-            });
+            // Causal intra-block GQA 8:1 attention: zero-alloc KV-shared (kvh, bi_pair) loop
+            dflash2_gqa_kv_shared_causal(
+                &self.scr_q[..bs * h],
+                &self.scr_k[..bs * kv_dim],
+                &self.scr_v[..bs * kv_dim],
+                &self.kv.k_bf16[l_idx],
+                &self.kv.v_bf16[l_idx],
+                ctx_len,
+                bs,
+                n_q,
+                n_kv,
+                hd,
+                scale,
+                &mut self.scr_attn_out[..bs * h],
+                pool,
+            );
 
             for i in 0..bs {
                 quantize_activations_even_odd_w4a8(
@@ -755,8 +1175,14 @@ impl DFlash2Drafter {
                     &mut self.scr_qx_h[i * h_blks..(i + 1) * h_blks],
                 );
             }
-            q4_0_batched_gemm(
+            let o_rocm = match (rocm_ctx, self.rocm_cache.as_mut()) {
+                (Some(c), Some(rc)) => Some((c, &mut rc.arena, &rc.layer_views[l_idx].o_proj)),
+                _ => None,
+            };
+            q4_gemm_rocm_or_cpu(
+                o_rocm,
                 &layer.o_proj,
+                &self.scr_attn_out[..bs * h],
                 &self.scr_qx_h[..bs * h_blks],
                 bs,
                 &mut self.scr_sub,
@@ -808,8 +1234,14 @@ impl DFlash2Drafter {
                     &mut self.scr_qx_h[i * h_blks..(i + 1) * h_blks],
                 );
             }
-            q4_0_batched_gemm(
+            let gu_rocm = match (rocm_ctx, self.rocm_cache.as_mut()) {
+                (Some(c), Some(rc)) => Some((c, &mut rc.arena, &rc.layer_views[l_idx].gate_up_proj)),
+                _ => None,
+            };
+            q4_gemm_rocm_or_cpu(
+                gu_rocm,
                 &layer.gate_up_proj,
+                &self.scr_pre[..bs * h],
                 &self.scr_qx_h[..bs * h_blks],
                 bs,
                 &mut self.scr_gu,
@@ -824,8 +1256,14 @@ impl DFlash2Drafter {
                     &mut self.scr_qx_i[i * i_blks..(i + 1) * i_blks],
                 );
             }
-            q4_0_batched_gemm(
+            let dn_rocm = match (rocm_ctx, self.rocm_cache.as_mut()) {
+                (Some(c), Some(rc)) => Some((c, &mut rc.arena, &rc.layer_views[l_idx].down_proj)),
+                _ => None,
+            };
+            q4_gemm_rocm_or_cpu(
+                dn_rocm,
                 &layer.down_proj,
+                &self.scr_act[..bs * inter],
                 &self.scr_qx_i[..bs * i_blks],
                 bs,
                 &mut self.scr_sub,
@@ -858,25 +1296,54 @@ impl DFlash2Drafter {
             quantize_activations_even_odd_w4a8(dst, &mut self.scr_qx_h[p * h_blks..(p + 1) * h_blks]);
         }
 
-        // 4. Fused Q4 target lm_head Top-K (7 positions x 16 candidates, zero full-logit DRAM write)
+        // 4. Fused target lm_head Top-K (`CompactQ4` or GGUF `Q8_0`, zero full-logit DRAM write)
         let nt = pool.num_threads().max(1);
         let worker_need = nt * n_draft * top_k;
         if self.scr_lm_worker.len() < worker_need {
             self.scr_lm_worker
                 .resize(worker_need, (usize::MAX, f32::NEG_INFINITY));
         }
-        q4_0_lm_head_topk_par(
-            lm_head_q4,
-            0,
-            &self.scr_qx_h[..n_draft * h_blks],
-            n_draft,
-            top_k,
-            None,
-            pool,
-            &mut self.scr_lm_worker[..worker_need],
-            &mut self.scr_lm_merged[..n_draft * top_k],
-            &mut self.scr_lm_counts[..n_draft],
-        );
+        match lm_head {
+            DraftLmHead::Q4(lm_head_q4) => {
+                q4_0_lm_head_topk_par(
+                    lm_head_q4,
+                    0,
+                    &self.scr_qx_h[..n_draft * h_blks],
+                    n_draft,
+                    top_k,
+                    None,
+                    pool,
+                    &mut self.scr_lm_worker[..worker_need],
+                    &mut self.scr_lm_merged[..n_draft * top_k],
+                    &mut self.scr_lm_counts[..n_draft],
+                );
+            }
+            DraftLmHead::GgufQ8_0 { raw, rows, cols } => {
+                let q8_nblk = h / GGML_QK8_0;
+                let mut qx_q8 = vec![QuantActBlockQ8_32::default(); n_draft * q8_nblk];
+                quantize_activations_q8_32_par(
+                    &self.scr_normed[..n_draft * h],
+                    n_draft,
+                    h,
+                    &mut qx_q8,
+                    pool,
+                );
+                ggml_q8_0_lm_head_topk_par(
+                    raw,
+                    rows,
+                    cols,
+                    0,
+                    &qx_q8,
+                    n_draft,
+                    top_k,
+                    None,
+                    pool,
+                    &mut self.scr_lm_worker[..worker_need],
+                    &mut self.scr_lm_merged[..n_draft * top_k],
+                    &mut self.scr_lm_counts[..n_draft],
+                );
+            }
+        }
 
         // 5. CandidateSelector hidden_projection + greedy sequential path selection (`pair_scale = 0.5`)
         q4_0_batched_gemm(
@@ -895,7 +1362,7 @@ impl DFlash2Drafter {
             .tensor_bytes(&self.succ_cb_key)
             .ok_or("缺少 successor_codebook")?;
 
-        Ok(greedy_select_path(
+        Ok(greedy_select_path_with_confidence(
             anchor_tok,
             n_draft,
             top_k,
@@ -908,6 +1375,11 @@ impl DFlash2Drafter {
             DFLASH2_PAIR_SCALE,
         ))
     }
+}
+
+#[inline]
+fn align_up_256(v: usize) -> usize {
+    (v + 255) & !255
 }
 
 #[inline]
@@ -935,7 +1407,7 @@ fn dot_bf16_gated(pred_row: &[u8], h_gate: &[f32], succ_row: &[u8], rank: usize)
 }
 
 #[allow(clippy::too_many_arguments)]
-fn greedy_select_path(
+fn greedy_select_path_with_confidence(
     anchor_tok: u32,
     n_draft: usize,
     top_k: usize,
@@ -946,12 +1418,13 @@ fn greedy_select_path(
     pred_cb: &[u8],
     succ_cb: &[u8],
     pair_scale: f32,
-) -> Vec<u32> {
+) -> Vec<(u32, f32)> {
     let row_bytes = rank * 2;
     let mut out = Vec::with_capacity(n_draft);
     let mut prev_tok = anchor_tok as usize;
+    let mut scores = [0.0f32; 64];
     for p in 0..n_draft {
-        let cnt = counts[p].min(top_k);
+        let cnt = counts[p].min(top_k).min(scores.len());
         if cnt == 0 {
             return Vec::new();
         }
@@ -974,16 +1447,45 @@ fn greedy_select_path(
                 0.0
             };
             let sc = unary + pair;
+            scores[j] = sc;
             if sc > best_s {
                 best_s = sc;
                 best_j = j;
             }
         }
+        let mut denom = 0.0f32;
+        for &sc in &scores[..cnt] {
+            denom += (sc - best_s).exp();
+        }
+        let prob = (1.0f32 / denom.max(1e-12)).clamp(0.0, 1.0);
         let chosen = candidates[p * top_k + best_j].0;
-        out.push(chosen as u32);
+        out.push((chosen as u32, prob));
         prev_tok = chosen;
     }
     out
+}
+
+#[allow(dead_code)]
+#[allow(clippy::too_many_arguments)]
+fn greedy_select_path(
+    anchor_tok: u32,
+    n_draft: usize,
+    top_k: usize,
+    rank: usize,
+    candidates: &[(usize, f32)],
+    counts: &[usize],
+    h_gate_all: &[f32],
+    pred_cb: &[u8],
+    succ_cb: &[u8],
+    pair_scale: f32,
+) -> Vec<u32> {
+    greedy_select_path_with_confidence(
+        anchor_tok, n_draft, top_k, rank, candidates, counts, h_gate_all, pred_cb, succ_cb,
+        pair_scale,
+    )
+    .into_iter()
+    .map(|(t, _)| t)
+    .collect()
 }
 
 #[cfg(test)]
@@ -1109,5 +1611,173 @@ mod tests {
             .expect("propose_block");
         assert_eq!(draft.len(), 7);
         assert!(draft.iter().all(|&t| (t as usize) < 128));
+    }
+
+    #[test]
+    fn test_dflash2_adaptive_confidence_truncation_prose_vs_code() {
+        // High-confidence code sequence keeps all 7 draft tokens
+        let code_scored: Vec<(u32, f32)> = (0..7).map(|i| (i + 1, 0.92)).collect();
+        let code_out = truncate_by_cumulative_confidence(&code_scored, 1, 7, 0.28);
+        assert_eq!(code_out.len(), 7);
+
+        // High-entropy prose sequence truncates early (keeps 2 tokens; 3rd drops cum_p below 0.28)
+        let prose_scored = vec![
+            (10, 0.65),
+            (11, 0.55), // cum = 0.3575 >= 0.28 -> keep
+            (12, 0.50), // cum = 0.1788 < 0.28 -> stop
+            (13, 0.50),
+            (14, 0.50),
+            (15, 0.50),
+            (16, 0.50),
+        ];
+        let prose_out = truncate_by_cumulative_confidence(&prose_scored, 1, 7, 0.28);
+        assert_eq!(prose_out, vec![10, 11]);
+
+        // Disabled threshold (<=0.0) keeps full max_k
+        assert_eq!(truncate_by_cumulative_confidence(&prose_scored, 1, 5, 0.0).len(), 5);
+    }
+
+    #[test]
+    fn test_dflash2_rocm_vram_projection_parity() {
+        let hsaco = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../kernels/gfx1150_qwen4.hsaco");
+        if !hsaco.exists() {
+            return;
+        }
+        let Ok(mut ctx) = RocmDriverContext::try_initialize(0) else {
+            return;
+        };
+        if ctx.load_hsaco_kernels(&hsaco).is_err() || !ctx.is_wmma_prefill_ready() {
+            return;
+        }
+        let pool = Zen5SpinPool::new(4, false);
+        let rows = 256usize;
+        let cols = 512usize;
+        let batch = 8usize;
+        let w_bf16: Vec<u8> = (0..rows * cols)
+            .flat_map(|i| f32_to_bf16(((i * 17 + 3) % 97) as f32 * 0.004 - 0.19).to_le_bytes())
+            .collect();
+        let mat = CompactQ4Matrix::from_bf16_le_bytes_par(&w_bf16, rows, cols, &pool);
+        let x: Vec<f32> = (0..batch * cols)
+            .map(|i| (((i * 29 + 5) % 89) as f32 - 44.0) * 0.015)
+            .collect();
+        let nblk = cols / 64;
+        let mut qx = vec![QuantActBlock64::default(); batch * nblk];
+        for t in 0..batch {
+            quantize_activations_even_odd_w4a8(&x[t * cols..(t + 1) * cols], &mut qx[t * nblk..(t + 1) * nblk]);
+        }
+        let mut y_cpu = vec![0.0f32; batch * rows];
+        let mut y_gpu = vec![0.0f32; batch * rows];
+        q4_0_batched_gemm(&mat, &qx, batch, &mut y_cpu, &pool);
+
+        let view = ctx.upload_vram_view(&mat.panel_data).expect("upload DFlash2 panel");
+        let mut arena = ctx.alloc_prefill_arena(64, cols, 1024 * 1024).expect("alloc DFlash2 arena");
+        q4_gemm_rocm_or_cpu(Some((&ctx, &mut arena, &view)), &mat, &x, &qx, batch, &mut y_gpu, &pool);
+
+        let mut dot = 0.0f64;
+        let mut na = 0.0f64;
+        let mut nb = 0.0f64;
+        for (&a, &b) in y_cpu.iter().zip(y_gpu.iter()) {
+            dot += (a as f64) * (b as f64);
+            na += (a as f64) * (a as f64);
+            nb += (b as f64) * (b as f64);
+        }
+        let cos = dot / (na.sqrt() * nb.sqrt()).max(1e-12);
+        eprintln!("DFlash2 Q4 WMMA parity (rows={rows}, cols={cols}, B={batch}): cosine={cos:.6}");
+        assert!(cos >= 0.9995, "DFlash2 GPU parity too low: {cos}");
+    }
+
+    #[test]
+    fn test_dflash2_gqa_kv_shared_matches_scalar_ref() {
+        let pool = Zen5SpinPool::new(4, false);
+        let n_q = 16usize;
+        let n_kv = 2usize;
+        let hd = 128usize;
+        let gqa = n_q / n_kv;
+        let h = n_q * hd;
+        let kv_dim = n_kv * hd;
+        let ctx_len = 96usize;
+        let bs = 8usize;
+        let scale = 1.0f32 / (hd as f32).sqrt();
+
+        let q: Vec<f32> = (0..bs * h).map(|i| (((i * 13 + 7) % 83) as f32 - 41.0) * 0.02).collect();
+        let kb: Vec<f32> = (0..bs * kv_dim).map(|i| (((i * 11 + 3) % 79) as f32 - 39.0) * 0.02).collect();
+        let vb: Vec<f32> = (0..bs * kv_dim).map(|i| (((i * 7 + 5) % 71) as f32 - 35.0) * 0.02).collect();
+        let ck: Vec<u16> = (0..ctx_len * kv_dim).map(|i| f32_to_bf16((((i * 17 + 1) % 67) as f32 - 33.0) * 0.02)).collect();
+        let cv: Vec<u16> = (0..ctx_len * kv_dim).map(|i| f32_to_bf16((((i * 19 + 2) % 61) as f32 - 30.0) * 0.02)).collect();
+
+        let mut out_fast = vec![0.0f32; bs * h];
+        dflash2_gqa_kv_shared_causal(&q, &kb, &vb, &ck, &cv, ctx_len, bs, n_q, n_kv, hd, scale, &mut out_fast, &pool);
+
+        let mut max_err = 0.0f32;
+        for bi in 0..bs {
+            let active_kv = ctx_len + bi + 1;
+            let mut sc = vec![0.0f32; active_kv];
+            for qh in 0..n_q {
+                let kvh = qh / gqa;
+                let qv = &q[bi * h + qh * hd..bi * h + (qh + 1) * hd];
+                for c in 0..ctx_len {
+                    let mut dot = 0.0f32;
+                    for d in 0..hd {
+                        dot = qv[d].mul_add(bf16_to_f32(ck[c * kv_dim + kvh * hd + d]), dot);
+                    }
+                    sc[c] = dot * scale;
+                }
+                for j in 0..=bi {
+                    let mut dot = 0.0f32;
+                    for d in 0..hd {
+                        dot = qv[d].mul_add(kb[j * kv_dim + kvh * hd + d], dot);
+                    }
+                    sc[ctx_len + j] = dot * scale;
+                }
+                let mx = sc.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+                let mut sum = 0.0f32;
+                for v in &mut sc {
+                    *v = (*v - mx).exp();
+                    sum += *v;
+                }
+                for v in &mut sc {
+                    *v /= sum;
+                }
+                for d in 0..hd {
+                    let mut acc = 0.0f32;
+                    for c in 0..ctx_len {
+                        acc = sc[c].mul_add(bf16_to_f32(cv[c * kv_dim + kvh * hd + d]), acc);
+                    }
+                    for j in 0..=bi {
+                        acc = sc[ctx_len + j].mul_add(vb[j * kv_dim + kvh * hd + d], acc);
+                    }
+                    max_err = max_err.max((acc - out_fast[bi * h + qh * hd + d]).abs());
+                }
+            }
+        }
+        assert!(max_err < 1e-4, "DFlash2 KV-shared GQA err={max_err}");
+    }
+
+    #[test]
+    fn test_dflash2_causal_prefix_bit_exact() {
+        let dir = Path::new(r"D:\projects\TriForge\models\Qwen4-35B-A3B-DFlash2");
+        if !dir.join("model.safetensors").is_file() {
+            return;
+        }
+        let pool = Zen5SpinPool::new(4, false);
+        let mut df2 = DFlash2Drafter::load_from_dir(dir, &pool).expect("load DFlash2");
+        let h = df2.cfg.hidden_size;
+        let fake_emb: Vec<u8> = (0..(df2.cfg.mask_token_id as usize + 2) * h)
+            .flat_map(|i| f32_to_bf16(((i % 97) as f32 - 48.0) * 0.005).to_le_bytes())
+            .collect();
+        let lm_bf16: Vec<u8> = (0..128 * h)
+            .flat_map(|i| f32_to_bf16(((i as f32) * 0.013).cos() * 0.05).to_le_bytes())
+            .collect();
+        let lm_q4 = CompactQ4Matrix::from_bf16_le_bytes_par(&lm_bf16, 128, h, &pool);
+        let full = df2
+            .propose_block_adaptive(10, 0, &fake_emb, lm_q4.as_view(), &pool, 1, 7, 0.0, None)
+            .expect("full block");
+        let short = df2
+            .propose_block_adaptive(10, 0, &fake_emb, lm_q4.as_view(), &pool, 1, 4, 0.0, None)
+            .expect("short block");
+        assert_eq!(full.len(), 7);
+        assert_eq!(short.len(), 4);
+        assert_eq!(&full[..4], &short[..4]);
     }
 }

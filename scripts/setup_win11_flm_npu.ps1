@@ -3,10 +3,10 @@
   TriForge · Windows 11 + AMD Ryzen AI 9 H 365 (XDNA 2 NPU) FastFlowLM (Q4NX) 旁路环境核验与模型预拉取脚本。
   1. 检查 AMD NPU 驱动是否满足 >= 32.0.203.311
   2. 检查 / 指引静默安装 FastFlowLM (flm.exe)
-  3. 预拉取可与 35B 主引擎同时驻留在 32GB 统一内存中的轻量 Q4NX 旁路模型 (默认 qwen3.5:4b 或 lfm3:1.7b)
+  3. 预拉取可与 35B 主引擎同时驻留在 32GB 统一内存中的轻量 Q4NX 旁路模型 (默认 lfm3:1.7b 或 qwen3.5:0.8b)
 #>
 param(
-    [string]$NpuModelTag = "qwen3.5:4b",
+    [string]$NpuModelTag = "lfm3:1.7b",
     [switch]$UseModelScope,
     [switch]$CheckOnly
 )
@@ -66,4 +66,4 @@ if ($UseModelScope) { $pullArgs += "--modelscope" }
 Write-Host "`nNPU 旁路准备完毕。现在可通过 TriForge 一键启动后台服务与可视化管理控制台:" -ForegroundColor Green
 Write-Host "  .\target\release\triforge.exe server start --port 8000 --ui" -ForegroundColor Cyan
 Write-Host "启动后可在 Web 控制台顶部点击『加载 NPU』，或通过 CLI 加载:" -ForegroundColor Green
-Write-Host "  .\target\release\triforge.exe model load qwen3.5-4b-npu  # 或 triforge npu load" -ForegroundColor Cyan
+Write-Host "  .\target\release\triforge.exe model load lfm3-1.7b-npu  # 或 triforge npu load" -ForegroundColor Cyan

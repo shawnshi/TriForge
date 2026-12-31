@@ -106,6 +106,10 @@ pub struct RocmDriverContext {
     pub fn_gdn_step: Option<HipFunction>,
     pub fn_nf4_wmma_prefill: Option<HipFunction>,
     pub fn_q4_dense_wmma_prefill: Option<HipFunction>,
+    pub fn_gguf_q8_0_wmma_prefill: Option<HipFunction>,
+    pub fn_gguf_q4_k_wmma_prefill: Option<HipFunction>,
+    pub fn_gguf_q5_k_wmma_prefill: Option<HipFunction>,
+    pub fn_gguf_q6_k_wmma_prefill: Option<HipFunction>,
     hip_host_malloc: FnHipHostMalloc,
     hip_host_free: FnHipHostFree,
     hip_malloc: FnHipMalloc,
@@ -324,6 +328,10 @@ impl RocmDriverContext {
                 fn_gdn_step: None,
                 fn_nf4_wmma_prefill: None,
                 fn_q4_dense_wmma_prefill: None,
+                fn_gguf_q8_0_wmma_prefill: None,
+                fn_gguf_q4_k_wmma_prefill: None,
+                fn_gguf_q5_k_wmma_prefill: None,
+                fn_gguf_q6_k_wmma_prefill: None,
                 hip_host_malloc,
                 hip_host_free,
                 hip_malloc,
@@ -422,12 +430,64 @@ impl RocmDriverContext {
             {
                 self.fn_q4_dense_wmma_prefill = Some(f_q4_wmma);
             }
+
+            let mut f_gguf_q8_0_wmma: HipFunction = ptr::null_mut();
+            if (self.hip_module_get_function)(
+                &mut f_gguf_q8_0_wmma,
+                module,
+                b"qwen4_gguf_q8_0_wmma_prefill_gfx1150\0".as_ptr() as *const c_char,
+            ) == HIP_SUCCESS
+            {
+                self.fn_gguf_q8_0_wmma_prefill = Some(f_gguf_q8_0_wmma);
+            }
+
+            let mut f_gguf_q4_k_wmma: HipFunction = ptr::null_mut();
+            if (self.hip_module_get_function)(
+                &mut f_gguf_q4_k_wmma,
+                module,
+                b"qwen4_gguf_q4_k_wmma_prefill_gfx1150\0".as_ptr() as *const c_char,
+            ) == HIP_SUCCESS
+            {
+                self.fn_gguf_q4_k_wmma_prefill = Some(f_gguf_q4_k_wmma);
+            }
+
+            let mut f_gguf_q5_k_wmma: HipFunction = ptr::null_mut();
+            if (self.hip_module_get_function)(
+                &mut f_gguf_q5_k_wmma,
+                module,
+                b"qwen4_gguf_q5_k_wmma_prefill_gfx1150\0".as_ptr() as *const c_char,
+            ) == HIP_SUCCESS
+            {
+                self.fn_gguf_q5_k_wmma_prefill = Some(f_gguf_q5_k_wmma);
+            }
+
+            let mut f_gguf_q6_k_wmma: HipFunction = ptr::null_mut();
+            if (self.hip_module_get_function)(
+                &mut f_gguf_q6_k_wmma,
+                module,
+                b"qwen4_gguf_q6_k_wmma_prefill_gfx1150\0".as_ptr() as *const c_char,
+            ) == HIP_SUCCESS
+            {
+                self.fn_gguf_q6_k_wmma_prefill = Some(f_gguf_q6_k_wmma);
+            }
         }
         Ok(())
     }
 
     pub fn is_wmma_prefill_ready(&self) -> bool {
         self.fn_nf4_wmma_prefill.is_some() && self.fn_q4_dense_wmma_prefill.is_some()
+    }
+
+    pub fn is_gguf_wmma_prefill_ready(&self) -> bool {
+        self.fn_gguf_q8_0_wmma_prefill.is_some()
+            || self.fn_gguf_q4_k_wmma_prefill.is_some()
+            || self.fn_gguf_q5_k_wmma_prefill.is_some()
+            || self.fn_gguf_q6_k_wmma_prefill.is_some()
+    }
+
+    #[inline]
+    pub fn stream(&self) -> HipStream {
+        self.stream
     }
 
     /// 零拷贝注册既有主机内存页（自动 4 KiB 页对齐）并返回 RAII 视图与精确设备偏移指针
@@ -496,16 +556,18 @@ impl RocmDriverContext {
         max_in_cols: usize,
         y_arena_bytes: usize,
     ) -> Result<RocmPrefillArena, String> {
+        const EXPERT_W_CAP: usize = 4 * 1024 * 1024;
         let b = max_batch.max(32);
         let x_i8_cap = align_up(b * max_in_cols, 256);
-        let x_sc_cap = align_up(b * ((max_in_cols / 64) + 1) * 4, 256);
+        let x_sc_cap = align_up(b * ((max_in_cols / 32) + 1) * 4, 256);
         let y_cap = align_up(y_arena_bytes.max(4 * 1024 * 1024), 256);
 
         let x_i8_off = 0usize;
         let x_sc_off = x_i8_off + x_i8_cap;
         let host_x_bytes = x_sc_off + x_sc_cap;
         let y_off = host_x_bytes;
-        let total = y_off + y_cap;
+        let expert_w_off = y_off + y_cap;
+        let total = expert_w_off + EXPERT_W_CAP;
 
         let mut dev_vram: *mut c_void = ptr::null_mut();
         let rc_vram = unsafe { (self.hip_malloc)(&mut dev_vram, total) };
@@ -528,6 +590,19 @@ impl RocmDriverContext {
                 };
             }
             if rc_h == HIP_SUCCESS && !host_ptr.is_null() {
+                let mut y_stage_ptr: *mut c_void = ptr::null_mut();
+                let rc_ys = unsafe {
+                    (self.hip_host_malloc)(
+                        &mut y_stage_ptr,
+                        y_cap,
+                        0, // hipHostMallocDefault: cacheable pinned host RAM for D2H staging
+                    )
+                };
+                let (ys_p, ys_c) = if rc_ys == HIP_SUCCESS && !y_stage_ptr.is_null() {
+                    (y_stage_ptr as *mut u8, y_cap)
+                } else {
+                    (ptr::null_mut(), 0usize)
+                };
                 return Ok(RocmPrefillArena {
                     host_base: host_ptr as *mut u8,
                     dev_base: dev_vram,
@@ -537,6 +612,10 @@ impl RocmDriverContext {
                     x_sc_cap,
                     y_off,
                     y_cap,
+                    expert_w_off,
+                    expert_w_cap: EXPERT_W_CAP,
+                    y_stage_ptr: ys_p,
+                    y_stage_cap: ys_c,
                     uses_vram: true,
                     hip_free: Some(self.hip_free),
                     hip_memcpy: self.hip_memcpy,
@@ -559,12 +638,109 @@ impl RocmDriverContext {
             x_sc_cap,
             y_off,
             y_cap,
+            expert_w_off,
+            expert_w_cap: EXPERT_W_CAP,
+            y_stage_ptr: ptr::null_mut(),
+            y_stage_cap: 0,
             uses_vram: false,
             hip_free: None,
             hip_memcpy: self.hip_memcpy,
             hip_memcpy_async: self.hip_memcpy_async,
             hip_host_free: self.hip_host_free,
         })
+    }
+
+    /// Parallelized activation staging helper (zero crate coupling via `par_for` callback).
+    pub fn stage_wmma_activations_with<F>(
+        &self,
+        arena: &mut RocmPrefillArena,
+        x_f32_batch: &[f32],
+        batch_size: usize,
+        in_cols: usize,
+        par_for: F,
+    ) -> Result<(), String>
+    where
+        F: FnOnce(usize, &(dyn Fn(usize, usize) + Sync)),
+    {
+        if batch_size < 32 {
+            return self.stage_wmma_activations(arena, x_f32_batch, batch_size, in_cols);
+        }
+        let nblk = in_cols / 64;
+        let xi_bytes = batch_size * in_cols;
+        let sc_floats = batch_size * nblk;
+        let sc_bytes = sc_floats * 4;
+        if xi_bytes > arena.x_i8_cap || sc_bytes > arena.x_sc_cap {
+            return Err("WMMA 激活尺寸超出 RocmPrefillArena 容量".into());
+        }
+        let x_src_addr = x_f32_batch.as_ptr() as usize;
+        let x_dst_addr = unsafe { arena.host_base.add(arena.x_i8_off) as usize };
+        let s_dst_addr = unsafe { arena.host_base.add(arena.x_sc_off) as usize };
+        let work = move |r0: usize, r1: usize| {
+            let n = r1 - r0;
+            if n == 0 {
+                return;
+            }
+            unsafe {
+                let xs = std::slice::from_raw_parts(
+                    (x_src_addr as *const f32).add(r0 * in_cols),
+                    n * in_cols,
+                );
+                let xd = std::slice::from_raw_parts_mut(
+                    (x_dst_addr as *mut i8).add(r0 * in_cols),
+                    n * in_cols,
+                );
+                let sd = std::slice::from_raw_parts_mut(
+                    (s_dst_addr as *mut f32).add(r0 * nblk),
+                    n * nblk,
+                );
+                quantize_batch_f32_to_i8_block64(xs, xd, sd);
+            }
+        };
+        par_for(batch_size, &work);
+        if arena.uses_vram {
+            unsafe {
+                let db = arena.dev_base as *mut u8;
+                let rc1 = if let Some(mcpy_a) = arena.hip_memcpy_async {
+                    mcpy_a(
+                        db.add(arena.x_i8_off) as *mut c_void,
+                        arena.host_base.add(arena.x_i8_off) as *const c_void,
+                        xi_bytes,
+                        HIP_MEMCPY_HOST_TO_DEVICE,
+                        self.stream,
+                    )
+                } else {
+                    (arena.hip_memcpy)(
+                        db.add(arena.x_i8_off) as *mut c_void,
+                        arena.host_base.add(arena.x_i8_off) as *const c_void,
+                        xi_bytes,
+                        HIP_MEMCPY_HOST_TO_DEVICE,
+                    )
+                };
+                if rc1 != HIP_SUCCESS {
+                    return Err(format!("hipMemcpyAsync(x_i8 H2D) 失败 (code={rc1})"));
+                }
+                let rc2 = if let Some(mcpy_a) = arena.hip_memcpy_async {
+                    mcpy_a(
+                        db.add(arena.x_sc_off) as *mut c_void,
+                        arena.host_base.add(arena.x_sc_off) as *const c_void,
+                        sc_bytes,
+                        HIP_MEMCPY_HOST_TO_DEVICE,
+                        self.stream,
+                    )
+                } else {
+                    (arena.hip_memcpy)(
+                        db.add(arena.x_sc_off) as *mut c_void,
+                        arena.host_base.add(arena.x_sc_off) as *const c_void,
+                        sc_bytes,
+                        HIP_MEMCPY_HOST_TO_DEVICE,
+                    )
+                };
+                if rc2 != HIP_SUCCESS {
+                    return Err(format!("hipMemcpyAsync(x_sc H2D) 失败 (code={rc2})"));
+                }
+            }
+        }
+        Ok(())
     }
 
     /// 将 `batch * in_cols` FP32 激活按 64 维分块量化为有符号 `i8` 并写入 `RocmPrefillArena`
@@ -587,6 +763,164 @@ impl RocmDriverContext {
             let x_dst = std::slice::from_raw_parts_mut(arena.host_base.add(arena.x_i8_off) as *mut i8, xi_bytes);
             let s_dst = std::slice::from_raw_parts_mut(arena.host_base.add(arena.x_sc_off) as *mut f32, sc_floats);
             quantize_batch_f32_to_i8_block64(&x_f32_batch[..xi_bytes], x_dst, s_dst);
+
+            if arena.uses_vram {
+                let db = arena.dev_base as *mut u8;
+                let rc1 = if let Some(mcpy_a) = arena.hip_memcpy_async {
+                    mcpy_a(
+                        db.add(arena.x_i8_off) as *mut c_void,
+                        arena.host_base.add(arena.x_i8_off) as *const c_void,
+                        xi_bytes,
+                        HIP_MEMCPY_HOST_TO_DEVICE,
+                        self.stream,
+                    )
+                } else {
+                    (arena.hip_memcpy)(
+                        db.add(arena.x_i8_off) as *mut c_void,
+                        arena.host_base.add(arena.x_i8_off) as *const c_void,
+                        xi_bytes,
+                        HIP_MEMCPY_HOST_TO_DEVICE,
+                    )
+                };
+                if rc1 != HIP_SUCCESS {
+                    return Err(format!("hipMemcpyAsync(x_i8 H2D) 失败 (code={rc1})"));
+                }
+                let rc2 = if let Some(mcpy_a) = arena.hip_memcpy_async {
+                    mcpy_a(
+                        db.add(arena.x_sc_off) as *mut c_void,
+                        arena.host_base.add(arena.x_sc_off) as *const c_void,
+                        sc_bytes,
+                        HIP_MEMCPY_HOST_TO_DEVICE,
+                        self.stream,
+                    )
+                } else {
+                    (arena.hip_memcpy)(
+                        db.add(arena.x_sc_off) as *mut c_void,
+                        arena.host_base.add(arena.x_sc_off) as *const c_void,
+                        sc_bytes,
+                        HIP_MEMCPY_HOST_TO_DEVICE,
+                    )
+                };
+                if rc2 != HIP_SUCCESS {
+                    return Err(format!("hipMemcpyAsync(x_sc H2D) 失败 (code={rc2})"));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Parallelized block-32 activation staging helper matching CPU `QuantActBlockQ8_32`.
+    pub fn stage_wmma_activations_q8_32_with<F>(
+        &self,
+        arena: &mut RocmPrefillArena,
+        x_f32_batch: &[f32],
+        batch_size: usize,
+        in_cols: usize,
+        par_for: F,
+    ) -> Result<(), String>
+    where
+        F: FnOnce(usize, &(dyn Fn(usize, usize) + Sync)),
+    {
+        if batch_size < 32 {
+            return self.stage_wmma_activations_q8_32(arena, x_f32_batch, batch_size, in_cols);
+        }
+        let nblk = in_cols / 32;
+        let xi_bytes = batch_size * in_cols;
+        let sc_floats = batch_size * nblk;
+        let sc_bytes = sc_floats * 4;
+        if xi_bytes > arena.x_i8_cap || sc_bytes > arena.x_sc_cap {
+            return Err("WMMA Q8_32 激活尺寸超出 RocmPrefillArena 容量".into());
+        }
+        let x_src_addr = x_f32_batch.as_ptr() as usize;
+        let x_dst_addr = unsafe { arena.host_base.add(arena.x_i8_off) as usize };
+        let s_dst_addr = unsafe { arena.host_base.add(arena.x_sc_off) as usize };
+        let work = move |r0: usize, r1: usize| {
+            let n = r1 - r0;
+            if n == 0 {
+                return;
+            }
+            unsafe {
+                let xs = std::slice::from_raw_parts(
+                    (x_src_addr as *const f32).add(r0 * in_cols),
+                    n * in_cols,
+                );
+                let xd = std::slice::from_raw_parts_mut(
+                    (x_dst_addr as *mut i8).add(r0 * in_cols),
+                    n * in_cols,
+                );
+                let sd = std::slice::from_raw_parts_mut(
+                    (s_dst_addr as *mut f32).add(r0 * nblk),
+                    n * nblk,
+                );
+                quantize_batch_f32_to_i8_block32(xs, xd, sd);
+            }
+        };
+        par_for(batch_size, &work);
+        if arena.uses_vram {
+            unsafe {
+                let db = arena.dev_base as *mut u8;
+                let rc1 = if let Some(mcpy_a) = arena.hip_memcpy_async {
+                    mcpy_a(
+                        db.add(arena.x_i8_off) as *mut c_void,
+                        arena.host_base.add(arena.x_i8_off) as *const c_void,
+                        xi_bytes,
+                        HIP_MEMCPY_HOST_TO_DEVICE,
+                        self.stream,
+                    )
+                } else {
+                    (arena.hip_memcpy)(
+                        db.add(arena.x_i8_off) as *mut c_void,
+                        arena.host_base.add(arena.x_i8_off) as *const c_void,
+                        xi_bytes,
+                        HIP_MEMCPY_HOST_TO_DEVICE,
+                    )
+                };
+                if rc1 != HIP_SUCCESS {
+                    return Err(format!("hipMemcpyAsync(x_i8 H2D) 失败 (code={rc1})"));
+                }
+                let rc2 = if let Some(mcpy_a) = arena.hip_memcpy_async {
+                    mcpy_a(
+                        db.add(arena.x_sc_off) as *mut c_void,
+                        arena.host_base.add(arena.x_sc_off) as *const c_void,
+                        sc_bytes,
+                        HIP_MEMCPY_HOST_TO_DEVICE,
+                        self.stream,
+                    )
+                } else {
+                    (arena.hip_memcpy)(
+                        db.add(arena.x_sc_off) as *mut c_void,
+                        arena.host_base.add(arena.x_sc_off) as *const c_void,
+                        sc_bytes,
+                        HIP_MEMCPY_HOST_TO_DEVICE,
+                    )
+                };
+                if rc2 != HIP_SUCCESS {
+                    return Err(format!("hipMemcpyAsync(x_sc H2D) 失败 (code={rc2})"));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Quantize `batch * in_cols` FP32 activations in 32-element blocks matching CPU `QuantActBlockQ8_32`.
+    pub fn stage_wmma_activations_q8_32(
+        &self,
+        arena: &mut RocmPrefillArena,
+        x_f32_batch: &[f32],
+        batch_size: usize,
+        in_cols: usize,
+    ) -> Result<(), String> {
+        let nblk = in_cols / 32;
+        let xi_bytes = batch_size * in_cols;
+        let sc_floats = batch_size * nblk;
+        let sc_bytes = sc_floats * 4;
+        if xi_bytes > arena.x_i8_cap || sc_bytes > arena.x_sc_cap {
+            return Err("WMMA Q8_32 激活尺寸超出 RocmPrefillArena 容量".into());
+        }
+        unsafe {
+            let x_dst = std::slice::from_raw_parts_mut(arena.host_base.add(arena.x_i8_off) as *mut i8, xi_bytes);
+            let s_dst = std::slice::from_raw_parts_mut(arena.host_base.add(arena.x_sc_off) as *mut f32, sc_floats);
+            quantize_batch_f32_to_i8_block32(&x_f32_batch[..xi_bytes], x_dst, s_dst);
 
             if arena.uses_vram {
                 let db = arena.dev_base as *mut u8;
@@ -764,6 +1098,270 @@ impl RocmDriverContext {
             return Err(format!("hipModuleLaunchKernel(q4_dense_wmma_prefill) 失败 (code={rc})"));
         }
         Ok(())
+    }
+
+    /// 异步发射 RDNA 3.5 原生 WMMA GGUF Q8_0 稠密 Prefill 内核（零拷贝直读 raw 34B/32-elem Q8_0）
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn launch_gguf_q8_0_wmma_prefill_async(
+        &self,
+        dev_q8_data: *mut c_void,
+        arena: &RocmPrefillArena,
+        y_slot_off: usize,
+        out_rows: u32,
+        in_cols: u32,
+        batch_size: u32,
+    ) -> Result<(), String> {
+        let func = self
+            .fn_gguf_q8_0_wmma_prefill
+            .ok_or("qwen4_gguf_q8_0_wmma_prefill_gfx1150 kernel 未加载")?;
+        let y_bytes = (batch_size as usize) * (out_rows as usize) * 4;
+        if y_slot_off + y_bytes > arena.y_cap {
+            return Err("GGUF Q8_0 WMMA 输出槽位超出 RocmPrefillArena 容量".into());
+        }
+        let mut p0 = dev_q8_data;
+        let mut p1 = (arena.dev_base as *mut u8).add(arena.x_i8_off) as *mut c_void;
+        let mut p2 = (arena.dev_base as *mut u8).add(arena.x_sc_off) as *mut c_void;
+        let mut p3 = (arena.dev_base as *mut u8).add(arena.y_off + y_slot_off) as *mut c_void;
+        let mut p4 = out_rows;
+        let mut p5 = in_cols;
+        let mut p6 = batch_size;
+
+        let mut params: [*mut c_void; 7] = [
+            (&mut p0 as *mut *mut c_void) as *mut c_void,
+            (&mut p1 as *mut *mut c_void) as *mut c_void,
+            (&mut p2 as *mut *mut c_void) as *mut c_void,
+            (&mut p3 as *mut *mut c_void) as *mut c_void,
+            (&mut p4 as *mut u32) as *mut c_void,
+            (&mut p5 as *mut u32) as *mut c_void,
+            (&mut p6 as *mut u32) as *mut c_void,
+        ];
+        let grid_x = (out_rows + 63) / 64;
+        let grid_y = (batch_size + 63) / 64;
+        let rc = (self.hip_launch_kernel)(
+            func,
+            grid_x,
+            grid_y,
+            1,
+            128,
+            1,
+            1,
+            0,
+            self.stream,
+            params.as_mut_ptr(),
+            ptr::null_mut(),
+        );
+        if rc != HIP_SUCCESS {
+            return Err(format!("hipModuleLaunchKernel(gguf_q8_0_wmma_prefill) 失败 (code={rc})"));
+        }
+        Ok(())
+    }
+
+    /// 异步发射 RDNA 3.5 原生 WMMA GGUF Q4_K 稠密 Prefill 内核（零拷贝直读 raw 144B/256-elem Q4_K）
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn launch_gguf_q4_k_wmma_prefill_async(
+        &self,
+        dev_q4k_data: *mut c_void,
+        arena: &RocmPrefillArena,
+        y_slot_off: usize,
+        out_rows: u32,
+        in_cols: u32,
+        batch_size: u32,
+    ) -> Result<(), String> {
+        let func = self
+            .fn_gguf_q4_k_wmma_prefill
+            .ok_or("qwen4_gguf_q4_k_wmma_prefill_gfx1150 kernel 未加载")?;
+        let y_bytes = (batch_size as usize) * (out_rows as usize) * 4;
+        if y_slot_off + y_bytes > arena.y_cap {
+            return Err("GGUF Q4_K WMMA 输出槽位超出 RocmPrefillArena 容量".into());
+        }
+        let mut p0 = dev_q4k_data;
+        let mut p1 = (arena.dev_base as *mut u8).add(arena.x_i8_off) as *mut c_void;
+        let mut p2 = (arena.dev_base as *mut u8).add(arena.x_sc_off) as *mut c_void;
+        let mut p3 = (arena.dev_base as *mut u8).add(arena.y_off + y_slot_off) as *mut c_void;
+        let mut p4 = out_rows;
+        let mut p5 = in_cols;
+        let mut p6 = batch_size;
+
+        let mut params: [*mut c_void; 7] = [
+            (&mut p0 as *mut *mut c_void) as *mut c_void,
+            (&mut p1 as *mut *mut c_void) as *mut c_void,
+            (&mut p2 as *mut *mut c_void) as *mut c_void,
+            (&mut p3 as *mut *mut c_void) as *mut c_void,
+            (&mut p4 as *mut u32) as *mut c_void,
+            (&mut p5 as *mut u32) as *mut c_void,
+            (&mut p6 as *mut u32) as *mut c_void,
+        ];
+        let grid_x = (out_rows + 63) / 64;
+        let grid_y = (batch_size + 63) / 64;
+        let rc = (self.hip_launch_kernel)(
+            func,
+            grid_x,
+            grid_y,
+            1,
+            128,
+            1,
+            1,
+            0,
+            self.stream,
+            params.as_mut_ptr(),
+            ptr::null_mut(),
+        );
+        if rc != HIP_SUCCESS {
+            return Err(format!("hipModuleLaunchKernel(gguf_q4_k_wmma_prefill) 失败 (code={rc})"));
+        }
+        Ok(())
+    }
+
+    /// 异步发射 RDNA 3.5 原生 WMMA GGUF Q5_K 稠密 Prefill 内核（零拷贝直读 raw 176B/256-elem Q5_K）
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn launch_gguf_q5_k_wmma_prefill_async(
+        &self,
+        dev_q5k_data: *mut c_void,
+        arena: &RocmPrefillArena,
+        y_slot_off: usize,
+        out_rows: u32,
+        in_cols: u32,
+        batch_size: u32,
+    ) -> Result<(), String> {
+        let func = self
+            .fn_gguf_q5_k_wmma_prefill
+            .ok_or("qwen4_gguf_q5_k_wmma_prefill_gfx1150 kernel 未加载")?;
+        let y_bytes = (batch_size as usize) * (out_rows as usize) * 4;
+        if y_slot_off + y_bytes > arena.y_cap {
+            return Err("GGUF Q5_K WMMA 输出槽位超出 RocmPrefillArena 容量".into());
+        }
+        let mut p0 = dev_q5k_data;
+        let mut p1 = (arena.dev_base as *mut u8).add(arena.x_i8_off) as *mut c_void;
+        let mut p2 = (arena.dev_base as *mut u8).add(arena.x_sc_off) as *mut c_void;
+        let mut p3 = (arena.dev_base as *mut u8).add(arena.y_off + y_slot_off) as *mut c_void;
+        let mut p4 = out_rows;
+        let mut p5 = in_cols;
+        let mut p6 = batch_size;
+
+        let mut params: [*mut c_void; 7] = [
+            (&mut p0 as *mut *mut c_void) as *mut c_void,
+            (&mut p1 as *mut *mut c_void) as *mut c_void,
+            (&mut p2 as *mut *mut c_void) as *mut c_void,
+            (&mut p3 as *mut *mut c_void) as *mut c_void,
+            (&mut p4 as *mut u32) as *mut c_void,
+            (&mut p5 as *mut u32) as *mut c_void,
+            (&mut p6 as *mut u32) as *mut c_void,
+        ];
+        let grid_x = (out_rows + 63) / 64;
+        let grid_y = (batch_size + 63) / 64;
+        let rc = (self.hip_launch_kernel)(
+            func,
+            grid_x,
+            grid_y,
+            1,
+            128,
+            1,
+            1,
+            0,
+            self.stream,
+            params.as_mut_ptr(),
+            ptr::null_mut(),
+        );
+        if rc != HIP_SUCCESS {
+            return Err(format!("hipModuleLaunchKernel(gguf_q5_k_wmma_prefill) 失败 (code={rc})"));
+        }
+        Ok(())
+    }
+
+    /// 异步发射 RDNA 3.5 原生 WMMA GGUF Q6_K 稠密 Prefill 内核（零拷贝直读 raw 210B/256-elem Q6_K）
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn launch_gguf_q6_k_wmma_prefill_async(
+        &self,
+        dev_q6k_data: *mut c_void,
+        arena: &RocmPrefillArena,
+        y_slot_off: usize,
+        out_rows: u32,
+        in_cols: u32,
+        batch_size: u32,
+    ) -> Result<(), String> {
+        let func = self
+            .fn_gguf_q6_k_wmma_prefill
+            .ok_or("qwen4_gguf_q6_k_wmma_prefill_gfx1150 kernel 未加载")?;
+        let y_bytes = (batch_size as usize) * (out_rows as usize) * 4;
+        if y_slot_off + y_bytes > arena.y_cap {
+            return Err("GGUF Q6_K WMMA 输出槽位超出 RocmPrefillArena 容量".into());
+        }
+        let mut p0 = dev_q6k_data;
+        let mut p1 = (arena.dev_base as *mut u8).add(arena.x_i8_off) as *mut c_void;
+        let mut p2 = (arena.dev_base as *mut u8).add(arena.x_sc_off) as *mut c_void;
+        let mut p3 = (arena.dev_base as *mut u8).add(arena.y_off + y_slot_off) as *mut c_void;
+        let mut p4 = out_rows;
+        let mut p5 = in_cols;
+        let mut p6 = batch_size;
+
+        let mut params: [*mut c_void; 7] = [
+            (&mut p0 as *mut *mut c_void) as *mut c_void,
+            (&mut p1 as *mut *mut c_void) as *mut c_void,
+            (&mut p2 as *mut *mut c_void) as *mut c_void,
+            (&mut p3 as *mut *mut c_void) as *mut c_void,
+            (&mut p4 as *mut u32) as *mut c_void,
+            (&mut p5 as *mut u32) as *mut c_void,
+            (&mut p6 as *mut u32) as *mut c_void,
+        ];
+        let grid_x = (out_rows + 63) / 64;
+        let grid_y = (batch_size + 63) / 64;
+        let rc = (self.hip_launch_kernel)(
+            func,
+            grid_x,
+            grid_y,
+            1,
+            128,
+            1,
+            1,
+            0,
+            self.stream,
+            params.as_mut_ptr(),
+            ptr::null_mut(),
+        );
+        if rc != HIP_SUCCESS {
+            return Err(format!("hipModuleLaunchKernel(gguf_q6_k_wmma_prefill) 失败 (code={rc})"));
+        }
+        Ok(())
+    }
+
+    /// Stage a raw expert weight slice into the reusable VRAM expert scratch slot inside `arena`.
+    pub fn upload_expert_weights_async(
+        &self,
+        arena: &RocmPrefillArena,
+        byte_off: usize,
+        bytes: &[u8],
+    ) -> Result<*mut c_void, String> {
+        let aligned_off = align_up(byte_off, 256);
+        if aligned_off + bytes.len() > arena.expert_w_cap {
+            return Err("expert weight exceeds RocmPrefillArena expert_w_cap".into());
+        }
+        unsafe {
+            let dst = (arena.dev_base as *mut u8).add(arena.expert_w_off + aligned_off) as *mut c_void;
+            if arena.uses_vram {
+                let rc = if let Some(mcpy_a) = arena.hip_memcpy_async {
+                    mcpy_a(
+                        dst,
+                        bytes.as_ptr() as *const c_void,
+                        bytes.len(),
+                        HIP_MEMCPY_HOST_TO_DEVICE,
+                        self.stream,
+                    )
+                } else {
+                    (arena.hip_memcpy)(
+                        dst,
+                        bytes.as_ptr() as *const c_void,
+                        bytes.len(),
+                        HIP_MEMCPY_HOST_TO_DEVICE,
+                    )
+                };
+                if rc != HIP_SUCCESS {
+                    return Err(format!("hipMemcpyAsync(expert_w H2D) 失败 (code={rc})"));
+                }
+            } else {
+                ptr::copy_nonoverlapping(bytes.as_ptr(), dst as *mut u8, bytes.len());
+            }
+            Ok(dst)
+        }
     }
 
     /// APU 统一内存零拷贝固定：将现有的 mmap / 对齐缓冲区直接注册进 Radeon 880M 页表，返回 GPU 可直访的设备虚拟地址
@@ -1635,6 +2233,10 @@ pub struct RocmPrefillArena {
     x_sc_cap: usize,
     y_off: usize,
     pub y_cap: usize,
+    expert_w_off: usize,
+    pub expert_w_cap: usize,
+    y_stage_ptr: *mut u8,
+    y_stage_cap: usize,
     pub uses_vram: bool,
     hip_free: Option<FnHipFree>,
     hip_memcpy: FnHipMemcpy,
@@ -1643,6 +2245,45 @@ pub struct RocmPrefillArena {
 }
 
 impl RocmPrefillArena {
+    /// Enqueue async D2H copy into pinned noncoherent host staging buffer when available.
+    pub fn read_y_slot_async(&self, stream: HipStream, y_slot_off: usize, len_f32: usize) -> Result<bool, String> {
+        let bytes = len_f32 * 4;
+        if y_slot_off + bytes > self.y_cap {
+            return Err("read_y_slot_async 越界".into());
+        }
+        if !self.uses_vram || self.y_stage_ptr.is_null() || y_slot_off + bytes > self.y_stage_cap {
+            return Ok(false);
+        }
+        let Some(mcpy_a) = self.hip_memcpy_async else {
+            return Ok(false);
+        };
+        unsafe {
+            let src = (self.dev_base as *mut u8).add(self.y_off + y_slot_off) as *const c_void;
+            let dst = self.y_stage_ptr.add(y_slot_off) as *mut c_void;
+            let rc = mcpy_a(dst, src, bytes, HIP_MEMCPY_DEVICE_TO_HOST, stream);
+            if rc != HIP_SUCCESS {
+                return Err(format!("hipMemcpyAsync(y_slot D2H) 失败 (code={rc})"));
+            }
+        }
+        Ok(true)
+    }
+
+    /// Copy finalized staged output from pinned noncoherent host buffer into `out`.
+    pub fn copy_y_slot_staged(&self, y_slot_off: usize, out: &mut [f32]) -> Result<(), String> {
+        let bytes = out.len() * 4;
+        if self.y_stage_ptr.is_null() || y_slot_off + bytes > self.y_stage_cap {
+            return self.read_y_slot(y_slot_off, out);
+        }
+        unsafe {
+            ptr::copy_nonoverlapping(
+                self.y_stage_ptr.add(y_slot_off) as *const f32,
+                out.as_mut_ptr(),
+                out.len(),
+            );
+        }
+        Ok(())
+    }
+
     /// 读取 `y_slot_off` 处 `len` 个 FP32 输出
     pub fn read_y_slot(&self, y_slot_off: usize, out: &mut [f32]) -> Result<(), String> {
         let bytes = out.len() * 4;
@@ -1688,6 +2329,12 @@ impl Drop for RocmPrefillArena {
                 }
             }
         }
+        if !self.y_stage_ptr.is_null() {
+            unsafe {
+                let _ = (self.hip_host_free)(self.y_stage_ptr as *mut c_void);
+            }
+            self.y_stage_ptr = ptr::null_mut();
+        }
         if !self.host_base.is_null() {
             unsafe {
                 let _ = (self.hip_host_free)(self.host_base as *mut c_void);
@@ -1698,7 +2345,7 @@ impl Drop for RocmPrefillArena {
 }
 
 #[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx512f,avx512bw,avx512vl")]
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512dq")]
 unsafe fn quantize_batch_f32_to_i8_block64_avx512(
     x_f32: &[f32],
     out_i8: &mut [i8],
@@ -1738,6 +2385,78 @@ unsafe fn quantize_batch_f32_to_i8_block64_avx512(
         } else {
             *out_scales.get_unchecked_mut(b) = 0.0;
             ptr::write_bytes(dp, 0, 64);
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512dq")]
+unsafe fn quantize_batch_f32_to_i8_block32_avx512(
+    x_f32: &[f32],
+    out_i8: &mut [i8],
+    out_scales: &mut [f32],
+) {
+    use std::arch::x86_64::*;
+    let abs_mask = _mm512_set1_epi32(0x7fff_ffff);
+    let vmin = _mm512_set1_ps(-127.0);
+    let vmax = _mm512_set1_ps(127.0);
+    let nblk = (x_f32.len() / 32).min(out_i8.len() / 32).min(out_scales.len());
+    for b in 0..nblk {
+        let sp = x_f32.as_ptr().add(b * 32);
+        let dp = out_i8.as_mut_ptr().add(b * 32);
+        let v0 = _mm512_loadu_ps(sp);
+        let v1 = _mm512_loadu_ps(sp.add(16));
+
+        let a0 = _mm512_castsi512_ps(_mm512_and_si512(_mm512_castps_si512(v0), abs_mask));
+        let a1 = _mm512_castsi512_ps(_mm512_and_si512(_mm512_castps_si512(v1), abs_mask));
+        let amax = _mm512_reduce_max_ps(_mm512_max_ps(a0, a1));
+        if amax < 1e-30 {
+            *out_scales.get_unchecked_mut(b) = 0.0;
+            ptr::write_bytes(dp, 0, 32);
+            continue;
+        }
+        *out_scales.get_unchecked_mut(b) = amax / 127.0;
+        let inv = _mm512_set1_ps(127.0 / amax);
+        let q0 = _mm512_cvtps_epi32(_mm512_min_ps(_mm512_max_ps(_mm512_mul_ps(v0, inv), vmin), vmax));
+        let q1 = _mm512_cvtps_epi32(_mm512_min_ps(_mm512_max_ps(_mm512_mul_ps(v1, inv), vmin), vmax));
+        _mm_storeu_si128(dp as *mut __m128i, _mm512_cvtepi32_epi8(q0));
+        _mm_storeu_si128(dp.add(16) as *mut __m128i, _mm512_cvtepi32_epi8(q1));
+    }
+}
+
+/// Quantize `batch * in_cols` FP32 activations in 32-element signed `i8` blocks matching CPU `QuantActBlockQ8_32`.
+pub fn quantize_batch_f32_to_i8_block32(x_f32: &[f32], out_i8: &mut [i8], out_scales: &mut [f32]) {
+    #[cfg(target_arch = "x86_64")]
+    if std::is_x86_feature_detected!("avx512f")
+        && std::is_x86_feature_detected!("avx512bw")
+        && std::is_x86_feature_detected!("avx512vl")
+    {
+        unsafe {
+            quantize_batch_f32_to_i8_block32_avx512(x_f32, out_i8, out_scales);
+        }
+        return;
+    }
+    for (blk_idx, (src, dst)) in x_f32
+        .chunks_exact(32)
+        .zip(out_i8.chunks_exact_mut(32))
+        .enumerate()
+    {
+        let mut amax = 0.0f32;
+        for &v in src {
+            let av = v.abs();
+            if av > amax {
+                amax = av;
+            }
+        }
+        if amax < 1e-30 {
+            out_scales[blk_idx] = 0.0;
+            dst.fill(0);
+            continue;
+        }
+        out_scales[blk_idx] = amax / 127.0;
+        let inv = 127.0 / amax;
+        for i in 0..32 {
+            dst[i] = (src[i] * inv).round_ties_even().clamp(-127.0, 127.0) as i8;
         }
     }
 }
@@ -1849,5 +2568,498 @@ mod tests {
         ctx.synchronize().expect("synchronize failed");
         drop(arena);
         drop(view);
+    }
+
+    fn test_f32_to_f16_bits(v: f32) -> u16 {
+        let bits = v.to_bits();
+        let sign = ((bits >> 16) & 0x8000) as u16;
+        let exp = ((bits >> 23) & 0xff) as i32 - 127 + 15;
+        let mant = bits & 0x007f_ffff;
+        if exp <= 0 {
+            if exp < -10 {
+                return sign;
+            }
+            let m = mant | 0x0080_0000;
+            return sign | (((m + (1 << (13 - exp))) >> (14 - exp)) as u16);
+        }
+        if exp >= 31 {
+            return sign | 0x7c00;
+        }
+        sign | ((exp as u16) << 10) | (((mant + 0x1000) >> 13) as u16)
+    }
+
+    fn test_f16_bits_to_f32(h: u16) -> f32 {
+        let sign = ((h & 0x8000) as u32) << 16;
+        let exp = ((h >> 10) & 0x1f) as u32;
+        let mant = (h & 0x03ff) as u32;
+        if exp == 0 {
+            if mant == 0 {
+                return f32::from_bits(sign);
+            }
+            let v = (mant as f32) * (1.0 / 16_777_216.0);
+            return if h & 0x8000 != 0 { -v } else { v };
+        }
+        if exp == 31 {
+            return f32::from_bits(sign | 0x7f80_0000 | (mant << 13));
+        }
+        f32::from_bits(sign | ((exp + 112) << 23) | (mant << 13))
+    }
+
+    fn test_cosine(a: &[f32], b: &[f32]) -> f64 {
+        let mut dot = 0.0f64;
+        let mut na = 0.0f64;
+        let mut nb = 0.0f64;
+        for (&x, &y) in a.iter().zip(b.iter()) {
+            dot += (x as f64) * (y as f64);
+            na += (x as f64) * (x as f64);
+            nb += (y as f64) * (y as f64);
+        }
+        dot / (na.sqrt() * nb.sqrt()).max(1e-12)
+    }
+
+    #[test]
+    fn test_rocm_gguf_q8_0_wmma_prefill_hardware_parity() {
+        let hsaco = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../kernels/gfx1150_qwen4.hsaco");
+        if !hsaco.exists() {
+            return;
+        }
+        let Ok(mut ctx) = RocmDriverContext::try_initialize(0) else {
+            return;
+        };
+        ctx.load_hsaco_kernels(&hsaco).expect("load_hsaco_kernels failed");
+        if ctx.fn_gguf_q8_0_wmma_prefill.is_none() {
+            return;
+        }
+
+        let out_rows = 70usize; // non-multiple of 64
+        let in_cols = 256usize;
+        let nblk = in_cols / 32;
+        let mut w_raw = Vec::with_capacity(out_rows * nblk * 34);
+        let mut w_ref = vec![0.0f32; out_rows * in_cols];
+        for r in 0..out_rows {
+            for b in 0..nblk {
+                let d_bits = test_f16_to_f16_safe(0.015 + (((r * 13 + b * 7) % 17) as f32) * 0.002);
+                let d = test_f16_bits_to_f32(d_bits);
+                w_raw.extend_from_slice(&d_bits.to_le_bytes());
+                for l in 0..32 {
+                    let q = (((r * 31 + b * 17 + l * 11) % 241) as i32 - 120) as i8;
+                    w_raw.push(q as u8);
+                    w_ref[r * in_cols + b * 32 + l] = d * (q as f32);
+                }
+            }
+        }
+        let w_view = ctx.upload_vram_view(&w_raw).expect("upload q8_0");
+
+        for &batch in &[17usize, 64usize] {
+            let x: Vec<f32> = (0..batch * in_cols)
+                .map(|i| (((i * 29 + 13) % 199) as f32 - 99.0) * 0.012)
+                .collect();
+            let mut y_ref = vec![0.0f32; batch * out_rows];
+            for t in 0..batch {
+                for r in 0..out_rows {
+                    let mut s = 0.0f32;
+                    for c in 0..in_cols {
+                        s = w_ref[r * in_cols + c].mul_add(x[t * in_cols + c], s);
+                    }
+                    y_ref[t * out_rows + r] = s;
+                }
+            }
+            let mut arena = ctx
+                .alloc_prefill_arena(batch, in_cols, batch * out_rows * 4)
+                .expect("alloc arena");
+            ctx.stage_wmma_activations_q8_32(&mut arena, &x, batch, in_cols)
+                .expect("stage activations q8_32");
+            unsafe {
+                ctx.launch_gguf_q8_0_wmma_prefill_async(
+                    w_view.dev_ptr,
+                    &arena,
+                    0,
+                    out_rows as u32,
+                    in_cols as u32,
+                    batch as u32,
+                )
+                .expect("launch q8_0");
+            }
+            ctx.synchronize().expect("sync q8_0");
+            let mut y_gpu = vec![0.0f32; batch * out_rows];
+            arena.read_y_slot(0, &mut y_gpu).expect("read_y_slot");
+            let cos = test_cosine(&y_ref, &y_gpu);
+            eprintln!("GGUF Q8_0 WMMA parity (rows={out_rows}, cols={in_cols}, B={batch}): cosine={cos:.6}");
+            assert!(cos >= 0.9995, "Q8_0 WMMA cosine too low: {cos}");
+        }
+
+        // Outlier stress test: inject 50.0 outlier in first 32-elem half while adjacent half stays ~0.1.
+        let batch = 64usize;
+        let mut x_out: Vec<f32> = (0..batch * in_cols)
+            .map(|i| (((i * 29 + 13) % 199) as f32 - 99.0) * 0.001)
+            .collect();
+        for t in 0..batch {
+            x_out[t * in_cols] = if t % 2 == 0 { 50.0 } else { -50.0 };
+        }
+        let mut y_ref_out = vec![0.0f32; batch * out_rows];
+        for t in 0..batch {
+            for r in 0..out_rows {
+                let mut s = 0.0f32;
+                for c in 0..in_cols {
+                    s = w_ref[r * in_cols + c].mul_add(x_out[t * in_cols + c], s);
+                }
+                y_ref_out[t * out_rows + r] = s;
+            }
+        }
+        let mut arena_out = ctx
+            .alloc_prefill_arena(batch, in_cols, batch * out_rows * 4)
+            .expect("alloc arena outlier");
+        ctx.stage_wmma_activations_q8_32(&mut arena_out, &x_out, batch, in_cols)
+            .expect("stage activations q8_32 outlier");
+        unsafe {
+            ctx.launch_gguf_q8_0_wmma_prefill_async(
+                w_view.dev_ptr,
+                &arena_out,
+                0,
+                out_rows as u32,
+                in_cols as u32,
+                batch as u32,
+            )
+            .expect("launch q8_0 outlier");
+        }
+        ctx.synchronize().expect("sync q8_0 outlier");
+        let mut y_gpu_out = vec![0.0f32; batch * out_rows];
+        arena_out.read_y_slot(0, &mut y_gpu_out).expect("read_y_slot outlier");
+        let cos_out = test_cosine(&y_ref_out, &y_gpu_out);
+        eprintln!("GGUF Q8_0 WMMA outlier parity (rows={out_rows}, cols={in_cols}, B={batch}): cosine={cos_out:.6}");
+        assert!(cos_out >= 0.99995, "Q8_0 WMMA outlier cosine too low: {cos_out}");
+    }
+
+    fn test_f16_to_f16_safe(v: f32) -> u16 {
+        test_f32_to_f16_bits(v)
+    }
+
+    #[test]
+    fn test_rocm_gguf_q4_k_wmma_prefill_hardware_parity() {
+        let hsaco = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../kernels/gfx1150_qwen4.hsaco");
+        if !hsaco.exists() {
+            return;
+        }
+        let Ok(mut ctx) = RocmDriverContext::try_initialize(0) else {
+            return;
+        };
+        ctx.load_hsaco_kernels(&hsaco).expect("load_hsaco_kernels failed");
+        if ctx.fn_gguf_q4_k_wmma_prefill.is_none() {
+            return;
+        }
+
+        let out_rows = 70usize; // non-multiple of 64
+        let in_cols = 512usize; // 2 super-blocks
+        let n_sb = in_cols / 256;
+        let mut w_raw = Vec::with_capacity(out_rows * n_sb * 144);
+        let mut w_ref = vec![0.0f32; out_rows * in_cols];
+        let get_sc_min = |j: usize, q: &[u8; 12]| -> (u8, u8) {
+            if j < 4 {
+                (q[j] & 63, q[j + 4] & 63)
+            } else {
+                (
+                    (q[j + 4] & 0x0f) | ((q[j - 4] >> 6) << 4),
+                    (q[j + 4] >> 4) | ((q[j] >> 6) << 4),
+                )
+            }
+        };
+        for r in 0..out_rows {
+            for sb in 0..n_sb {
+                let d_bits = test_f32_to_f16_bits(0.01 + (((r * 7 + sb * 11) % 13) as f32) * 0.0015);
+                let dm_bits = test_f32_to_f16_bits(0.008 + (((r * 5 + sb * 19) % 11) as f32) * 0.0012);
+                let d = test_f16_bits_to_f32(d_bits);
+                let dm = test_f16_bits_to_f32(dm_bits);
+                let mut scales = [0u8; 12];
+                for i in 0..12 {
+                    scales[i] = (((r * 19 + sb * 23 + i * 37) % 251) as u8) | (if i >= 4 { 0x40 } else { 0 });
+                }
+                let mut qs = [0u8; 128];
+                for i in 0..128 {
+                    let lo = ((r * 13 + sb * 3 + i * 7) % 16) as u8;
+                    let hi = ((r * 17 + sb * 5 + i * 11) % 16) as u8;
+                    qs[i] = lo | (hi << 4);
+                }
+                w_raw.extend_from_slice(&d_bits.to_le_bytes());
+                w_raw.extend_from_slice(&dm_bits.to_le_bytes());
+                w_raw.extend_from_slice(&scales);
+                w_raw.extend_from_slice(&qs);
+                for chunk in 0..4 {
+                    let (sc0, m0) = get_sc_min(chunk * 2, &scales);
+                    let (sc1, m1) = get_sc_min(chunk * 2 + 1, &scales);
+                    let d1 = d * (sc0 as f32);
+                    let min1 = dm * (m0 as f32);
+                    let d2 = d * (sc1 as f32);
+                    let min2 = dm * (m1 as f32);
+                    let base = sb * 256 + chunk * 64;
+                    for l in 0..32 {
+                        let b = qs[chunk * 32 + l];
+                        w_ref[r * in_cols + base + l] = d1 * ((b & 0x0f) as f32) - min1;
+                        w_ref[r * in_cols + base + 32 + l] = d2 * ((b >> 4) as f32) - min2;
+                    }
+                }
+            }
+        }
+        let w_view = ctx.upload_vram_view(&w_raw).expect("upload q4_k");
+
+        for &batch in &[17usize, 64usize] {
+            let x: Vec<f32> = (0..batch * in_cols)
+                .map(|i| (((i * 23 + 7) % 193) as f32 - 96.0) * 0.015)
+                .collect();
+            let mut y_ref = vec![0.0f32; batch * out_rows];
+            for t in 0..batch {
+                for r in 0..out_rows {
+                    let mut s = 0.0f32;
+                    for c in 0..in_cols {
+                        s = w_ref[r * in_cols + c].mul_add(x[t * in_cols + c], s);
+                    }
+                    y_ref[t * out_rows + r] = s;
+                }
+            }
+            let mut arena = ctx
+                .alloc_prefill_arena(batch, in_cols, batch * out_rows * 4)
+                .expect("alloc arena");
+            ctx.stage_wmma_activations(&mut arena, &x, batch, in_cols)
+                .expect("stage activations");
+            unsafe {
+                ctx.launch_gguf_q4_k_wmma_prefill_async(
+                    w_view.dev_ptr,
+                    &arena,
+                    0,
+                    out_rows as u32,
+                    in_cols as u32,
+                    batch as u32,
+                )
+                .expect("launch q4_k");
+            }
+            ctx.synchronize().expect("sync q4_k");
+            let mut y_gpu = vec![0.0f32; batch * out_rows];
+            arena.read_y_slot(0, &mut y_gpu).expect("read_y_slot");
+            let cos = test_cosine(&y_ref, &y_gpu);
+            eprintln!("GGUF Q4_K WMMA parity (rows={out_rows}, cols={in_cols}, B={batch}): cosine={cos:.6}");
+            assert!(cos >= 0.9990, "Q4_K WMMA cosine too low: {cos}");
+        }
+    }
+
+    #[test]
+    fn test_rocm_gguf_q5_k_wmma_prefill_hardware_parity() {
+        let hsaco = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../kernels/gfx1150_qwen4.hsaco");
+        if !hsaco.exists() {
+            return;
+        }
+        let Ok(mut ctx) = RocmDriverContext::try_initialize(0) else {
+            return;
+        };
+        ctx.load_hsaco_kernels(&hsaco).expect("load_hsaco_kernels failed");
+        if ctx.fn_gguf_q5_k_wmma_prefill.is_none() {
+            return;
+        }
+
+        let out_rows = 70usize;
+        let in_cols = 512usize;
+        let n_sb = in_cols / 256;
+        let mut w_raw = Vec::with_capacity(out_rows * n_sb * 176);
+        let mut w_ref = vec![0.0f32; out_rows * in_cols];
+        let get_sc_min = |j: usize, q: &[u8; 12]| -> (u8, u8) {
+            if j < 4 {
+                (q[j] & 63, q[j + 4] & 63)
+            } else {
+                (
+                    (q[j + 4] & 0x0f) | ((q[j - 4] >> 6) << 4),
+                    (q[j + 4] >> 4) | ((q[j] >> 6) << 4),
+                )
+            }
+        };
+        for r in 0..out_rows {
+            for sb in 0..n_sb {
+                let d_bits = test_f32_to_f16_bits(0.01 + (((r * 7 + sb * 11) % 13) as f32) * 0.0015);
+                let dm_bits = test_f32_to_f16_bits(0.008 + (((r * 5 + sb * 19) % 11) as f32) * 0.0012);
+                let d = test_f16_bits_to_f32(d_bits);
+                let dm = test_f16_bits_to_f32(dm_bits);
+                let mut scales = [0u8; 12];
+                for i in 0..12 {
+                    scales[i] = (((r * 19 + sb * 23 + i * 37) % 251) as u8) | (if i >= 4 { 0x40 } else { 0 });
+                }
+                let mut qh = [0u8; 32];
+                for i in 0..32 {
+                    qh[i] = ((r * 31 + sb * 17 + i * 53) & 0xff) as u8;
+                }
+                let mut qs = [0u8; 128];
+                for i in 0..128 {
+                    let lo = ((r * 13 + sb * 3 + i * 7) % 16) as u8;
+                    let hi = ((r * 17 + sb * 5 + i * 11) % 16) as u8;
+                    qs[i] = lo | (hi << 4);
+                }
+                w_raw.extend_from_slice(&d_bits.to_le_bytes());
+                w_raw.extend_from_slice(&dm_bits.to_le_bytes());
+                w_raw.extend_from_slice(&scales);
+                w_raw.extend_from_slice(&qh);
+                w_raw.extend_from_slice(&qs);
+                for chunk in 0..4 {
+                    let u0 = chunk * 2;
+                    let u1 = chunk * 2 + 1;
+                    let (sc0, m0) = get_sc_min(u0, &scales);
+                    let (sc1, m1) = get_sc_min(u1, &scales);
+                    let d1 = d * (sc0 as f32);
+                    let min1 = dm * (m0 as f32);
+                    let d2 = d * (sc1 as f32);
+                    let min2 = dm * (m1 as f32);
+                    let base = sb * 256 + chunk * 64;
+                    for l in 0..32 {
+                        let b = qs[chunk * 32 + l];
+                        let q0 = ((b & 0x0f) | (((qh[l] >> u0) & 1) << 4)) as f32;
+                        let q1 = ((b >> 4) | (((qh[l] >> u1) & 1) << 4)) as f32;
+                        w_ref[r * in_cols + base + l] = d1 * q0 - min1;
+                        w_ref[r * in_cols + base + 32 + l] = d2 * q1 - min2;
+                    }
+                }
+            }
+        }
+        let w_view = ctx.upload_vram_view(&w_raw).expect("upload q5_k");
+
+        for &batch in &[17usize, 64usize] {
+            let x: Vec<f32> = (0..batch * in_cols)
+                .map(|i| (((i * 23 + 7) % 193) as f32 - 96.0) * 0.015)
+                .collect();
+            let mut y_ref = vec![0.0f32; batch * out_rows];
+            for t in 0..batch {
+                for r in 0..out_rows {
+                    let mut s = 0.0f32;
+                    for c in 0..in_cols {
+                        s = w_ref[r * in_cols + c].mul_add(x[t * in_cols + c], s);
+                    }
+                    y_ref[t * out_rows + r] = s;
+                }
+            }
+            let mut arena = ctx
+                .alloc_prefill_arena(batch, in_cols, batch * out_rows * 4)
+                .expect("alloc arena");
+            ctx.stage_wmma_activations(&mut arena, &x, batch, in_cols)
+                .expect("stage activations");
+            unsafe {
+                ctx.launch_gguf_q5_k_wmma_prefill_async(
+                    w_view.dev_ptr,
+                    &arena,
+                    0,
+                    out_rows as u32,
+                    in_cols as u32,
+                    batch as u32,
+                )
+                .expect("launch q5_k");
+            }
+            ctx.synchronize().expect("sync q5_k");
+            let mut y_gpu = vec![0.0f32; batch * out_rows];
+            arena.read_y_slot(0, &mut y_gpu).expect("read_y_slot");
+            let cos = test_cosine(&y_ref, &y_gpu);
+            eprintln!("GGUF Q5_K WMMA parity (rows={out_rows}, cols={in_cols}, B={batch}): cosine={cos:.6}");
+            assert!(cos >= 0.9990, "Q5_K WMMA cosine too low: {cos}");
+        }
+    }
+
+    #[test]
+    fn test_rocm_gguf_q6_k_wmma_prefill_hardware_parity() {
+        let hsaco = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../kernels/gfx1150_qwen4.hsaco");
+        if !hsaco.exists() {
+            return;
+        }
+        let Ok(mut ctx) = RocmDriverContext::try_initialize(0) else {
+            return;
+        };
+        ctx.load_hsaco_kernels(&hsaco).expect("load_hsaco_kernels failed");
+        if ctx.fn_gguf_q6_k_wmma_prefill.is_none() {
+            return;
+        }
+
+        let out_rows = 70usize; // non-multiple of 64
+        let in_cols = 512usize; // 2 super-blocks (tests odd-sb 210B unaligned reads)
+        let n_sb = in_cols / 256;
+        let mut w_raw = Vec::with_capacity(out_rows * n_sb * 210);
+        let mut w_ref = vec![0.0f32; out_rows * in_cols];
+        for r in 0..out_rows {
+            for sb in 0..n_sb {
+                let d_bits = test_f32_to_f16_bits(0.008 + (((r * 7 + sb * 11) % 13) as f32) * 0.0012);
+                let d = test_f16_bits_to_f32(d_bits);
+                let mut ql = [0u8; 128];
+                let mut qh = [0u8; 64];
+                let mut scales = [0i8; 16];
+                for i in 0..128 {
+                    let lo = ((r * 13 + sb * 3 + i * 7) % 16) as u8;
+                    let hi = ((r * 17 + sb * 5 + i * 11) % 16) as u8;
+                    ql[i] = lo | (hi << 4);
+                }
+                for i in 0..64 {
+                    qh[i] = ((r * 31 + sb * 17 + i * 53) & 0xff) as u8;
+                }
+                for i in 0..16 {
+                    scales[i] = (((r * 19 + sb * 23 + i * 37) % 127) as i8) - 63;
+                }
+                w_raw.extend_from_slice(&ql);
+                w_raw.extend_from_slice(&qh);
+                for &sc in &scales {
+                    w_raw.push(sc as u8);
+                }
+                w_raw.extend_from_slice(&d_bits.to_le_bytes());
+
+                for half in 0..2 {
+                    let y_base = sb * 256 + half * 128;
+                    let ql_h = &ql[half * 64..];
+                    let qh_h = &qh[half * 32..];
+                    let sc_h = &scales[half * 8..];
+                    for l in 0..32 {
+                        let is = l / 16;
+                        let q1 = (((ql_h[l] & 0x0f) | ((qh_h[l] & 3) << 4)) as i8) - 32;
+                        let q2 = (((ql_h[l + 32] & 0x0f) | (((qh_h[l] >> 2) & 3) << 4)) as i8) - 32;
+                        let q3 = (((ql_h[l] >> 4) | (((qh_h[l] >> 4) & 3) << 4)) as i8) - 32;
+                        let q4 = (((ql_h[l + 32] >> 4) | (((qh_h[l] >> 6) & 3) << 4)) as i8) - 32;
+                        w_ref[r * in_cols + y_base + l] = d * (sc_h[is] as f32) * (q1 as f32);
+                        w_ref[r * in_cols + y_base + l + 32] = d * (sc_h[is + 2] as f32) * (q2 as f32);
+                        w_ref[r * in_cols + y_base + l + 64] = d * (sc_h[is + 4] as f32) * (q3 as f32);
+                        w_ref[r * in_cols + y_base + l + 96] = d * (sc_h[is + 6] as f32) * (q4 as f32);
+                    }
+                }
+            }
+        }
+        let w_view = ctx.upload_vram_view(&w_raw).expect("upload q6_k");
+
+        for &batch in &[17usize, 64usize] {
+            let x: Vec<f32> = (0..batch * in_cols)
+                .map(|i| (((i * 23 + 7) % 193) as f32 - 96.0) * 0.015)
+                .collect();
+            let mut y_ref = vec![0.0f32; batch * out_rows];
+            for t in 0..batch {
+                for r in 0..out_rows {
+                    let mut s = 0.0f32;
+                    for c in 0..in_cols {
+                        s = w_ref[r * in_cols + c].mul_add(x[t * in_cols + c], s);
+                    }
+                    y_ref[t * out_rows + r] = s;
+                }
+            }
+            let mut arena = ctx
+                .alloc_prefill_arena(batch, in_cols, batch * out_rows * 4)
+                .expect("alloc arena");
+            ctx.stage_wmma_activations(&mut arena, &x, batch, in_cols)
+                .expect("stage activations");
+            unsafe {
+                ctx.launch_gguf_q6_k_wmma_prefill_async(
+                    w_view.dev_ptr,
+                    &arena,
+                    0,
+                    out_rows as u32,
+                    in_cols as u32,
+                    batch as u32,
+                )
+                .expect("launch q6_k");
+            }
+            ctx.synchronize().expect("sync q6_k");
+            let mut y_gpu = vec![0.0f32; batch * out_rows];
+            arena.read_y_slot(0, &mut y_gpu).expect("read_y_slot");
+            let cos = test_cosine(&y_ref, &y_gpu);
+            eprintln!("GGUF Q6_K WMMA parity (rows={out_rows}, cols={in_cols}, B={batch}): cosine={cos:.6}");
+            assert!(cos >= 0.9990, "Q6_K WMMA cosine too low: {cos}");
+        }
     }
 }

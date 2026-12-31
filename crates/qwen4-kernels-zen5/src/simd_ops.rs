@@ -6,7 +6,9 @@
 fn has_avx512_fma() -> bool {
     #[cfg(target_arch = "x86_64")]
     {
-        std::is_x86_feature_detected!("avx512f") && std::is_x86_feature_detected!("fma")
+        std::is_x86_feature_detected!("avx512f")
+            && std::is_x86_feature_detected!("avx512dq")
+            && std::is_x86_feature_detected!("fma")
     }
     #[cfg(not(target_arch = "x86_64"))]
     {
@@ -15,7 +17,7 @@ fn has_avx512_fma() -> bool {
 }
 
 #[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx512f,fma")]
+#[target_feature(enable = "avx512f,fma,avx512dq")]
 #[inline]
 pub(crate) unsafe fn fast_exp_avx512(x: std::arch::x86_64::__m512) -> std::arch::x86_64::__m512 {
     use std::arch::x86_64::*;
@@ -102,7 +104,7 @@ pub fn dot4_rows_bf16_zen5(x: &[f32], mat_4rows_bf16: &[u16], cols: usize) -> [f
 }
 
 #[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx512f,fma")]
+#[target_feature(enable = "avx512f,fma,avx512dq")]
 unsafe fn dot4_rows_bf16_avx512(x: &[f32], mat_4rows_bf16: &[u16], cols: usize) -> [f32; 4] {
     use std::arch::x86_64::*;
 
@@ -242,7 +244,7 @@ pub fn sigmoid_gate_mul_inplace_zen5(out: &mut [f32], gate: &[f32]) {
 }
 
 #[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx512f,fma")]
+#[target_feature(enable = "avx512f,fma,avx512dq")]
 unsafe fn sigmoid_gate_mul_inplace_avx512(out: &mut [f32], gate: &[f32]) {
     use std::arch::x86_64::*;
 
@@ -295,7 +297,7 @@ pub fn fast_softmax_inplace_zen5(scores: &mut [f32]) {
 }
 
 #[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx512f,fma")]
+#[target_feature(enable = "avx512f,fma,avx512dq")]
 unsafe fn fast_softmax_inplace_avx512(scores: &mut [f32]) {
     use std::arch::x86_64::*;
 
@@ -347,6 +349,71 @@ unsafe fn fast_softmax_inplace_avx512(scores: &mut [f32]) {
         *sp.add(i) *= inv;
         i += 1;
     }
+}
+
+/// Vectorized in-place `exp(score - max)` returning `(max_score, exp_sum)` for Split-K online softmax.
+#[inline]
+pub fn fast_softmax_exp_stats_inplace_zen5(scores: &mut [f32]) -> (f32, f32) {
+    if scores.is_empty() {
+        return (f32::NEG_INFINITY, 0.0);
+    }
+    if has_avx512_fma() && scores.len() >= 16 {
+        #[cfg(target_arch = "x86_64")]
+        unsafe {
+            return fast_softmax_exp_stats_inplace_avx512(scores);
+        }
+    }
+    let max_s = scores.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+    let mut exp_sum = 0.0f32;
+    for s in scores.iter_mut() {
+        let e = (*s - max_s).exp();
+        *s = e;
+        exp_sum += e;
+    }
+    (max_s, exp_sum)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,fma,avx512dq")]
+unsafe fn fast_softmax_exp_stats_inplace_avx512(scores: &mut [f32]) -> (f32, f32) {
+    use std::arch::x86_64::*;
+
+    let n = scores.len();
+    let sp = scores.as_mut_ptr();
+    let mut max_v = _mm512_set1_ps(f32::NEG_INFINITY);
+    let mut i = 0usize;
+    while i + 16 <= n {
+        let v = _mm512_loadu_ps(sp.add(i));
+        max_v = _mm512_max_ps(max_v, v);
+        i += 16;
+    }
+    let mut max_s = _mm512_reduce_max_ps(max_v);
+    while i < n {
+        let v = *sp.add(i);
+        if v > max_s {
+            max_s = v;
+        }
+        i += 1;
+    }
+
+    let max_b = _mm512_set1_ps(max_s);
+    let mut sum_v = _mm512_setzero_ps();
+    i = 0;
+    while i + 16 <= n {
+        let v = _mm512_loadu_ps(sp.add(i));
+        let e = fast_exp_avx512(_mm512_sub_ps(v, max_b));
+        _mm512_storeu_ps(sp.add(i), e);
+        sum_v = _mm512_add_ps(sum_v, e);
+        i += 16;
+    }
+    let mut exp_sum = _mm512_reduce_add_ps(sum_v);
+    while i < n {
+        let e = (*sp.add(i) - max_s).exp();
+        *sp.add(i) = e;
+        exp_sum += e;
+        i += 1;
+    }
+    (max_s, exp_sum)
 }
 
 /// Fast partial RoPE with precomputed `RopeTable64` for `rotary_dim == 64 && theta == 10_000_000.0`
@@ -402,7 +469,7 @@ pub fn apply_partial_rope_fast(vec: &mut [f32], pos: usize, rotary_dim: usize, t
 }
 
 #[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx512f")]
+#[target_feature(enable = "avx512f,avx512dq")]
 #[inline]
 pub(crate) unsafe fn hsum4_avx512(
     a0: std::arch::x86_64::__m512,
@@ -479,7 +546,7 @@ fn causal_conv1d_silu_soa_scalar(
 }
 
 #[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx512f,fma")]
+#[target_feature(enable = "avx512f,fma,avx512dq")]
 unsafe fn causal_conv1d_silu_soa_avx512(
     x: &mut [f32],
     conv_state_soa: &mut [f32],
@@ -681,7 +748,7 @@ unsafe fn causal_conv1d_silu_soa_range_scalar(
 }
 
 #[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx512f,fma")]
+#[target_feature(enable = "avx512f,fma,avx512dq")]
 #[allow(clippy::too_many_arguments)]
 unsafe fn causal_conv1d_silu_soa_range_avx512(
     qkv_base: *mut f32,
@@ -807,7 +874,7 @@ fn l2_norm_heads_scalar(
 }
 
 #[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx512f,fma")]
+#[target_feature(enable = "avx512f,fma,avx512dq")]
 unsafe fn l2_norm_heads_avx512(
     vec: &mut [f32],
     num_heads: usize,
@@ -874,7 +941,7 @@ pub fn weighted_accum_f32_zen5(dst: &mut [f32], src: &[f32], weight: f32) {
 }
 
 #[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx512f,fma")]
+#[target_feature(enable = "avx512f,fma,avx512dq")]
 unsafe fn weighted_accum_f32_avx512(dst: &mut [f32], src: &[f32], weight: f32, n: usize) {
     use std::arch::x86_64::*;
 
@@ -933,7 +1000,7 @@ fn rmsnorm_1p_scalar(x: &[f32], weight: &[f32], eps: f32, out: &mut [f32]) {
 }
 
 #[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx512f,fma")]
+#[target_feature(enable = "avx512f,fma,avx512dq")]
 unsafe fn rmsnorm_1p_avx512(x: &[f32], weight: &[f32], eps: f32, out: &mut [f32]) {
     use std::arch::x86_64::*;
     let n = x.len();
@@ -980,7 +1047,7 @@ unsafe fn rmsnorm_1p_avx512(x: &[f32], weight: &[f32], eps: f32, out: &mut [f32]
 }
 
 #[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx512f,fma")]
+#[target_feature(enable = "avx512f,fma,avx512dq")]
 unsafe fn dot4_rows_f32_avx512(x: &[f32], mat_4rows: &[f32], cols: usize) -> [f32; 4] {
     use std::arch::x86_64::*;
     let xp = x.as_ptr();
@@ -1022,7 +1089,7 @@ unsafe fn dot4_rows_f32_avx512(x: &[f32], mat_4rows: &[f32], cols: usize) -> [f3
 }
 
 #[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx512f,fma")]
+#[target_feature(enable = "avx512f,fma,avx512dq")]
 unsafe fn hc_collapse_gated_mean_avx512(
     hc_normed: &[f32],
     mix_weights: &[f32],
@@ -1077,7 +1144,7 @@ unsafe fn hc_collapse_gated_mean_avx512(
 }
 
 #[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx512f,fma")]
+#[target_feature(enable = "avx512f,fma,avx512dq")]
 unsafe fn silu_scale_inplace_avx512(v: &mut [f32], scale: f32) {
     use std::arch::x86_64::*;
     let n = v.len();
@@ -1104,7 +1171,7 @@ unsafe fn silu_scale_inplace_avx512(v: &mut [f32], scale: f32) {
 }
 
 #[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx512f,fma")]
+#[target_feature(enable = "avx512f,fma,avx512dq")]
 unsafe fn swiglu_avx512(gate: &[f32], up: &[f32], out: &mut [f32]) {
     use std::arch::x86_64::*;
     let n = out.len();
@@ -1159,7 +1226,7 @@ pub fn rmsnorm_std_zen5(x: &[f32], weight: &[f32], eps: f32, out: &mut [f32]) {
 }
 
 #[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx512f,fma")]
+#[target_feature(enable = "avx512f,fma,avx512dq")]
 unsafe fn rmsnorm_std_avx512(x: &[f32], weight: &[f32], eps: f32, out: &mut [f32]) {
     use std::arch::x86_64::*;
     let n = x.len();
@@ -1212,7 +1279,7 @@ pub fn dot_bf16_f32_zen5(q: &[f32], k_bf16: &[u16]) -> f32 {
 }
 
 #[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx512f,fma")]
+#[target_feature(enable = "avx512f,fma,avx512dq")]
 unsafe fn dot_bf16_f32_avx512(q: &[f32], k_bf16: &[u16]) -> f32 {
     use std::arch::x86_64::*;
     let n = q.len();
@@ -1270,7 +1337,7 @@ pub fn weighted_accum_bf16_f32_zen5(dst: &mut [f32], v_bf16: &[u16], weight: f32
 }
 
 #[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx512f,fma")]
+#[target_feature(enable = "avx512f,fma,avx512dq")]
 unsafe fn weighted_accum_bf16_f32_avx512(dst: &mut [f32], v_bf16: &[u16], weight: f32) {
     use std::arch::x86_64::*;
     let n = dst.len();

@@ -109,7 +109,7 @@ fn quantize_activations_even_odd_scalar(
 }
 
 #[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx512f")]
+#[target_feature(enable = "avx512f,avx512dq")]
 unsafe fn quantize_activations_even_odd_avx512(
     x: &[f32],
     out_blocks: &mut [QuantActBlock64],
@@ -457,7 +457,7 @@ fn nf4_rows_batched_scalar(
 }
 
 #[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,avx512vnni,fma")]
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,avx512vnni,fma,avx512dq")]
 unsafe fn nf4_2rows_k_tile<const K: usize>(
     view: &Nf4QuantStateView<'_>,
     qx_batch: &[QuantActBlock64],
@@ -640,7 +640,7 @@ unsafe fn nf4_2rows_k_tile<const K: usize>(
 }
 
 #[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,avx512vnni,fma")]
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,avx512vnni,fma,avx512dq")]
 unsafe fn nf4_rows_batched_vbmi_vnni(
     view: &Nf4QuantStateView<'_>,
     qx_batch: &[QuantActBlock64],
@@ -674,6 +674,19 @@ unsafe fn nf4_rows_batched_vbmi_vnni(
             let k_tile = (batch_size - t_base).min(4);
             let mut row = r_blk;
             match k_tile {
+                1 => {
+                    if row + 4 <= blk_end {
+                        let aligned_end = row + ((blk_end - row) & !3);
+                        nf4_rows_gemv_4x_vbmi_vnni(
+                            view,
+                            &qx_batch[t_base * nblk..],
+                            row,
+                            aligned_end,
+                            y_ptr.add(t_base * out_rows + row),
+                        );
+                        row = aligned_end;
+                    }
+                }
                 2 => {
                     while row + 2 <= blk_end {
                         nf4_2rows_k_tile::<2>(view, qx_batch, t_base, row, y_ptr);
@@ -749,7 +762,7 @@ unsafe fn nf4_rows_batched_vbmi_vnni(
 }
 
 #[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,avx512vnni,fma")]
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,avx512vnni,fma,avx512dq")]
 unsafe fn nf4_rows_gemv_4x_vbmi_vnni(
     view: &Nf4QuantStateView<'_>,
     qx_batch: &[QuantActBlock64],

@@ -100,19 +100,49 @@ pub struct TriSiliconRouterConfig {
     pub fast_complexity_threshold: u32,
     pub npu_max_prompt_tokens: usize,
     pub complexity_threshold: u32,
+    pub auto_prepass_min_tokens: usize,
 }
 
 impl Default for TriSiliconRouterConfig {
     fn default() -> Self {
+        let auto_prepass_min_tokens = std::env::var("TRIFORGE_NPU_AUTO_PREPASS_TOKENS")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .unwrap_or(6144);
         Self {
             policy: NpuRoutingPolicy::ComplexityCascade,
-            default_npu_model: "qwen3.5:4b".to_string(),
+            default_npu_model: "lfm3:1.7b".to_string(),
             fast_npu_model: None,
             fast_complexity_threshold: 22,
             npu_max_prompt_tokens: 4096,
             complexity_threshold: 45,
+            auto_prepass_min_tokens,
         }
     }
+}
+
+fn is_verbatim_code_or_extract_prompt(prompt: &str) -> bool {
+    if prompt.contains("```") {
+        return true;
+    }
+    let lower = prompt.to_ascii_lowercase();
+    for kw in [
+        "diff",
+        "verbatim",
+        "exact quote",
+        "逐字",
+        "原文",
+        "重构",
+        "修复",
+        "patch",
+        "fn ",
+        "impl ",
+    ] {
+        if lower.contains(kw) {
+            return true;
+        }
+    }
+    false
 }
 
 impl TriSiliconRouterConfig {
@@ -158,7 +188,7 @@ impl TriSiliconScheduler {
         let est_tokens = (prompt_text.len() / 3).max(1);
         let score = compute_prompt_complexity_score(prompt_text, effort, has_images);
 
-        // 1. Header 或显式模型前缀强制路由 (`npu/qwen3.5:4b` 或 `flm/lfm3:1.7b` 或 `X-Silicon-Target: npu`)
+        // 1. Header 或显式模型前缀强制路由 (`npu/lfm3:1.7b` 或 `flm/lfm3:1.7b` 或 `X-Silicon-Target: npu`)
         if let Some(m) = requested_model {
             if let Some(tag) = m.strip_prefix("npu/").or_else(|| m.strip_prefix("flm/")) {
                 return RouteDecision {
@@ -289,6 +319,26 @@ impl TriSiliconScheduler {
                 }
             }
             NpuRoutingPolicy::ComplexityCascade | NpuRoutingPolicy::Disabled => {
+                // 超长非代码/非逐字摘录上下文自动触发 XDNA 2 NPU 预处理压缩
+                if !has_images
+                    && self.cfg.auto_prepass_min_tokens > 0
+                    && est_tokens >= self.cfg.auto_prepass_min_tokens
+                    && !is_verbatim_code_or_extract_prompt(prompt_text)
+                {
+                    let chosen_model = self.cfg.pick_npu_model_for_score(0, false);
+                    return RouteDecision {
+                        target: SiliconTarget::NpuPrepassThenMain35B {
+                            flm_model_tag: chosen_model.clone(),
+                        },
+                        complexity_score: score,
+                        estimated_prompt_tokens: est_tokens,
+                        on_battery: pwr.on_battery,
+                        rationale: format!(
+                            "超长非代码上下文 ({est_tokens} >= {} est tok) 自动启用 XDNA 2 NPU ({chosen_model}) 预处理压缩",
+                            self.cfg.auto_prepass_min_tokens
+                        ),
+                    };
+                }
                 // 若处于电池供电，动态放宽 NPU 接管阈值 (+15 分)
                 let dynamic_threshold = if pwr.on_battery {
                     self.cfg.complexity_threshold + 15
@@ -432,9 +482,9 @@ mod tests {
     fn test_tri_silicon_three_tier_cascade() {
         let sched = TriSiliconScheduler::new(
             TriSiliconRouterConfig {
-                fast_npu_model: Some("lfm3:1.7b".into()),
+                fast_npu_model: Some("qwen3.5:0.8b".into()),
                 fast_complexity_threshold: 22,
-                default_npu_model: "qwen3.5:4b".into(),
+                default_npu_model: "lfm3:1.7b".into(),
                 complexity_threshold: 45,
                 ..TriSiliconRouterConfig::default()
             },
@@ -446,21 +496,37 @@ mod tests {
         assert_eq!(
             d_fast.target,
             SiliconTarget::Xdna2NpuSidecar {
-                flm_model_tag: "lfm3:1.7b".into()
+                flm_model_tag: "qwen3.5:0.8b".into()
             }
         );
 
-        // Tier 2: 22 <= score < 45 -> default_npu_model (4B)
+        // Tier 2: 22 <= score < 45 -> default_npu_model
         let d_mid = sched.simulate_route_offline("```fn main() {}```", ReasoningEffort::Low, false);
         assert_eq!(
             d_mid.target,
             SiliconTarget::Xdna2NpuSidecar {
-                flm_model_tag: "qwen3.5:4b".into()
+                flm_model_tag: "lfm3:1.7b".into()
             }
         );
 
         // Tier 3: score >= 45 / high -> 35B Main Engine
         let d_main = sched.simulate_route_offline("Prove theorem", ReasoningEffort::High, false);
         assert_eq!(d_main.target, SiliconTarget::MainZen5Gfx1150);
+    }
+
+    #[test]
+    fn test_complexity_cascade_auto_prepass_long_context_and_skips_code() {
+        let mut cfg = TriSiliconRouterConfig {
+            fast_npu_model: Some("qwen3.5:0.8b".into()),
+            auto_prepass_min_tokens: 100,
+            ..TriSiliconRouterConfig::default()
+        };
+        let prose = "请总结这份医院年度运营分析报告中的关键财务约束与风险点。".repeat(20);
+        let code = format!("```rust\n{}\n```", "let x = 1;\n".repeat(60));
+        assert!(is_verbatim_code_or_extract_prompt(&code));
+        assert!(!is_verbatim_code_or_extract_prompt(&prose));
+        cfg.default_npu_model = "lfm3:1.7b".into();
+        let est_prose = (prose.len() / 3).max(1);
+        assert!(est_prose >= cfg.auto_prepass_min_tokens);
     }
 }

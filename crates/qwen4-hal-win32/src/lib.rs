@@ -211,8 +211,27 @@ mod imp {
         number_of_bytes: usize,
     }
 
+    #[repr(C)]
+    struct PROCESS_MEMORY_COUNTERS {
+        cb: u32,
+        page_fault_count: u32,
+        peak_working_set_size: usize,
+        working_set_size: usize,
+        quota_peak_paged_pool_usage: usize,
+        quota_paged_pool_usage: usize,
+        quota_peak_non_paged_pool_usage: usize,
+        quota_non_paged_pool_usage: usize,
+        pagefile_usage: usize,
+        peak_pagefile_usage: usize,
+    }
+
     #[link(name = "kernel32")]
     extern "system" {
+        fn K32GetProcessMemoryInfo(
+            h_process: HANDLE,
+            ppsmem_counters: *mut PROCESS_MEMORY_COUNTERS,
+            cb: u32,
+        ) -> i32;
         fn GlobalMemoryStatusEx(lp_buffer: *mut MEMORYSTATUSEX) -> i32;
         fn CreateFileW(
             lp_file_name: *const u16,
@@ -388,6 +407,27 @@ mod imp {
         })
     }
 
+    /// Current process `(working_set_bytes, page_fault_count)`; `(0, 0)` on failure.
+    pub fn query_process_memory_counters() -> (usize, u64) {
+        let mut c = PROCESS_MEMORY_COUNTERS {
+            cb: std::mem::size_of::<PROCESS_MEMORY_COUNTERS>() as u32,
+            page_fault_count: 0,
+            peak_working_set_size: 0,
+            working_set_size: 0,
+            quota_peak_paged_pool_usage: 0,
+            quota_paged_pool_usage: 0,
+            quota_peak_non_paged_pool_usage: 0,
+            quota_non_paged_pool_usage: 0,
+            pagefile_usage: 0,
+            peak_pagefile_usage: 0,
+        };
+        let ok = unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), &mut c, c.cb) };
+        if ok == 0 {
+            return (0, 0);
+        }
+        (c.working_set_size, c.page_fault_count as u64)
+    }
+
     pub fn elevate_process_and_lock_working_set(min_lock_bytes: usize, max_ws_bytes: usize) -> bool {
         unsafe {
             let proc = GetCurrentProcess();
@@ -482,6 +522,17 @@ mod imp {
             return false;
         }
         unsafe { VirtualUnlock(ptr as *const c_void, len) != 0 }
+    }
+
+    /// Demote a specific memory range from the process working set to the Windows Standby List
+    /// without evicting unrelated hot weights (`VirtualUnlock` on unlocked pages).
+    pub fn evict_working_set_range(ptr: *const u8, len: usize) {
+        if ptr.is_null() || len == 0 {
+            return;
+        }
+        unsafe {
+            let _ = VirtualUnlock(ptr as *const c_void, len);
+        }
     }
 
     pub fn lock_memory_region(ptr: *const u8, len: usize) -> bool {
@@ -1148,6 +1199,12 @@ mod imp {
         true
     }
 
+    pub fn evict_working_set_range(_ptr: *const u8, _len: usize) {}
+
+    pub fn query_process_memory_counters() -> (usize, u64) {
+        (0, 0)
+    }
+
     pub fn lock_memory_region(_ptr: *const u8, _len: usize) -> bool {
         true
     }
@@ -1249,9 +1306,10 @@ mod imp {
 }
 
 pub use imp::{
-    elevate_process_and_lock_working_set, init_console_capabilities, lock_memory_region,
-    pin_current_thread_to_mask, prefetch_memory_ranges, query_memory_telemetry,
-    query_physical_core_masks, query_power_supply_telemetry,
+    elevate_process_and_lock_working_set, evict_working_set_range, init_console_capabilities,
+    lock_memory_region, pin_current_thread_to_mask, prefetch_memory_ranges,
+    query_memory_telemetry, query_physical_core_masks, query_power_supply_telemetry,
+    query_process_memory_counters,
     set_current_thread_below_normal_priority, trim_process_working_set, unlock_memory_region,
     DirectNvmeIocpReader, IocpScatterWorkspace, PendingIocpBatch, ReadOnlyMmap,
 };
@@ -1282,6 +1340,15 @@ mod tests {
         let err2 = reader.submit_scatter_read_4k_sectors_with_ws(&[(5, 0)], &mut buf, &mut ws);
         assert!(err2.is_err());
         let _ = std::fs::remove_file(&tmp);
+    }
+
+    #[test]
+    fn test_evict_working_set_range_safe() {
+        evict_working_set_range(std::ptr::null(), 0);
+        let buf = vec![0xA5u8; 8192];
+        evict_working_set_range(buf.as_ptr(), buf.len());
+        assert_eq!(buf[0], 0xA5);
+        assert_eq!(buf[8191], 0xA5);
     }
 }
 

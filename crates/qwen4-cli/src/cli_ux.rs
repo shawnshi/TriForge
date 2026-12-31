@@ -510,7 +510,7 @@ pub fn print_root_help(ctx: &CliContext) {
     let bin = &ctx.bin_name;
     println!(
         "{}  {}",
-        ctx.bold(&ctx.cyan(&format!("TriForge HyperEngine v2.1.3 ({bin})"))),
+        ctx.bold(&ctx.cyan(&format!("TriForge HyperEngine v2.2.0 ({bin})"))),
         ctx.dim("Zero-Dependency Tri-Silicon Inference CLI")
     );
     println!(
@@ -530,11 +530,13 @@ pub fn print_root_help(ctx: &CliContext) {
     println!("  {}  start | stop | restart | status | logs [-f] | ui", pad_right(&ctx.cyan("server"), 14));
     println!("  {}  status | load [alias|dir] | start | stop | pull | route-test", pad_right(&ctx.cyan("npu"), 14));
     println!("  {}  location | list | cd <dir> | remove <alias>", pad_right(&ctx.cyan("cache"), 14));
-    println!("  {}  show | set --port=8000 --npu-policy=auto --model-dir=<dir>", pad_right(&ctx.cyan("config"), 14));
-    println!("  {}  doctor | verify-silicon | bench | bench-10x | report", pad_right(&ctx.cyan("diag"), 14));
+    println!("  {}  show | set --port=8000 --npu-policy=auto --model-dir=<dir> [--ple=<engram.gguf>]", pad_right(&ctx.cyan("config"), 14));
+    println!("  {}  doctor | inspect-gguf <path> [--ple=<engram.gguf>] | verify-silicon | bench | bench-10x | report", pad_right(&ctx.cyan("diag"), 14));
     println!("  {}  powershell | bash | zsh", pad_right(&ctx.cyan("completions"), 14));
 
     println!("\n{}", ctx.bold("全局选项:"));
+    println!("  --high-precision   高保真精度档位（dense-q8 + 敏感层 BF16 + QSA KV BF16 + GDN 状态 FP32）");
+    println!("  --dense-q8         将稠密投影切换为 8-bit 量化（默认 --dense-q4）");
     println!("  --json             纯 JSON 机器可读输出（禁用彩色与动画）");
     println!("  --no-color         禁用 ANSI 颜色输出（亦遵守 NO_COLOR）");
     println!("  -q, --quiet        精简输出，仅保留关键结果");
@@ -542,9 +544,9 @@ pub fn print_root_help(ctx: &CliContext) {
 
     println!("\n{}", ctx.bold("快速上手示例:"));
     println!("  {bin} server start --port=8000 --ui");
-    println!("  {bin} model load qwen3.5-4b-npu");
-    println!("  {bin} chat qwen3.5-4b-npu --effort=auto");
-    println!("  echo \"1+1=?\" | {bin} run qwen3.5-4b-npu --effort=off");
+    println!("  {bin} model load lfm3-1.7b-npu");
+    println!("  {bin} chat lfm3-1.7b-npu --effort=auto");
+    println!("  echo \"1+1=?\" | {bin} run lfm3-1.7b-npu --effort=off");
 }
 
 pub fn print_subcommand_help(ctx: &CliContext, sub: &str) -> bool {
@@ -563,7 +565,7 @@ pub fn print_subcommand_help(ctx: &CliContext, sub: &str) -> bool {
         "server" | "service" => {
             println!("{}", ctx.bold(&ctx.cyan(&format!("{bin} server — OpenAI 兼容守护进程与 Web 控制台管理"))));
             println!("\n用法:");
-            println!("  {bin} server start [--host=127.0.0.1] [--port=8000|0] [--idle-timeout=0] [--ui] [--foreground] [--auto-load-npu] [--json]");
+            println!("  {bin} server start [--host=127.0.0.1] [--port=8000|0] [--idle-timeout=0] [--model-dir=<dir>] [--ple=<engram.gguf>] [--mmproj=<mmproj.gguf>] [--high-precision|--dense-q8|--dense-q4] [--ui] [--foreground] [--auto-load-npu] [--json]");
             println!("  {bin} server stop");
             println!("  {bin} server restart [--port=8000] [--ui]");
             println!("  {bin} server status [--json]");
@@ -591,7 +593,7 @@ pub fn print_subcommand_help(ctx: &CliContext, sub: &str) -> bool {
             println!("\nREPL 交互指令:");
             println!("  /help | /model <alias> | /effort <auto|off|low|high|xhigh> | /clear | /history | /status | /npu load|stop | /exit");
             println!("\n管道示例:");
-            println!("  Get-Content error.log | {bin} run qwen3.5-4b-npu \"总结以上错误原因\" --effort=off");
+            println!("  Get-Content error.log | {bin} run lfm3-1.7b-npu \"总结以上错误原因\" --effort=off");
             true
         }
         "cache" => {
@@ -607,7 +609,7 @@ pub fn print_subcommand_help(ctx: &CliContext, sub: &str) -> bool {
             println!("{}", ctx.bold(&ctx.cyan(&format!("{bin} config — 运行时配置持久化与热更新"))));
             println!("\n用法:");
             println!("  {bin} config show [--json]");
-            println!("  {bin} config set [--host=127.0.0.1] [--port=8000] [--flm-port=52625] [--idle-timeout=0] [--npu-policy=auto] [--npu-pmode=auto] [--mtp-draft=6] [--cache-dir=<dir>] [--model-dir=<dir>]");
+            println!("  {bin} config set [--host=127.0.0.1] [--port=8000] [--flm-port=52625] [--idle-timeout=0] [--npu-policy=auto] [--npu-pmode=auto] [--mtp-draft=6] [--cache-dir=<dir>] [--model-dir=<dir>] [--ple=<engram.gguf>] [--mmproj=<mmproj.gguf>]");
             true
         }
         "status" | "report" | "doctor" | "verify-silicon" => {
@@ -616,6 +618,7 @@ pub fn print_subcommand_help(ctx: &CliContext, sub: &str) -> bool {
             println!("  {bin} status [-w|--watch] [--once] [--json]");
             println!("  {bin} report");
             println!("  {bin} doctor [--hsaco=<path>] [--flm-port=52625] [--json]");
+            println!("  {bin} inspect-gguf <path_or_dir> [--ple=<engram.gguf>] [--header-only] [--json]");
             println!("  {bin} verify-silicon [--hsaco=<path>] [--model-dir=<dir>] [--flm-port=52625]");
             true
         }
@@ -632,8 +635,8 @@ pub fn print_subcommand_help(ctx: &CliContext, sub: &str) -> bool {
 }
 
 pub fn generate_completions(shell: &str, bin_name: &str) -> Result<String, String> {
-    let subcmds = "model server service npu run chat complete status report doctor verify-silicon cache config bench bench-10x serve transcribe ls ps ui completions help";
-    let models = "qwen3.5-4b-npu qwen4-35b-bnb4 lfm3-1.7b-npu qwen3.5-9b-npu r2t2-1.7b-npu bge-m3-npu";
+    let subcmds = "model server service npu run chat complete status report doctor inspect-gguf verify-silicon cache config bench bench-10x serve transcribe ls ps ui completions help";
+    let models = "lfm3-1.7b-npu qwen4-35b-bnb4 qwen4-35b-gguf qwen3.5-0.8b-npu qwen3.5-9b-npu r2t2-1.7b-npu bge-m3-npu";
     match shell.to_ascii_lowercase().as_str() {
         "powershell" | "pwsh" => Ok(format!(
             r#"Register-ArgumentCompleter -Native -CommandName @('triforge','triforge.exe') -ScriptBlock {{
@@ -650,7 +653,7 @@ pub fn generate_completions(shell: &str, bin_name: &str) -> Result<String, Strin
         config = @('show','set')
         completions = @('powershell','bash','zsh')
     }}
-    $flags = @('--json','--no-color','--quiet','--help','--watch','--effort=','--port=','--model-dir=')
+    $flags = @('--json','--no-color','--quiet','--help','--watch','--effort=','--port=','--model-dir=','--ple=','--mmproj=','--high-precision','--header-only')
     $cand = if ($tokens.Count -le 2 -and $wordToComplete -notmatch '^-') {{
         $cmds
     }} elseif ($wordToComplete -match '^-') {{
@@ -668,7 +671,7 @@ pub fn generate_completions(shell: &str, bin_name: &str) -> Result<String, Strin
             models_arr = models.split_whitespace().collect::<Vec<_>>().join("','"),
         )),
         "bash" => Ok(format!(
-            "_{bin}_completions() {{\n  local cur=\"${{COMP_WORDS[COMP_CWORD]}}\"\n  if [[ $COMP_CWORD -eq 1 ]]; then\n    COMPREPLY=( $(compgen -W \"{subcmds}\" -- \"$cur\") )\n  elif [[ \"$cur\" == -* ]]; then\n    COMPREPLY=( $(compgen -W \"--json --no-color --quiet --help --watch --effort= --port= --model-dir=\" -- \"$cur\") )\n  else\n    COMPREPLY=( $(compgen -W \"list info load unload start stop status restart {models}\" -- \"$cur\") )\n  fi\n}}\ncomplete -F _{bin}_completions {bin}\n",
+            "_{bin}_completions() {{\n  local cur=\"${{COMP_WORDS[COMP_CWORD]}}\"\n  if [[ $COMP_CWORD -eq 1 ]]; then\n    COMPREPLY=( $(compgen -W \"{subcmds}\" -- \"$cur\") )\n  elif [[ \"$cur\" == -* ]]; then\n    COMPREPLY=( $(compgen -W \"--json --no-color --quiet --help --watch --effort= --port= --model-dir= --ple= --mmproj= --high-precision --header-only\" -- \"$cur\") )\n  else\n    COMPREPLY=( $(compgen -W \"list info load unload start stop status restart {models}\" -- \"$cur\") )\n  fi\n}}\ncomplete -F _{bin}_completions {bin}\n",
             bin = bin_name
         )),
         "zsh" => Ok(format!(
@@ -707,8 +710,8 @@ mod tests {
         assert_eq!(suggest_closest("modle", &cmds, 2), Some("model"));
         assert_eq!(suggest_closest("stats", &cmds, 2), Some("status"));
         assert_eq!(suggest_closest("zzzzzz", &cmds, 2), None);
-        let models = ["qwen3.5-4b-npu", "qwen4-35b-bnb4", "lfm3-1.7b-npu"];
-        assert_eq!(suggest_closest("qwen3.5-4b", &models, 4), Some("qwen3.5-4b-npu"));
+        let models = ["qwen4-35b-bnb4", "lfm3-1.7b-npu", "qwen3.5-0.8b-npu"];
+        assert_eq!(suggest_closest("lfm3-1.7b", &models, 4), Some("lfm3-1.7b-npu"));
     }
 
     #[test]
@@ -729,6 +732,10 @@ mod tests {
     fn test_powershell_completions_script() {
         let s = generate_completions("powershell", "triforge").unwrap();
         assert!(s.contains("Register-ArgumentCompleter"));
-        assert!(s.contains("qwen3.5-4b-npu"));
+        assert!(s.contains("lfm3-1.7b-npu"));
+        assert!(s.contains("inspect-gguf"));
+        assert!(s.contains("--ple="));
+        assert!(s.contains("--high-precision"));
+        assert!(s.contains("qwen4-35b-gguf"));
     }
 }

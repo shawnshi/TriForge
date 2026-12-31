@@ -423,6 +423,41 @@ impl Drop for NpuDraftStreamGuard {
     }
 }
 
+/// Returns `true` only when `draft_model_id` shares the Qwen4 tokenizer family.
+/// Prevents wasteful cross-tokenizer SSE re-encoding on the XDNA 2 NPU.
+pub fn is_same_tokenizer_family_for_qwen4(draft_model_id: &str) -> bool {
+    let lower = draft_model_id.trim().to_ascii_lowercase();
+    lower.contains("qwen4") || lower.contains("dflash")
+}
+
+/// Checked launcher for the background XDNA 2 NPU draft feeder.
+/// Returns `None` if the draft model uses a mismatched tokenizer unless
+/// `TRIFORGE_FORCE_CROSS_TOKENIZER_DRAFT=1` is explicitly set.
+pub fn spawn_npu_draft_feeder_checked(
+    client: FlmNpuClient,
+    model_id: String,
+    prompt_text: String,
+    max_tokens: usize,
+    ring: Arc<CrossSiliconDraftRingBuffer>,
+    tokenizer: Arc<SimpleTiktokenBpe>,
+) -> Option<NpuDraftStreamGuard> {
+    let force = std::env::var("TRIFORGE_FORCE_CROSS_TOKENIZER_DRAFT")
+        .ok()
+        .as_deref()
+        == Some("1");
+    if !force && !is_same_tokenizer_family_for_qwen4(&model_id) {
+        return None;
+    }
+    Some(spawn_npu_draft_feeder(
+        client,
+        model_id,
+        prompt_text,
+        max_tokens,
+        ring,
+        tokenizer,
+    ))
+}
+
 /// 启动后台 XDNA 2 NPU 草稿直通流（`40.7 tok/s`, `<2W`）：
 /// 通过 `FlmNpuClient` 拉取 SSE 增量文本，即时编码为 Qwen4 Token ID 并推入 `CrossSiliconDraftRingBuffer`，
 /// 供 35B 主引擎 `generate_hyper_bound` 零锁消费与批量验证。
@@ -621,5 +656,14 @@ mod tests {
 
         // Miss returns empty
         assert!(d.propose_draft_after_seed(&hist3, 777, 12, 3).is_empty());
+    }
+
+    #[test]
+    fn test_same_tokenizer_family_guard() {
+        assert!(is_same_tokenizer_family_for_qwen4("qwen4-dflash2:35b-a3b"));
+        assert!(is_same_tokenizer_family_for_qwen4("Qwen4-35B-A3B-Q4NX"));
+        assert!(!is_same_tokenizer_family_for_qwen4("lfm3:1.7b"));
+        assert!(!is_same_tokenizer_family_for_qwen4("qwen3.5:0.8b"));
+        assert!(!is_same_tokenizer_family_for_qwen4("llama3:8b"));
     }
 }

@@ -321,7 +321,7 @@ impl Q4nxMemoryAdmissionGuard {
                 win11_npu_shared_cap_gib: win11_shared_cap,
                 remaining_unified_headroom_gib: remaining_unified,
                 reason: format!(
-                    "拒绝与 35B 主模型同时驻留 {}: 需 {:.2} GiB，但 32 GB 统一物理池扣除 35B ({:.1} GiB) 与 OS 后仅余 {:.2} GiB；请换用 <=4B Q4NX 旁路模型 (如 qwen3.5:4b / lfm3:1.7b) 或先休眠 35B 主引擎。",
+                    "拒绝与 35B 主模型同时驻留 {}: 需 {:.2} GiB，但 32 GB 统一物理池扣除 35B ({:.1} GiB) 与 OS 后仅余 {:.2} GiB；请换用 <=4B Q4NX 旁路模型 (如 lfm3:1.7b / qwen3.5:0.8b) 或先休眠 35B 主引擎。",
                     tag, est_npu_gib, main_35b_resident_gib, remaining_unified
                 ),
             };
@@ -348,6 +348,18 @@ pub struct XrtDirectProbe {
     pub device_index: u32,
     pub device_opened: bool,
     pub bo_api_ready: bool,
+    pub kernel_api_ready: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct XclbinInfo {
+    pub path: PathBuf,
+    pub file_name: String,
+    pub family_dir: String,
+    pub xsa_name: String,
+    pub num_kernels: u32,
+    pub uuid_hex: String,
+    pub size_bytes: u64,
 }
 
 type FnXrtDeviceOpen = unsafe extern "C" fn(index: std::ffi::c_uint) -> *mut std::ffi::c_void;
@@ -355,6 +367,14 @@ type FnXrtDeviceClose = unsafe extern "C" fn(dhdl: *mut std::ffi::c_void) -> std
 type FnXrtDeviceLoadXclbinFile = unsafe extern "C" fn(
     dhdl: *mut std::ffi::c_void,
     path: *const std::ffi::c_char,
+) -> std::ffi::c_int;
+type FnXrtDeviceLoadXclbinHandle = unsafe extern "C" fn(
+    dhdl: *mut std::ffi::c_void,
+    xhdl: *mut std::ffi::c_void,
+) -> std::ffi::c_int;
+type FnXrtDeviceGetXclbinUUID = unsafe extern "C" fn(
+    dhdl: *mut std::ffi::c_void,
+    out_uuid: *mut u8,
 ) -> std::ffi::c_int;
 type FnXrtBOAlloc = unsafe extern "C" fn(
     dhdl: *mut std::ffi::c_void,
@@ -377,9 +397,50 @@ type FnXrtBOSync = unsafe extern "C" fn(
     size: usize,
     offset: usize,
 ) -> std::ffi::c_int;
+type FnXrtBOAddress = unsafe extern "C" fn(bhdl: *mut std::ffi::c_void) -> u64;
+type FnXrtBOSize = unsafe extern "C" fn(bhdl: *mut std::ffi::c_void) -> usize;
+type FnXrtXclbinAllocFilename =
+    unsafe extern "C" fn(filename: *const std::ffi::c_char) -> *mut std::ffi::c_void;
+type FnXrtXclbinFreeHandle = unsafe extern "C" fn(xhdl: *mut std::ffi::c_void) -> std::ffi::c_int;
+type FnXrtXclbinGetNumKernels = unsafe extern "C" fn(xhdl: *mut std::ffi::c_void) -> u32;
+type FnXrtXclbinGetXSAName = unsafe extern "C" fn(
+    xhdl: *mut std::ffi::c_void,
+    name: *mut std::ffi::c_char,
+    size: std::ffi::c_int,
+    ret_size: *mut std::ffi::c_int,
+) -> std::ffi::c_int;
+type FnXrtXclbinGetUUID =
+    unsafe extern "C" fn(xhdl: *mut std::ffi::c_void, ret_uuid: *mut u8) -> std::ffi::c_int;
+type FnXrtPLKernelOpen = unsafe extern "C" fn(
+    dhdl: *mut std::ffi::c_void,
+    xclbin_id: *const u8,
+    name: *const std::ffi::c_char,
+) -> *mut std::ffi::c_void;
+type FnXrtKernelClose = unsafe extern "C" fn(khdl: *mut std::ffi::c_void) -> std::ffi::c_int;
+type FnXrtKernelArgGroupId =
+    unsafe extern "C" fn(khdl: *mut std::ffi::c_void, argno: std::ffi::c_int) -> std::ffi::c_int;
+type FnXrtRunOpen = unsafe extern "C" fn(khdl: *mut std::ffi::c_void) -> *mut std::ffi::c_void;
+type FnXrtRunClose = unsafe extern "C" fn(rhdl: *mut std::ffi::c_void) -> std::ffi::c_int;
+type FnXrtRunStart = unsafe extern "C" fn(rhdl: *mut std::ffi::c_void) -> std::ffi::c_int;
+type FnXrtRunWait = unsafe extern "C" fn(rhdl: *mut std::ffi::c_void) -> std::ffi::c_int;
+type FnXrtRunWaitFor =
+    unsafe extern "C" fn(rhdl: *mut std::ffi::c_void, timeout_ms: std::ffi::c_uint) -> std::ffi::c_int;
+type FnXrtRunState = unsafe extern "C" fn(rhdl: *mut std::ffi::c_void) -> std::ffi::c_int;
+type FnXrtRunSetArgPtr = unsafe extern "C" fn(
+    rhdl: *mut std::ffi::c_void,
+    index: std::ffi::c_int,
+    arg: *mut std::ffi::c_void,
+    ...
+) -> std::ffi::c_int;
+type FnXrtRunSetArgU32 = unsafe extern "C" fn(
+    rhdl: *mut std::ffi::c_void,
+    index: std::ffi::c_int,
+    arg: u32,
+    ...
+) -> std::ffi::c_int;
 
 /// Zero-dependency dynamic C-ABI loader for AMD XRT (`xrt_coreutil.dll`) on XDNA 2 NPU.
-/// Provides native device/BO/xclbin plumbing and hardware probing without shelling out to `xrt-smi`.
+/// Provides native device/BO/xclbin/kernel/run plumbing without shelling out to `xrt-smi`.
 pub struct XrtDirectContext {
     pub dll_path: String,
     pub device_index: u32,
@@ -388,11 +449,31 @@ pub struct XrtDirectContext {
     device_handle: *mut std::ffi::c_void,
     xrt_device_close: FnXrtDeviceClose,
     xrt_device_load_xclbin_file: FnXrtDeviceLoadXclbinFile,
+    xrt_device_load_xclbin_handle: Option<FnXrtDeviceLoadXclbinHandle>,
+    xrt_device_get_xclbin_uuid: Option<FnXrtDeviceGetXclbinUUID>,
     xrt_bo_alloc: FnXrtBOAlloc,
     xrt_bo_alloc_userptr: FnXrtBOAllocUserPtr,
     xrt_bo_free: FnXrtBOFree,
     xrt_bo_map: FnXrtBOMap,
     xrt_bo_sync: FnXrtBOSync,
+    xrt_bo_address: Option<FnXrtBOAddress>,
+    xrt_bo_size: Option<FnXrtBOSize>,
+    xrt_xclbin_alloc_filename: Option<FnXrtXclbinAllocFilename>,
+    xrt_xclbin_free_handle: Option<FnXrtXclbinFreeHandle>,
+    xrt_xclbin_get_num_kernels: Option<FnXrtXclbinGetNumKernels>,
+    xrt_xclbin_get_xsa_name: Option<FnXrtXclbinGetXSAName>,
+    xrt_xclbin_get_uuid: Option<FnXrtXclbinGetUUID>,
+    xrt_pl_kernel_open: Option<FnXrtPLKernelOpen>,
+    xrt_kernel_close: Option<FnXrtKernelClose>,
+    xrt_kernel_arg_group_id: Option<FnXrtKernelArgGroupId>,
+    xrt_run_open: Option<FnXrtRunOpen>,
+    xrt_run_close: Option<FnXrtRunClose>,
+    xrt_run_start: Option<FnXrtRunStart>,
+    xrt_run_wait: Option<FnXrtRunWait>,
+    xrt_run_wait_for: Option<FnXrtRunWaitFor>,
+    xrt_run_state: Option<FnXrtRunState>,
+    xrt_run_set_arg_ptr: Option<FnXrtRunSetArgPtr>,
+    xrt_run_set_arg_u32: Option<FnXrtRunSetArgU32>,
 }
 
 unsafe impl Send for XrtDirectContext {}
@@ -406,7 +487,21 @@ pub struct XrtBoHandle<'a> {
 impl<'a> XrtBoHandle<'a> {
     #[inline]
     pub fn size(&self) -> usize {
-        self.size
+        if let Some(f) = self.ctx.xrt_bo_size {
+            unsafe { f(self.handle) }
+        } else {
+            self.size
+        }
+    }
+
+    #[inline]
+    pub fn device_address(&self) -> Option<u64> {
+        self.ctx.xrt_bo_address.map(|f| unsafe { f(self.handle) })
+    }
+
+    #[inline]
+    pub fn raw_handle(&self) -> *mut std::ffi::c_void {
+        self.handle
     }
 
     #[inline]
@@ -516,6 +611,48 @@ impl XrtDirectContext {
             let xrt_bo_map: FnXrtBOMap = sym(loaded_mod, b"xrtBOMap\0")?;
             let xrt_bo_sync: FnXrtBOSync = sym(loaded_mod, b"xrtBOSync\0")?;
 
+            let sym_opt = |h: qwen4_hal_win32::HMODULE, name: &[u8]| -> *const std::ffi::c_void {
+                let p = qwen4_hal_win32::GetProcAddress(h, name.as_ptr());
+                p as *const std::ffi::c_void
+            };
+            macro_rules! load_opt {
+                ($ty:ty, $sym:literal) => {{
+                    let p = sym_opt(loaded_mod, $sym);
+                    if p.is_null() {
+                        None
+                    } else {
+                        Some(std::mem::transmute_copy::<*const std::ffi::c_void, $ty>(&p))
+                    }
+                }};
+            }
+            let xrt_device_load_xclbin_handle =
+                load_opt!(FnXrtDeviceLoadXclbinHandle, b"xrtDeviceLoadXclbinHandle\0");
+            let xrt_device_get_xclbin_uuid =
+                load_opt!(FnXrtDeviceGetXclbinUUID, b"xrtDeviceGetXclbinUUID\0");
+            let xrt_bo_address = load_opt!(FnXrtBOAddress, b"xrtBOAddress\0");
+            let xrt_bo_size = load_opt!(FnXrtBOSize, b"xrtBOSize\0");
+            let xrt_xclbin_alloc_filename =
+                load_opt!(FnXrtXclbinAllocFilename, b"xrtXclbinAllocFilename\0");
+            let xrt_xclbin_free_handle =
+                load_opt!(FnXrtXclbinFreeHandle, b"xrtXclbinFreeHandle\0");
+            let xrt_xclbin_get_num_kernels =
+                load_opt!(FnXrtXclbinGetNumKernels, b"xrtXclbinGetNumKernels\0");
+            let xrt_xclbin_get_xsa_name =
+                load_opt!(FnXrtXclbinGetXSAName, b"xrtXclbinGetXSAName\0");
+            let xrt_xclbin_get_uuid = load_opt!(FnXrtXclbinGetUUID, b"xrtXclbinGetUUID\0");
+            let xrt_pl_kernel_open = load_opt!(FnXrtPLKernelOpen, b"xrtPLKernelOpen\0");
+            let xrt_kernel_close = load_opt!(FnXrtKernelClose, b"xrtKernelClose\0");
+            let xrt_kernel_arg_group_id =
+                load_opt!(FnXrtKernelArgGroupId, b"xrtKernelArgGroupId\0");
+            let xrt_run_open = load_opt!(FnXrtRunOpen, b"xrtRunOpen\0");
+            let xrt_run_close = load_opt!(FnXrtRunClose, b"xrtRunClose\0");
+            let xrt_run_start = load_opt!(FnXrtRunStart, b"xrtRunStart\0");
+            let xrt_run_wait = load_opt!(FnXrtRunWait, b"xrtRunWait\0");
+            let xrt_run_wait_for = load_opt!(FnXrtRunWaitFor, b"xrtRunWaitFor\0");
+            let xrt_run_state = load_opt!(FnXrtRunState, b"xrtRunState\0");
+            let xrt_run_set_arg_ptr = load_opt!(FnXrtRunSetArgPtr, b"xrtRunSetArg\0");
+            let xrt_run_set_arg_u32 = load_opt!(FnXrtRunSetArgU32, b"xrtRunSetArg\0");
+
             let device_handle = xrt_device_open(device_index);
             if device_handle.is_null() {
                 return Err(format!("xrtDeviceOpen({device_index}) returned NULL"));
@@ -528,11 +665,31 @@ impl XrtDirectContext {
                 device_handle,
                 xrt_device_close,
                 xrt_device_load_xclbin_file,
+                xrt_device_load_xclbin_handle,
+                xrt_device_get_xclbin_uuid,
                 xrt_bo_alloc,
                 xrt_bo_alloc_userptr,
                 xrt_bo_free,
                 xrt_bo_map,
                 xrt_bo_sync,
+                xrt_bo_address,
+                xrt_bo_size,
+                xrt_xclbin_alloc_filename,
+                xrt_xclbin_free_handle,
+                xrt_xclbin_get_num_kernels,
+                xrt_xclbin_get_xsa_name,
+                xrt_xclbin_get_uuid,
+                xrt_pl_kernel_open,
+                xrt_kernel_close,
+                xrt_kernel_arg_group_id,
+                xrt_run_open,
+                xrt_run_close,
+                xrt_run_start,
+                xrt_run_wait,
+                xrt_run_wait_for,
+                xrt_run_state,
+                xrt_run_set_arg_ptr,
+                xrt_run_set_arg_u32,
             })
         }
     }
@@ -542,6 +699,15 @@ impl XrtDirectContext {
         Err("Direct-XRT xrt_coreutil.dll 仅在 Windows 目标启用".into())
     }
 
+    pub fn is_kernel_api_ready(&self) -> bool {
+        self.xrt_xclbin_alloc_filename.is_some()
+            && self.xrt_pl_kernel_open.is_some()
+            && self.xrt_run_open.is_some()
+            && self.xrt_run_start.is_some()
+            && self.xrt_run_wait_for.is_some()
+            && self.xrt_run_set_arg_ptr.is_some()
+    }
+
     pub fn probe_device_0() -> Result<XrtDirectProbe, String> {
         let ctx = Self::try_open(0)?;
         Ok(XrtDirectProbe {
@@ -549,6 +715,138 @@ impl XrtDirectContext {
             device_index: 0,
             device_opened: !ctx.device_handle.is_null(),
             bo_api_ready: true,
+            kernel_api_ready: ctx.is_kernel_api_ready(),
+        })
+    }
+
+    /// Inspect an `.xclbin` file via native XRT C-ABI (`xrtXclbinAllocFilename`).
+    pub fn inspect_xclbin_file(&self, path: &Path) -> Result<XclbinInfo, String> {
+        let alloc_fn = self
+            .xrt_xclbin_alloc_filename
+            .ok_or("xrtXclbinAllocFilename unavailable")?;
+        let free_fn = self
+            .xrt_xclbin_free_handle
+            .ok_or("xrtXclbinFreeHandle unavailable")?;
+        let size_bytes = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+        let c_path = std::ffi::CString::new(path.to_string_lossy().as_bytes())
+            .map_err(|e| format!("invalid xclbin path: {e}"))?;
+        let xhdl = unsafe { alloc_fn(c_path.as_ptr()) };
+        if xhdl.is_null() {
+            return Err(format!("xrtXclbinAllocFilename({}) returned NULL", path.display()));
+        }
+        let num_kernels = self
+            .xrt_xclbin_get_num_kernels
+            .map(|f| unsafe { f(xhdl) })
+            .unwrap_or(0);
+        let mut xsa_buf = [0u8; 128];
+        let mut ret_len: std::ffi::c_int = 0;
+        let xsa_name = if let Some(f) = self.xrt_xclbin_get_xsa_name {
+            let rc = unsafe {
+                f(
+                    xhdl,
+                    xsa_buf.as_mut_ptr() as *mut std::ffi::c_char,
+                    xsa_buf.len() as std::ffi::c_int,
+                    &mut ret_len,
+                )
+            };
+            if rc == 0 {
+                let nul = xsa_buf.iter().position(|&b| b == 0).unwrap_or(xsa_buf.len());
+                String::from_utf8_lossy(&xsa_buf[..nul]).trim().to_string()
+            } else {
+                String::new()
+            }
+        } else {
+            String::new()
+        };
+        let mut uuid = [0u8; 16];
+        let uuid_hex = if let Some(f) = self.xrt_xclbin_get_uuid {
+            let rc = unsafe { f(xhdl, uuid.as_mut_ptr()) };
+            if rc == 0 {
+                uuid.iter().map(|b| format!("{b:02x}")).collect()
+            } else {
+                String::new()
+            }
+        } else {
+            String::new()
+        };
+        unsafe {
+            let _ = free_fn(xhdl);
+        }
+        let file_name = path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or_default()
+            .to_string();
+        let family_dir = path
+            .parent()
+            .and_then(|p| p.file_name())
+            .and_then(|s| s.to_str())
+            .unwrap_or_default()
+            .to_string();
+        Ok(XclbinInfo {
+            path: path.to_path_buf(),
+            file_name,
+            family_dir,
+            xsa_name,
+            num_kernels,
+            uuid_hex,
+            size_bytes,
+        })
+    }
+
+    /// Load an `.xclbin` file and return its 16-byte UUID for opening kernels via `open_kernel`.
+    pub fn load_xclbin_with_uuid(&self, path: &Path) -> Result<[u8; 16], String> {
+        let mut uuid = [0u8; 16];
+        if let (Some(alloc_fn), Some(free_fn), Some(load_h), Some(uuid_fn)) = (
+            self.xrt_xclbin_alloc_filename,
+            self.xrt_xclbin_free_handle,
+            self.xrt_device_load_xclbin_handle,
+            self.xrt_xclbin_get_uuid,
+        ) {
+            let c_path = std::ffi::CString::new(path.to_string_lossy().as_bytes())
+                .map_err(|e| format!("invalid xclbin path: {e}"))?;
+            let xhdl = unsafe { alloc_fn(c_path.as_ptr()) };
+            if xhdl.is_null() {
+                return Err(format!("xrtXclbinAllocFilename({}) returned NULL", path.display()));
+            }
+            let rc_u = unsafe { uuid_fn(xhdl, uuid.as_mut_ptr()) };
+            let rc_l = unsafe { load_h(self.device_handle, xhdl) };
+            unsafe {
+                let _ = free_fn(xhdl);
+            }
+            if rc_l != 0 {
+                return Err(format!("xrtDeviceLoadXclbinHandle({}) failed rc={rc_l}", path.display()));
+            }
+            if rc_u != 0 {
+                return Err(format!("xrtXclbinGetUUID failed rc={rc_u}"));
+            }
+            return Ok(uuid);
+        }
+        self.load_xclbin_file(path)?;
+        if let Some(f) = self.xrt_device_get_xclbin_uuid {
+            let rc = unsafe { f(self.device_handle, uuid.as_mut_ptr()) };
+            if rc != 0 {
+                return Err(format!("xrtDeviceGetXclbinUUID failed rc={rc}"));
+            }
+        }
+        Ok(uuid)
+    }
+
+    pub fn open_kernel(
+        &self,
+        xclbin_uuid: &[u8; 16],
+        kernel_name: &str,
+    ) -> Result<XrtKernelHandle<'_>, String> {
+        let open_fn = self.xrt_pl_kernel_open.ok_or("xrtPLKernelOpen unavailable")?;
+        let c_name = std::ffi::CString::new(kernel_name)
+            .map_err(|e| format!("invalid kernel name: {e}"))?;
+        let khdl = unsafe { open_fn(self.device_handle, xclbin_uuid.as_ptr(), c_name.as_ptr()) };
+        if khdl.is_null() {
+            return Err(format!("xrtPLKernelOpen({kernel_name}) returned NULL"));
+        }
+        Ok(XrtKernelHandle {
+            ctx: self,
+            handle: khdl,
         })
     }
 
@@ -599,6 +897,228 @@ impl XrtDirectContext {
     }
 }
 
+pub struct XrtKernelHandle<'a> {
+    ctx: &'a XrtDirectContext,
+    handle: *mut std::ffi::c_void,
+}
+
+impl<'a> XrtKernelHandle<'a> {
+    pub fn arg_group_id(&self, argno: i32) -> Option<i32> {
+        self.ctx
+            .xrt_kernel_arg_group_id
+            .map(|f| unsafe { f(self.handle, argno) })
+    }
+
+    pub fn open_run(&self) -> Result<XrtRunHandle<'a>, String> {
+        let open_fn = self.ctx.xrt_run_open.ok_or("xrtRunOpen unavailable")?;
+        let rh = unsafe { open_fn(self.handle) };
+        if rh.is_null() {
+            return Err("xrtRunOpen returned NULL".into());
+        }
+        Ok(XrtRunHandle {
+            ctx: self.ctx,
+            handle: rh,
+        })
+    }
+}
+
+impl Drop for XrtKernelHandle<'_> {
+    fn drop(&mut self) {
+        if !self.handle.is_null() {
+            if let Some(close_fn) = self.ctx.xrt_kernel_close {
+                unsafe {
+                    let _ = close_fn(self.handle);
+                }
+            }
+            self.handle = std::ptr::null_mut();
+        }
+    }
+}
+
+pub struct XrtRunHandle<'a> {
+    ctx: &'a XrtDirectContext,
+    handle: *mut std::ffi::c_void,
+}
+
+impl<'a> XrtRunHandle<'a> {
+    pub fn set_arg_bo(&self, index: i32, bo: &XrtBoHandle<'_>) -> Result<(), String> {
+        let f = self
+            .ctx
+            .xrt_run_set_arg_ptr
+            .ok_or("xrtRunSetArg unavailable")?;
+        let rc = unsafe { f(self.handle, index, bo.raw_handle()) };
+        if rc != 0 {
+            return Err(format!("xrtRunSetArg(bo, idx={index}) failed rc={rc}"));
+        }
+        Ok(())
+    }
+
+    pub fn set_arg_u32(&self, index: i32, value: u32) -> Result<(), String> {
+        let f = self
+            .ctx
+            .xrt_run_set_arg_u32
+            .ok_or("xrtRunSetArg unavailable")?;
+        let rc = unsafe { f(self.handle, index, value) };
+        if rc != 0 {
+            return Err(format!("xrtRunSetArg(u32, idx={index}) failed rc={rc}"));
+        }
+        Ok(())
+    }
+
+    pub fn start(&self) -> Result<(), String> {
+        let f = self.ctx.xrt_run_start.ok_or("xrtRunStart unavailable")?;
+        let rc = unsafe { f(self.handle) };
+        if rc != 0 {
+            return Err(format!("xrtRunStart failed rc={rc}"));
+        }
+        Ok(())
+    }
+
+    pub fn wait(&self) -> Result<i32, String> {
+        let f = self.ctx.xrt_run_wait.ok_or("xrtRunWait unavailable")?;
+        Ok(unsafe { f(self.handle) })
+    }
+
+    pub fn wait_for_ms(&self, timeout_ms: u32) -> Result<i32, String> {
+        let f = self
+            .ctx
+            .xrt_run_wait_for
+            .ok_or("xrtRunWaitFor unavailable")?;
+        Ok(unsafe { f(self.handle, timeout_ms) })
+    }
+
+    pub fn state(&self) -> Option<i32> {
+        self.ctx.xrt_run_state.map(|f| unsafe { f(self.handle) })
+    }
+}
+
+impl Drop for XrtRunHandle<'_> {
+    fn drop(&mut self) {
+        if !self.handle.is_null() {
+            if let Some(close_fn) = self.ctx.xrt_run_close {
+                unsafe {
+                    let _ = close_fn(self.handle);
+                }
+            }
+            self.handle = std::ptr::null_mut();
+        }
+    }
+}
+
+/// Optional Direct-XRT custom matmul/draft dispatcher configured via
+/// `TRIFORGE_XRT_MATMUL_XCLBIN` + `TRIFORGE_XRT_MATMUL_KERNEL`.
+pub struct XrtMatmulDispatcher {
+    ctx: XrtDirectContext,
+    xclbin_uuid: [u8; 16],
+    pub xclbin_path: PathBuf,
+    pub kernel_name: String,
+}
+
+impl XrtMatmulDispatcher {
+    pub fn try_from_env() -> Result<Option<Self>, String> {
+        let Ok(xclbin_raw) = env::var("TRIFORGE_XRT_MATMUL_XCLBIN") else {
+            return Ok(None);
+        };
+        let xclbin_trimmed = xclbin_raw.trim();
+        if xclbin_trimmed.is_empty() {
+            return Ok(None);
+        }
+        let kernel_name = env::var("TRIFORGE_XRT_MATMUL_KERNEL")
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .ok_or("TRIFORGE_XRT_MATMUL_KERNEL must be set alongside TRIFORGE_XRT_MATMUL_XCLBIN")?;
+        let xclbin_path = PathBuf::from(xclbin_trimmed);
+        if !xclbin_path.is_file() {
+            return Err(format!("XCLBIN not found: {}", xclbin_path.display()));
+        }
+        let ctx = XrtDirectContext::try_open(0)?;
+        if !ctx.is_kernel_api_ready() {
+            return Err("xrt_coreutil.dll missing kernel/run APIs".into());
+        }
+        let xclbin_uuid = ctx.load_xclbin_with_uuid(&xclbin_path)?;
+        Ok(Some(Self {
+            ctx,
+            xclbin_uuid,
+            xclbin_path,
+            kernel_name,
+        }))
+    }
+
+    pub fn dispatch_bo_pair(&self, input: &XrtBoHandle<'_>, output: &XrtBoHandle<'_>, timeout_ms: u32) -> Result<i32, String> {
+        let kernel = self.ctx.open_kernel(&self.xclbin_uuid, &self.kernel_name)?;
+        let run = kernel.open_run()?;
+        run.set_arg_bo(0, input)?;
+        run.set_arg_bo(1, output)?;
+        run.start()?;
+        run.wait_for_ms(timeout_ms)
+    }
+}
+
+/// Discover local `.xclbin` binaries under `runtime/flm/xclbins` and `%USERPROFILE%\.flm`.
+/// Prioritizes `Qwen4-35B-A3B-NPU2` and `lm_head*.xclbin`.
+pub fn discover_local_xclbin_files() -> Vec<PathBuf> {
+    let mut roots: Vec<PathBuf> = Vec::new();
+    if let Ok(exe) = env::current_exe() {
+        for anc in exe.ancestors().take(5) {
+            roots.push(anc.join("runtime").join("flm").join("xclbins"));
+        }
+    }
+    if let Ok(cwd) = env::current_dir() {
+        roots.push(cwd.join("runtime").join("flm").join("xclbins"));
+    }
+    if let Ok(home) = env::var("USERPROFILE").or_else(|_| env::var("HOME")) {
+        roots.push(PathBuf::from(home).join(".flm"));
+    }
+    let mut found: Vec<PathBuf> = Vec::new();
+    let mut seen_dirs: Vec<PathBuf> = Vec::new();
+    fn walk(dir: &Path, depth: usize, out: &mut Vec<PathBuf>) {
+        if depth > 4 || !dir.is_dir() {
+            return;
+        }
+        let Ok(rd) = std::fs::read_dir(dir) else {
+            return;
+        };
+        for ent in rd.flatten() {
+            let p = ent.path();
+            if p.is_dir() {
+                walk(&p, depth + 1, out);
+            } else if p
+                .extension()
+                .and_then(|e| e.to_str())
+                .map(|e| e.eq_ignore_ascii_case("xclbin"))
+                .unwrap_or(false)
+            {
+                out.push(p);
+            }
+        }
+    }
+    for r in roots {
+        if !r.is_dir() {
+            continue;
+        }
+        let canon = std::fs::canonicalize(&r).unwrap_or_else(|_| r.clone());
+        if seen_dirs.contains(&canon) {
+            continue;
+        }
+        seen_dirs.push(canon);
+        walk(&r, 0, &mut found);
+    }
+    found.sort_by_key(|p| {
+        let s = p.to_string_lossy().to_ascii_lowercase();
+        let prio = if s.contains("qwen4-35b-a3b-npu2") {
+            0
+        } else if s.contains("lm_head") {
+            1
+        } else {
+            2
+        };
+        (prio, s)
+    });
+    found.dedup();
+    found
+}
+
 #[derive(Debug, Clone)]
 pub struct Xdna2ProbeReport {
     pub npu_device_detected: bool,
@@ -606,6 +1126,9 @@ pub struct Xdna2ProbeReport {
     pub driver_version: Option<String>,
     pub driver_meets_min_32_0_203_311: bool,
     pub xrt_direct_available: bool,
+    pub xrt_kernel_api_ready: bool,
+    pub local_xclbin_count: usize,
+    pub qwen4_xclbins: Vec<String>,
     pub flm_binary_path: Option<String>,
     pub flm_models_dir: String,
     pub installed_q4nx_models: Vec<String>,
@@ -623,6 +1146,9 @@ impl qwen4_json::ToJson for Xdna2ProbeReport {
             "driver_version": self.driver_version,
             "driver_meets_min_32_0_203_311": self.driver_meets_min_32_0_203_311,
             "xrt_direct_available": self.xrt_direct_available,
+            "xrt_kernel_api_ready": self.xrt_kernel_api_ready,
+            "local_xclbin_count": self.local_xclbin_count,
+            "qwen4_xclbins": self.qwen4_xclbins,
             "flm_binary_path": self.flm_binary_path,
             "flm_models_dir": self.flm_models_dir,
             "installed_q4nx_models": self.installed_q4nx_models,
@@ -704,9 +1230,20 @@ pub fn probe_xdna2_environment(flm_port: u16) -> Xdna2ProbeReport {
 
     let flm_bin = locate_executable("flm");
     let (mut npu_detected, mut npu_name, drv_ver) = probe_os_npu_driver();
-    let xrt_direct_available = XrtDirectContext::probe_device_0()
-        .map(|p| p.device_opened)
-        .unwrap_or(false);
+    let xrt_probe = XrtDirectContext::probe_device_0().ok();
+    let xrt_direct_available = xrt_probe.as_ref().map(|p| p.device_opened).unwrap_or(false);
+    let xrt_kernel_api_ready = xrt_probe.as_ref().map(|p| p.kernel_api_ready).unwrap_or(false);
+    let local_xclbins = discover_local_xclbin_files();
+    let local_xclbin_count = local_xclbins.len();
+    let qwen4_xclbins: Vec<String> = local_xclbins
+        .iter()
+        .filter(|p| {
+            p.to_string_lossy()
+                .to_ascii_lowercase()
+                .contains("qwen4-35b-a3b-npu2")
+        })
+        .filter_map(|p| p.file_name().and_then(|s| s.to_str()).map(String::from))
+        .collect();
     if xrt_direct_available && !npu_detected {
         npu_detected = true;
         npu_name = "AMD XDNA 2 NPU (Direct-XRT)".to_string();
@@ -726,6 +1263,9 @@ pub fn probe_xdna2_environment(flm_port: u16) -> Xdna2ProbeReport {
         driver_version: drv_ver,
         driver_meets_min_32_0_203_311: meets_min,
         xrt_direct_available,
+        xrt_kernel_api_ready,
+        local_xclbin_count,
+        qwen4_xclbins,
         flm_binary_path: flm_bin.map(|p| p.to_string_lossy().into_owned()),
         flm_models_dir: flm_models_path.to_string_lossy().into_owned(),
         installed_q4nx_models: installed_q4nx,
@@ -1013,7 +1553,7 @@ impl Default for FlmSidecarConfig {
     fn default() -> Self {
         Self {
             flm_bin: "flm".into(),
-            model_tag: "qwen3.5:4b".into(),
+            model_tag: "lfm3:1.7b".into(),
             local_model_dir: None,
             model_family: None,
             xclbin_folder: None,
@@ -1855,19 +2395,14 @@ mod tests {
 
     #[test]
     fn test_dflash2_and_cascade_profiles_admission_on_32gb() {
-        assert!(is_speculative_flm_tag("qwen3.5-dflash2:4b"));
         assert!(is_speculative_flm_tag("lfm3-dspark:1.7b"));
-        assert!(!is_speculative_flm_tag("qwen3.5:4b"));
-
-        let v_df = Q4nxMemoryAdmissionGuard::evaluate("qwen3.5-dflash2:4b", 4096, 8, 10.05, 27.79, 32.0);
-        assert!(v_df.admitted, "{}", v_df.reason);
-        assert!(v_df.estimated_npu_gib < 5.0);
-        // Redline 2 must use usable_os_ram_gib (27.79 - 4.2 - 10.05 = 13.54), NOT 32.0 - 4.2 - 10.05!
-        assert!((v_df.remaining_unified_headroom_gib - 13.54).abs() < 0.05, "headroom={}", v_df.remaining_unified_headroom_gib);
+        assert!(!is_speculative_flm_tag("lfm3:1.7b"));
 
         let v_08 = Q4nxMemoryAdmissionGuard::evaluate("qwen3.5:0.8b", 4096, 8, 10.05, 27.79, 32.0);
         assert!(v_08.admitted, "{}", v_08.reason);
         assert!(v_08.estimated_npu_gib < 2.2);
+        // Redline 2 must use usable_os_ram_gib (27.79 - 4.2 - 10.05 = 13.54), NOT 32.0 - 4.2 - 10.05!
+        assert!((v_08.remaining_unified_headroom_gib - 13.54).abs() < 0.05, "headroom={}", v_08.remaining_unified_headroom_gib);
 
         let v_ds = Q4nxMemoryAdmissionGuard::evaluate("lfm3-dspark:1.7b", 4096, 8, 10.05, 27.79, 32.0);
         assert!(v_ds.admitted, "{}", v_ds.reason);
@@ -1928,5 +2463,29 @@ mod tests {
         let v_full =
             Q4nxMemoryAdmissionGuard::evaluate("qwen4:35b-a3b", 4096, 8, 0.0, 27.79, 32.0);
         assert!(!v_full.admitted, "full 35B Q4NX must be rejected on 32GB");
+    }
+
+    #[test]
+    fn test_xrt_direct_kernel_api_and_local_xclbin_inspection() {
+        let Ok(ctx) = XrtDirectContext::try_open(0) else {
+            return;
+        };
+        assert!(ctx.is_kernel_api_ready(), "xrt_coreutil.dll should expose kernel/run APIs");
+        let xclbins = discover_local_xclbin_files();
+        if let Some(target) = xclbins
+            .iter()
+            .find(|p| p.to_string_lossy().contains("Qwen4-35B-A3B-NPU2") && p.to_string_lossy().contains("decode.xclbin"))
+            .or_else(|| xclbins.first())
+        {
+            let info = ctx
+                .inspect_xclbin_file(target)
+                .expect("inspect_xclbin_file failed");
+            eprintln!(
+                "XRT xclbin inspected: {} (family={}, xsa={}, kernels={}, uuid={})",
+                info.file_name, info.family_dir, info.xsa_name, info.num_kernels, info.uuid_hex
+            );
+            assert!(info.num_kernels > 0, "expected >=1 kernel in {}", target.display());
+            assert_eq!(info.uuid_hex.len(), 32, "expected 16-byte hex UUID");
+        }
     }
 }

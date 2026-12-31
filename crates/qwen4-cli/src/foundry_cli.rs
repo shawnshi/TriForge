@@ -16,7 +16,10 @@ use std::process::{Command, Stdio};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use qwen4_core::NpuRoutingPolicy;
+use qwen4_core::{
+    discover_gguf_shards, EnginePrecisionConfig, GdnStatePrecision, MultiShardGguf,
+    NpuRoutingPolicy, QsaKvPrecision,
+};
 use qwen4_hal_npu::{
     probe_xdna2_environment, FlmSidecarConfig, FlmSidecarSupervisor, NpuPowerMode,
     Q4nxMemoryAdmissionGuard, DEFAULT_FLM_PORT,
@@ -40,6 +43,8 @@ pub struct FoundryRuntimeConfig {
     pub idle_timeout_minutes: u64,
     pub cache_location: String,
     pub primary_model_dir: Option<String>,
+    pub ple_sidecar_path: Option<String>,
+    pub mmproj_path: Option<String>,
     pub npu_policy: String,
     pub npu_model: String,
     pub npu_pmode: String,
@@ -65,8 +70,10 @@ impl Default for FoundryRuntimeConfig {
             idle_timeout_minutes: 0,
             cache_location: default_cache,
             primary_model_dir: None,
+            ple_sidecar_path: None,
+            mmproj_path: None,
             npu_policy: "auto".to_string(),
-            npu_model: "qwen3.5:4b".to_string(),
+            npu_model: "lfm3:1.7b".to_string(),
             npu_pmode: "auto".to_string(),
             fast_npu_model: None,
             npu_idle_timeout_minutes: 5,
@@ -77,11 +84,9 @@ impl Default for FoundryRuntimeConfig {
             skip_vision: true,
             loaded_models: vec![
                 "unsloth/Qwen4-35B-A3B-unsloth-bnb-4bit".to_string(),
-                "qwen3.5:4b".to_string(),
             ],
             cached_models: vec![
                 "unsloth/Qwen4-35B-A3B-unsloth-bnb-4bit".to_string(),
-                "qwen3.5:4b".to_string(),
                 "lfm3:1.7b".to_string(),
             ],
         }
@@ -98,6 +103,8 @@ impl FoundryRuntimeConfig {
             idle_timeout_minutes: v.get_u64("idle_timeout_minutes", d.idle_timeout_minutes),
             cache_location: v.get_string("cache_location", &d.cache_location),
             primary_model_dir: v.get_opt_string("primary_model_dir"),
+            ple_sidecar_path: v.get_opt_string("ple_sidecar_path"),
+            mmproj_path: v.get_opt_string("mmproj_path"),
             npu_policy: v.get_string("npu_policy", &d.npu_policy),
             npu_model: v.get_string("npu_model", &d.npu_model),
             npu_pmode: v.get_string("npu_pmode", &d.npu_pmode),
@@ -123,6 +130,8 @@ impl ToJson for FoundryRuntimeConfig {
             "idle_timeout_minutes": self.idle_timeout_minutes,
             "cache_location": self.cache_location,
             "primary_model_dir": self.primary_model_dir,
+            "ple_sidecar_path": self.ple_sidecar_path,
+            "mmproj_path": self.mmproj_path,
             "npu_policy": self.npu_policy,
             "npu_model": self.npu_model,
             "npu_pmode": self.npu_pmode,
@@ -215,42 +224,16 @@ pub const BUILTIN_CATALOG: &[CatalogModelSpec] = &[
     },
     CatalogModelSpec {
         alias: "qwen4-35b-gguf",
-        id: "unsloth/Qwen4-35B-A3B-GGUF:UD-IQ4_XS",
+        id: "unsloth/Qwen4-35B-A3B-GGUF:UD-Q4_K_XL",
         device: "gpu",
         task: "chat",
-        engine_label: "Radeon 880M ROCm + SSD Lazy Engram",
-        format: "GGUF · UD-IQ4_XS + IQ4_NL Engram",
-        disk_gib: 32.00,
-        active_ram_gib: 17.70,
+        engine_label: "Zen 5 AVX-512 (GGUF K-Quant) + NVMe IOCP Engram",
+        format: "GGUF · UD-Q4_K_XL (25.1GB) + IQ4_NL Engram (11.5GB)",
+        disk_gib: 36.62,
+        active_ram_gib: 13.50,
         context_len: "1,048,576",
         license: "Apache-2.0",
-        notes: "17.7GB MoE 主权重 + 11.5GB SSD 懒加载 Engram，内置 MTP --spec-draft-n-max 2",
-    },
-    CatalogModelSpec {
-        alias: "qwen3.5-4b-npu",
-        id: "qwen3.5:4b",
-        device: "npu",
-        task: "chat",
-        engine_label: "AMD XDNA 2 NPU (FastFlowLM Q4NX)",
-        format: "Q4NX (W4A16 · 8-bit KV)",
-        disk_gib: 2.56,
-        active_ram_gib: 3.22,
-        context_len: "32,768",
-        license: "Apache-2.0",
-        notes: "32GB 机型首选 NPU 旁路常驻模型：可与 35B 主引擎零冲突并存，功耗 <3W",
-    },
-    CatalogModelSpec {
-        alias: "qwen3.5-4b-dflash2",
-        id: "qwen3.5-dflash2:4b",
-        device: "npu",
-        task: "chat",
-        engine_label: "AMD XDNA 2 NPU (DFlash2 + verify.xclbin)",
-        format: "Q4NX + DFlash2 (0.5B 并行块验证)",
-        disk_gib: 3.15,
-        active_ram_gib: 3.90,
-        context_len: "32,768",
-        license: "Apache-2.0",
-        notes: "激活 verify.xclbin 块扩散并行验证，单次读权校验多 Token，无损提速 2.5x-4x",
+        notes: "长期换代目标底座：Dynamic v3.5 imatrix 校准 + 非对称位宽 + 独立 11.52GB IQ4_NL Engram Sidecar",
     },
     CatalogModelSpec {
         alias: "qwen3.5-0.8b-npu",
@@ -455,7 +438,7 @@ pub fn resolve_catalog_model(query: &str) -> Option<&'static CatalogModelSpec> {
 
 /// 合并配置中的缓存记录与本机 `%USERPROFILE%\.flm\models` / `cache_location` 真实扫描结果
 
-/// 自动探测本地是否存在完整的 Q4NX 模型目录（含 `model.q4nx`，如 `D:\projects\TriForge\models\qwen3.5-4b-npu`）
+/// 自动探测本地是否存在完整的 Q4NX 模型目录（含 `model.q4nx`，如 `D:\projects\TriForge\models\lfm3-1.7b-npu`）
 pub fn resolve_local_npu_model_dir(
     cfg: &FoundryRuntimeConfig,
     tag_or_alias: &str,
@@ -521,10 +504,6 @@ pub fn resolve_local_npu_model_dir(
     if !lower.is_empty() {
         folder_hints.push(lower.clone());
         folder_hints.push(lower.replace(':', "-"));
-        if lower.contains("qwen3.5") && lower.contains("4b") {
-            folder_hints.push("qwen3.5-4b-npu".to_string());
-            folder_hints.push("Qwen3.5-4B-NPU2".to_string());
-        }
     }
 
     let mut roots = vec![PathBuf::from(&cfg.cache_location)];
@@ -566,15 +545,64 @@ pub fn resolve_local_npu_model_dir(
     None
 }
 
-/// 自动探测本地是否存在可用的 `Qwen4-35B-A3B-unsloth-bnb-4bit` Safetensors 权重目录
+pub const PRIMARY_BNB4_MODEL_ID: &str = "unsloth/Qwen4-35B-A3B-unsloth-bnb-4bit";
+pub const PRIMARY_GGUF_MODEL_ID: &str = "unsloth/Qwen4-35B-A3B-GGUF:UD-Q4_K_XL";
+
+/// 判断路径是否为**完整且未截断**的 GGUF 模型（拒收 `_headers/` 探测文件或未下载完分片）
+pub fn is_complete_gguf_path(path: &Path) -> bool {
+    if !MultiShardGguf::is_gguf_model_path(path) {
+        return false;
+    }
+    let Ok(shards) = discover_gguf_shards(path, None) else {
+        return false;
+    };
+    if shards.is_empty() {
+        return false;
+    }
+    let Ok(gguf) = MultiShardGguf::open_headers(&shards, false) else {
+        return false;
+    };
+    if gguf.tensors.is_empty() || gguf.shards.iter().any(|s| s.file_size_bytes == 0) {
+        return false;
+    }
+    gguf.tensors.iter().all(|t| {
+        let Some(shard) = gguf.shards.get(t.shard_idx) else {
+            return false;
+        };
+        let Some(end) = t.file_byte_offset.checked_add(t.byte_len) else {
+            return false;
+        };
+        end <= shard.file_size_bytes
+    })
+}
+
+fn is_safetensors_dir(path: &Path) -> bool {
+    path.join("model.safetensors.index.json").exists() || path.join("model.safetensors").exists()
+}
+
+fn default_gguf_candidates(cache_root: &Path) -> [PathBuf; 4] {
+    [
+        cache_root.join("Qwen4-35B-A3B-GGUF").join("UD-Q4_K_XL"),
+        cache_root.join("Qwen4-35B-A3B-GGUF"),
+        PathBuf::from(r"D:\Models\Qwen4-35B-A3B-GGUF\UD-Q4_K_XL"),
+        PathBuf::from(r"C:\Models\Qwen4-35B-A3B-GGUF\UD-Q4_K_XL"),
+    ]
+}
+
+/// 自动探测本地是否存在可用的主引擎权重（优先完整 GGUF，其次 Safetensors `bnb-4bit`）
 pub fn resolve_effective_primary_model_dir(cfg: &FoundryRuntimeConfig) -> Option<PathBuf> {
     if let Some(ref explicit) = cfg.primary_model_dir {
         let p = PathBuf::from(explicit);
-        if p.join("model.safetensors.index.json").exists() || p.join("model.safetensors").exists() {
+        if is_safetensors_dir(&p) || is_complete_gguf_path(&p) {
             return Some(p);
         }
     }
     let cache_root = Path::new(&cfg.cache_location);
+    for c in default_gguf_candidates(cache_root) {
+        if is_complete_gguf_path(&c) {
+            return Some(c);
+        }
+    }
     let candidates = [
         cache_root.join("qwen4-35b-bnb4"),
         cache_root.join("Qwen4-35B-A3B-unsloth-bnb-4bit"),
@@ -582,7 +610,7 @@ pub fn resolve_effective_primary_model_dir(cfg: &FoundryRuntimeConfig) -> Option
         PathBuf::from(r"C:\Models\Qwen4-35B-A3B-unsloth-bnb-4bit"),
     ];
     for c in candidates {
-        if c.join("model.safetensors.index.json").exists() || c.join("model.safetensors").exists() {
+        if is_safetensors_dir(&c) {
             return Some(c);
         }
     }
@@ -610,14 +638,30 @@ pub fn effective_cached_set(cfg: &FoundryRuntimeConfig) -> Vec<String> {
             }
         }
     }
+    if default_gguf_candidates(Path::new(&cfg.cache_location))
+        .iter()
+        .any(|c| is_complete_gguf_path(c))
+        && !set
+            .iter()
+            .any(|x| x.eq_ignore_ascii_case(PRIMARY_GGUF_MODEL_ID))
+    {
+        set.push(PRIMARY_GGUF_MODEL_ID.to_string());
+    }
     if let Some(ref dir) = cfg.primary_model_dir {
         let p = Path::new(dir);
-        if p.join("model.safetensors.index.json").exists() || p.join("model.safetensors").exists() {
+        if is_complete_gguf_path(p) {
             if !set
                 .iter()
-                .any(|x| x.eq_ignore_ascii_case("unsloth/Qwen4-35B-A3B-unsloth-bnb-4bit"))
+                .any(|x| x.eq_ignore_ascii_case(PRIMARY_GGUF_MODEL_ID))
             {
-                set.push("unsloth/Qwen4-35B-A3B-unsloth-bnb-4bit".to_string());
+                set.push(PRIMARY_GGUF_MODEL_ID.to_string());
+            }
+        } else if is_safetensors_dir(p) {
+            if !set
+                .iter()
+                .any(|x| x.eq_ignore_ascii_case(PRIMARY_BNB4_MODEL_ID))
+            {
+                set.push(PRIMARY_BNB4_MODEL_ID.to_string());
             }
         } else if let Some(pkg) = qwen4_hal_npu::inspect_local_q4nx_dir(p) {
             if !set
@@ -990,14 +1034,54 @@ pub fn spawn_detached_daemon(
 }
 
 pub fn resolve_compact_dense_q8(args: &[String]) -> bool {
-    if has_flag_any(args, "--dense-q8") {
+    if has_flag_any(args, "--high-precision") || has_flag_any(args, "--dense-q8") {
         return true;
     }
     if has_flag_any(args, "--dense-q4") {
         return false;
     }
-    env::var("TRIFORGE_DENSE_Q8").ok().as_deref() == Some("1")
+    env::var("TRIFORGE_HIGH_PRECISION").ok().as_deref() == Some("1")
+        || env::var("TRIFORGE_DENSE_Q8").ok().as_deref() == Some("1")
         || env::var("TRIFORGE_DENSE_Q4").ok().as_deref() == Some("0")
+}
+
+pub fn resolve_engine_precision(args: &[String]) -> EnginePrecisionConfig {
+    let mut cfg = if has_flag_any(args, "--high-precision") {
+        EnginePrecisionConfig::high_precision()
+    } else if has_flag_any(args, "--dense-q8") {
+        EnginePrecisionConfig::from_compact_dense_q8(true)
+    } else if has_flag_any(args, "--dense-q4") {
+        EnginePrecisionConfig::from_compact_dense_q8(false)
+    } else if env::var("TRIFORGE_HIGH_PRECISION").ok().as_deref() == Some("1") {
+        EnginePrecisionConfig::high_precision()
+    } else {
+        EnginePrecisionConfig::from_compact_dense_q8(resolve_compact_dense_q8(args))
+    };
+
+    match env::var("TRIFORGE_SENSITIVE_BF16").ok().as_deref() {
+        Some("1") | Some("true") | Some("on") => cfg.sensitive_bf16 = true,
+        Some("0") | Some("false") | Some("off") => cfg.sensitive_bf16 = false,
+        _ => {}
+    }
+    match env::var("TRIFORGE_KV_PRECISION")
+        .ok()
+        .map(|s| s.to_ascii_lowercase())
+        .as_deref()
+    {
+        Some("bf16") => cfg.qsa_kv_precision = QsaKvPrecision::Bf16,
+        Some("int4") => cfg.qsa_kv_precision = QsaKvPrecision::Int4,
+        _ => {}
+    }
+    match env::var("TRIFORGE_GDN_STATE")
+        .ok()
+        .map(|s| s.to_ascii_lowercase())
+        .as_deref()
+    {
+        Some("fp32") | Some("f32") => cfg.gdn_state_precision = GdnStatePrecision::Fp32,
+        Some("bf16") => cfg.gdn_state_precision = GdnStatePrecision::Bf16,
+        _ => {}
+    }
+    cfg
 }
 
 pub fn spawn_detached_daemon_with_opts(
@@ -1006,8 +1090,16 @@ pub fn spawn_detached_daemon_with_opts(
     idle_timeout_minutes: u64,
     auto_load_npu: bool,
 ) -> Result<DaemonStateRecord, String> {
-    let dense_q4 = !resolve_compact_dense_q8(&[]);
-    spawn_detached_daemon_full(host, port, idle_timeout_minutes, auto_load_npu, dense_q4)
+    let precision = resolve_engine_precision(&[]);
+    let ple_owned = load_config().ple_sidecar_path;
+    spawn_detached_daemon_full(
+        host,
+        port,
+        idle_timeout_minutes,
+        auto_load_npu,
+        precision,
+        ple_owned.as_deref().map(Path::new),
+    )
 }
 
 pub fn spawn_detached_daemon_full(
@@ -1015,7 +1107,8 @@ pub fn spawn_detached_daemon_full(
     port: u16,
     idle_timeout_minutes: u64,
     auto_load_npu: bool,
-    dense_q4: bool,
+    precision: EnginePrecisionConfig,
+    ple_sidecar_path: Option<&Path>,
 ) -> Result<DaemonStateRecord, String> {
     let exe = env::current_exe().map_err(|e| format!("无法定位当前可执行文件: {e}"))?;
     let mut cmd = Command::new(&exe);
@@ -1031,10 +1124,34 @@ pub fn spawn_detached_daemon_full(
     if auto_load_npu {
         cmd.arg("--auto-load-npu");
     }
-    if dense_q4 {
-        cmd.arg("--dense-q4");
-    } else {
+    if let Some(ple) = ple_sidecar_path {
+        let s = ple.to_string_lossy();
+        if !s.is_empty() {
+            cmd.args(["--ple", s.as_ref()]);
+        }
+    }
+    if let Some(mm) = load_config().mmproj_path {
+        if !mm.is_empty() {
+            cmd.args(["--mmproj", &mm]);
+        }
+    }
+    if precision.is_high_precision() {
+        cmd.arg("--high-precision");
+    } else if precision.compact_dense_q8 {
         cmd.arg("--dense-q8");
+    } else {
+        cmd.arg("--dense-q4");
+    }
+    if !precision.is_high_precision() {
+        if precision.sensitive_bf16 {
+            cmd.env("TRIFORGE_SENSITIVE_BF16", "1");
+        }
+        if precision.qsa_kv_precision == QsaKvPrecision::Int4 {
+            cmd.env("TRIFORGE_KV_PRECISION", "int4");
+        }
+        if precision.gdn_state_precision == GdnStatePrecision::Fp32 {
+            cmd.env("TRIFORGE_GDN_STATE", "fp32");
+        }
     }
     cmd.stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -1227,7 +1344,7 @@ pub fn handle_model_command(ctx: &CliContext, args: &[String]) -> i32 {
                 Some(&format!("FLM={}", if flm_live { "live" } else { "standby" })),
             );
             if table_rows.is_empty() {
-                println!("{}", ctx.dim("  （当前筛选条件下无匹配模型；执行 `triforge npu load qwen3.5-4b-npu` 可立即加载 NPU 模型）"));
+                println!("{}", ctx.dim("  （当前筛选条件下无匹配模型；执行 `triforge npu load lfm3-1.7b-npu` 可立即加载 NPU 模型）"));
             } else {
                 let tbl = ctx.render_table(
                     &["ALIAS", "SILICON", "TASK", "DISK", "WORKSET", "STATE", "MODEL ID"],
@@ -1534,6 +1651,12 @@ pub fn handle_server_command(
             if let Some(md) = flag_val(args, "--model-dir") {
                 cfg.primary_model_dir = Some(md);
             }
+            if let Some(ple) = flag_val(args, "--ple") {
+                cfg.ple_sidecar_path = if ple.is_empty() { None } else { Some(ple) };
+            }
+            if let Some(mm) = flag_val(args, "--mmproj") {
+                cfg.mmproj_path = if mm.is_empty() { None } else { Some(mm) };
+            }
             let _ = save_config(&cfg);
 
             let open_ui = has_flag(args, "--ui");
@@ -1578,14 +1701,15 @@ pub fn handle_server_command(
                 }));
             }
 
-            let dense_q4 = !resolve_compact_dense_q8(args);
-            let spin = SpinnerGuard::start(ctx, &format!("正在后台启动 TriForge 守护进程 ({}:{})...", cfg.host, cfg.port));
+            let precision = resolve_engine_precision(args);
+            let spin = SpinnerGuard::start(ctx, &format!("正在后台启动 TriForge 守护进程 ({}:{}, {})...", cfg.host, cfg.port, precision.profile_label()));
             match spawn_detached_daemon_full(
                 &cfg.host,
                 cfg.port,
                 cfg.idle_timeout_minutes,
                 auto_load_npu,
-                dense_q4,
+                precision,
+                cfg.ple_sidecar_path.as_deref().map(Path::new),
             ) {
                 Ok(rec) => {
                     let ui_url = format!("http://{}:{}/ui", rec.host, rec.bound_port);
@@ -1599,12 +1723,20 @@ pub fn handle_server_command(
                                 "openai_url": format!("http://{}:{}/v1", rec.host, rec.bound_port),
                                 "ui_url": ui_url,
                                 "idle_timeout_minutes": rec.idle_timeout_minutes,
+                                "precision_profile": precision.profile_label(),
                             })
                         );
                     } else {
                         spin.finish_ok(&format!("TriForge 后台守护进程已就绪 (PID={})", rec.pid));
                         println!("  OpenAI 兼容端点 : http://{}:{}/v1", rec.host, rec.bound_port);
                         println!("  可视化管理控制台 : {ui_url}");
+                        println!("  数值精度档位     : {} (dense={}, sensitive_bf16={}, kv={}, gdn={})",
+                            precision.profile_label(),
+                            if precision.compact_dense_q8 { "q8" } else { "q4" },
+                            precision.sensitive_bf16,
+                            precision.qsa_kv_precision.as_str(),
+                            precision.gdn_state_precision.as_str(),
+                        );
                         println!(
                             "  空闲超时策略     : {}",
                             if rec.idle_timeout_minutes == 0 {
@@ -1616,7 +1748,7 @@ pub fn handle_server_command(
                         println!(
                             "  {}",
                             ctx.dim(&format!(
-                                "下一步: 执行 `{} model load qwen3.5-4b-npu` 或在控制台顶部点击『加载 NPU』",
+                                "下一步: 执行 `{} model load lfm3-1.7b-npu` 或在控制台顶部点击『加载 NPU』",
                                 ctx.bin_name
                             ))
                         );
@@ -2078,10 +2210,18 @@ pub fn handle_config_command(ctx: &CliContext, args: &[String]) -> i32 {
                 cfg.primary_model_dir = if md.is_empty() { None } else { Some(md) };
                 changed = true;
             }
+            if let Some(ple) = flag_val(args, "--ple") {
+                cfg.ple_sidecar_path = if ple.is_empty() { None } else { Some(ple) };
+                changed = true;
+            }
+            if let Some(mm) = flag_val(args, "--mmproj") {
+                cfg.mmproj_path = if mm.is_empty() { None } else { Some(mm) };
+                changed = true;
+            }
             if !changed {
                 ctx.print_error(
                     "未检测到任何配置参数",
-                    Some("可用标志: --host --port --flm-port --idle-timeout --npu-policy --npu-model --fast-npu-model --npu-idle-timeout --npu-ctx-len --npu-text-only --npu-pmode --mtp-draft --cache-dir --model-dir"),
+                    Some("可用标志: --host --port --flm-port --idle-timeout --npu-policy --npu-model --fast-npu-model --npu-idle-timeout --npu-ctx-len --npu-text-only --npu-pmode --mtp-draft --cache-dir --model-dir --ple --mmproj"),
                 );
                 return 2;
             }
@@ -2104,6 +2244,8 @@ pub fn handle_config_command(ctx: &CliContext, args: &[String]) -> i32 {
                     "npu_text_only": cfg.npu_text_only,
                     "fast_npu_model": cfg.fast_npu_model,
                     "mtp_draft_depth": cfg.mtp_draft_depth,
+                    "ple_sidecar_path": cfg.ple_sidecar_path,
+                    "mmproj_path": cfg.mmproj_path,
                 })
                 .to_string(),
             );
@@ -2148,7 +2290,7 @@ pub fn handle_status_or_report(ctx: &CliContext, force_json: bool, args: &[Strin
 
         if as_json {
             let rep = json!({
-                "version": "2.1.3",
+                "version": "2.2.0",
                 "config_path": config_file_path().to_string_lossy().into_owned(),
                 "daemon": daemon,
                 "live_loaded_models": live_loaded,
@@ -2183,7 +2325,7 @@ pub fn handle_status_or_report(ctx: &CliContext, force_json: bool, args: &[Strin
             print!("\x1b[2J\x1b[H");
         }
         ctx.print_section(
-            "TriForge HyperEngine v2.1.3 · 三硅实时控制面",
+            "TriForge HyperEngine v2.2.0 · 三硅实时控制面",
             Some(if watch { "WATCH 1.0s (Ctrl+C 退出)" } else { "Foundry Local CLI" }),
         );
         print_server_status(ctx, &cfg);
@@ -2237,7 +2379,7 @@ pub fn handle_run_or_chat(ctx: &CliContext, verb: &str, args: &[String]) -> i32 
         || !live_loaded.is_empty()
         || resolve_local_npu_model_dir(&cfg, &cfg.npu_model).is_some()
     {
-        "qwen3.5-4b-npu"
+        "lfm3-1.7b-npu"
     } else {
         "qwen4-35b-bnb4"
     };
@@ -2361,7 +2503,7 @@ pub fn handle_run_or_chat(ctx: &CliContext, verb: &str, args: &[String]) -> i32 
             match parts[0] {
                 "/exit" | "/quit" => break,
                 "/help" => {
-                    println!("  /model <alias>     切换模型（如 qwen3.5-4b-npu / qwen4-35b-bnb4）");
+                    println!("  /model <alias>     切换模型（如 lfm3-1.7b-npu / qwen4-35b-bnb4）");
                     println!("  /effort <mode>     切换思考强度（auto | off | low | high | xhigh）");
                     println!("  /clear             清空多轮对话历史");
                     println!("  /history           查看当前对话轮数与摘要");
@@ -2774,7 +2916,7 @@ pub fn handle_npu_lifecycle(ctx: &CliContext, verb: &str, args: &[String]) -> i3
             let explicit_dir = flag_val(args, "--model-dir");
             let positional = first_positional_arg(args);
             let default_target = if cfg.npu_model.trim().is_empty() {
-                "qwen3.5:4b".to_string()
+                "lfm3:1.7b".to_string()
             } else {
                 cfg.npu_model.clone()
             };
@@ -2878,6 +3020,8 @@ fn first_positional_arg(args: &[String]) -> Option<String> {
         if matches!(
             a.as_str(),
             "--model-dir"
+                | "--ple"
+                | "--mmproj"
                 | "--pmode"
                 | "--device"
                 | "--type"
@@ -2923,16 +3067,93 @@ mod tests {
 
     #[test]
     fn test_resolve_local_npu_dir_never_hijacks_dflash2_or_08b() {
-        let mut cfg = FoundryRuntimeConfig::default();
-        let fake_dir = PathBuf::from(r"D:\projects\TriForge\models\qwen3.5-4b-npu");
-        if fake_dir.is_dir() {
-            cfg.primary_model_dir = Some(fake_dir.to_string_lossy().into_owned());
-        }
-        assert!(resolve_local_npu_model_dir(&cfg, "qwen3.5-dflash2:4b").is_none());
+        let cfg = FoundryRuntimeConfig::default();
         assert!(resolve_local_npu_model_dir(&cfg, "lfm3-dspark:1.7b").is_none());
         assert!(resolve_local_npu_model_dir(&cfg, "qwen3.5:0.8b").is_none());
-        assert!(resolve_catalog_model("qwen3.5-4b-dflash2").is_some());
+        assert!(resolve_catalog_model("qwen3.5:4b").is_none());
+        assert!(resolve_catalog_model("qwen3.5-4b-npu").is_none());
+        assert!(resolve_catalog_model("qwen3.5-dflash2:4b").is_none());
         assert!(resolve_catalog_model("qwen3.5-0.8b-npu").is_some());
         assert!(resolve_catalog_model("lfm3-1.7b-dspark").is_some());
+    }
+
+    fn write_minimal_synthetic_gguf(path: &Path, payload_len: usize, declared_data_len: usize) {
+        let mut buf = Vec::new();
+        buf.extend_from_slice(b"GGUF");
+        buf.extend_from_slice(&3u32.to_le_bytes()); // version
+        buf.extend_from_slice(&1u64.to_le_bytes()); // tensor_count
+        buf.extend_from_slice(&1u64.to_le_bytes()); // kv_count
+
+        // KV: general.architecture = "qwen4exp"
+        let key = b"general.architecture";
+        buf.extend_from_slice(&(key.len() as u64).to_le_bytes());
+        buf.extend_from_slice(key);
+        buf.extend_from_slice(&8u32.to_le_bytes()); // STRING
+        let val = b"qwen4exp";
+        buf.extend_from_slice(&(val.len() as u64).to_le_bytes());
+        buf.extend_from_slice(val);
+
+        // Tensor: token_embd.weight F32 [declared_data_len / 4]
+        let tname = b"token_embd.weight";
+        buf.extend_from_slice(&(tname.len() as u64).to_le_bytes());
+        buf.extend_from_slice(tname);
+        buf.extend_from_slice(&1u32.to_le_bytes()); // n_dims
+        buf.extend_from_slice(&((declared_data_len / 4) as u64).to_le_bytes());
+        buf.extend_from_slice(&0u32.to_le_bytes()); // GGML_TYPE_F32
+        buf.extend_from_slice(&0u64.to_le_bytes()); // offset
+
+        // Align data section to 32 bytes
+        while buf.len() % 32 != 0 {
+            buf.push(0);
+        }
+        buf.resize(buf.len() + payload_len, 0);
+        fs::write(path, &buf).unwrap();
+    }
+
+    #[test]
+    fn test_is_complete_gguf_rejects_truncated_and_prefers_complete_gguf() {
+        let base = env::temp_dir().join(format!(
+            "triforge_phase4_gguf_detect_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        let cache = base.join("cache");
+        let st_dir = cache.join("Qwen4-35B-A3B-unsloth-bnb-4bit");
+        let gguf_dir = cache.join("Qwen4-35B-A3B-GGUF").join("UD-Q4_K_XL");
+        fs::create_dir_all(&st_dir).unwrap();
+        fs::create_dir_all(&gguf_dir).unwrap();
+        fs::write(st_dir.join("model.safetensors.index.json"), "{}").unwrap();
+
+        // Truncated GGUF (declares 64 bytes of F32, only 16 bytes present) must be rejected.
+        let trunc_file = gguf_dir.join("Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00001.gguf");
+        write_minimal_synthetic_gguf(&trunc_file, 16, 64);
+        assert!(!is_complete_gguf_path(&gguf_dir));
+
+        let mut cfg = FoundryRuntimeConfig::default();
+        cfg.cache_location = cache.to_string_lossy().into_owned();
+        cfg.primary_model_dir = None;
+        assert_eq!(resolve_effective_primary_model_dir(&cfg), Some(st_dir.clone()));
+
+        // Complete GGUF must be accepted and preferred over Safetensors.
+        write_minimal_synthetic_gguf(&trunc_file, 64, 64);
+        assert!(is_complete_gguf_path(&gguf_dir));
+        assert_eq!(resolve_effective_primary_model_dir(&cfg), Some(gguf_dir.clone()));
+        let cached = effective_cached_set(&cfg);
+        assert!(cached.iter().any(|x| x.eq_ignore_ascii_case(PRIMARY_GGUF_MODEL_ID)));
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_foundry_config_ple_sidecar_roundtrip() {
+        let mut cfg = FoundryRuntimeConfig::default();
+        assert_eq!(cfg.ple_sidecar_path, None);
+        cfg.ple_sidecar_path = Some(r"D:\Models\ple-iq4_nl.gguf".to_string());
+        let encoded = cfg.to_json();
+        let decoded = FoundryRuntimeConfig::from_json(&encoded);
+        assert_eq!(
+            decoded.ple_sidecar_path.as_deref(),
+            Some(r"D:\Models\ple-iq4_nl.gguf")
+        );
     }
 }

@@ -230,7 +230,7 @@ fn pack_nf4_view_into_q3_panels_scalar(view: &Nf4QuantStateView<'_>, dst: &mut [
 }
 
 #[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi")]
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,avx512dq")]
 unsafe fn pack_nf4_view_into_q3_panels_avx512(view: &Nf4QuantStateView<'_>, dst: &mut [u8]) {
     use std::arch::x86_64::*;
 
@@ -528,7 +528,7 @@ fn q3_rows_batched_scalar(
 }
 
 #[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,avx512vnni,fma")]
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,avx512vnni,fma,avx512dq")]
 unsafe fn q3_rows_gemv_4x_vbmi_vnni(
     mat: CompactQ3MatrixView<'_>,
     qx_batch: &[QuantActBlock64],
@@ -621,7 +621,7 @@ unsafe fn q3_rows_gemv_4x_vbmi_vnni(
 }
 
 #[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,avx512vnni,fma")]
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,avx512vnni,fma,avx512dq")]
 unsafe fn q3_rows_gemm_2x_vbmi_vnni(
     mat: CompactQ3MatrixView<'_>,
     qx_batch: &[QuantActBlock64],
@@ -744,7 +744,7 @@ unsafe fn q3_rows_gemm_2x_vbmi_vnni(
 }
 
 #[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,avx512vnni,fma")]
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,avx512vnni,fma,avx512dq")]
 #[inline]
 unsafe fn q3_4rows_k_tile<const K: usize>(
     mat: CompactQ3MatrixView<'_>,
@@ -855,7 +855,7 @@ unsafe fn q3_4rows_k_tile<const K: usize>(
 }
 
 #[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,avx512vnni,fma")]
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,avx512vnni,fma,avx512dq")]
 unsafe fn q3_rows_batched_vbmi_vnni(
     mat: CompactQ3MatrixView<'_>,
     qx_batch: &[QuantActBlock64],

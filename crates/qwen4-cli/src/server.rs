@@ -23,14 +23,14 @@ use qwen4_core::{
 use qwen4_hal_npu::NpuPowerMode;
 use qwen4_hal_win32::{query_memory_telemetry, query_power_supply_telemetry};
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use crate::foundry_cli::{
     append_daemon_log, check_catalog_admission, clear_daemon_state, compute_loaded_memory,
     daemon_log_path, effective_cached_set, load_config, now_unix_secs, open_browser_url,
     read_last_log_lines, resolve_catalog_model, resolve_effective_primary_model_dir,
     resolve_local_npu_model_dir, save_config, spawn_detached_daemon, write_daemon_state,
-    DaemonStateRecord, BUILTIN_CATALOG,
+    DaemonStateRecord, BUILTIN_CATALOG, PRIMARY_BNB4_MODEL_ID, PRIMARY_GGUF_MODEL_ID,
 };
 
 const EMBEDDED_CONSOLE_HTML: &str = include_str!("../ui/console.html");
@@ -419,7 +419,13 @@ struct HealthResponse<'a> {
     runtime: &'a str,
     bound_port: u16,
     primary_model: &'a str,
+    weight_backend: &'a str,
     safetensors_loaded: bool,
+    gguf_loaded: bool,
+    gguf_architecture: &'a str,
+    gguf_shards: usize,
+    gguf_tensors: usize,
+    engram_format: &'a str,
     rocm_gfx1150_active: bool,
     rocm_kernel_dispatches: u64,
     silicon_route: &'a str,
@@ -431,28 +437,42 @@ struct HealthResponse<'a> {
     moe_warm_experts: usize,
     moe_total_experts: usize,
     moe_prefetch_completed: bool,
+    precision_profile: &'a str,
+    qsa_kv_precision: &'a str,
+    gdn_state_precision: &'a str,
+    sensitive_bf16: bool,
 }
 
 impl<'a> ToJson for HealthResponse<'a> {
     fn to_json(&self) -> Value {
-        json!({
-            "status": self.status,
-            "runtime": self.runtime,
-            "bound_port": self.bound_port,
-            "primary_model": self.primary_model,
-            "safetensors_loaded": self.safetensors_loaded,
-            "rocm_gfx1150_active": self.rocm_gfx1150_active,
-            "rocm_kernel_dispatches": self.rocm_kernel_dispatches,
-            "silicon_route": self.silicon_route,
-            "avx512_bf16": self.avx512_bf16,
-            "xdna2_npu_policy": self.xdna2_npu_policy,
-            "xdna2_flm_sidecar_live": self.xdna2_flm_sidecar_live,
-            "on_battery": self.on_battery,
-            "usable_ram_gib": self.usable_ram_gib,
-            "moe_warm_experts": self.moe_warm_experts,
-            "moe_total_experts": self.moe_total_experts,
-            "moe_prefetch_completed": self.moe_prefetch_completed,
-        })
+        let mut m = qwen4_json::Map::new();
+        m.insert("status".into(), self.status.to_json());
+        m.insert("runtime".into(), self.runtime.to_json());
+        m.insert("bound_port".into(), self.bound_port.to_json());
+        m.insert("primary_model".into(), self.primary_model.to_json());
+        m.insert("weight_backend".into(), self.weight_backend.to_json());
+        m.insert("safetensors_loaded".into(), self.safetensors_loaded.to_json());
+        m.insert("gguf_loaded".into(), self.gguf_loaded.to_json());
+        m.insert("gguf_architecture".into(), self.gguf_architecture.to_json());
+        m.insert("gguf_shards".into(), self.gguf_shards.to_json());
+        m.insert("gguf_tensors".into(), self.gguf_tensors.to_json());
+        m.insert("engram_format".into(), self.engram_format.to_json());
+        m.insert("rocm_gfx1150_active".into(), self.rocm_gfx1150_active.to_json());
+        m.insert("rocm_kernel_dispatches".into(), self.rocm_kernel_dispatches.to_json());
+        m.insert("silicon_route".into(), self.silicon_route.to_json());
+        m.insert("avx512_bf16".into(), self.avx512_bf16.to_json());
+        m.insert("xdna2_npu_policy".into(), self.xdna2_npu_policy.to_json());
+        m.insert("xdna2_flm_sidecar_live".into(), self.xdna2_flm_sidecar_live.to_json());
+        m.insert("on_battery".into(), self.on_battery.to_json());
+        m.insert("usable_ram_gib".into(), self.usable_ram_gib.to_json());
+        m.insert("moe_warm_experts".into(), self.moe_warm_experts.to_json());
+        m.insert("moe_total_experts".into(), self.moe_total_experts.to_json());
+        m.insert("moe_prefetch_completed".into(), self.moe_prefetch_completed.to_json());
+        m.insert("precision_profile".into(), self.precision_profile.to_json());
+        m.insert("qsa_kv_precision".into(), self.qsa_kv_precision.to_json());
+        m.insert("gdn_state_precision".into(), self.gdn_state_precision.to_json());
+        m.insert("sensitive_bf16".into(), self.sensitive_bf16.to_json());
+        Value::Object(m)
     }
 }
 
@@ -490,7 +510,7 @@ pub fn serve_openai_http(
     );
 
     println!(
-        "[TriForge 三硅裸金属服务就绪 v2.1.3]\n  OpenAI API : http://{host}:{bound_port}/v1\n  Web 控制台 : http://{host}:{bound_port}/ui"
+        "[TriForge 三硅裸金属服务就绪 v2.2.0]\n  OpenAI API : http://{host}:{bound_port}/v1\n  Web 控制台 : http://{host}:{bound_port}/ui"
     );
     if open_ui_on_ready {
         open_browser_url(&format!("http://{host}:{bound_port}/ui"));
@@ -666,23 +686,74 @@ fn handle_connection(
             handle_admin_post_cli(&mut stream, &body_bytes, &engine, &scheduler, &ctrl)
         }
         ("GET", "/health") | ("GET", "/v1/hardware") => {
-            let (st_loaded, rocm_active, rocm_dispatches, silicon_route, avx512_bf16, moe_warm, moe_total, moe_done) =
-                match engine.try_lock() {
-                    Ok(g) => {
-                        let (w, t, d) = g.bg_moe_prefetch_stats();
-                        (
-                            g.safetensors.is_some(),
-                            g.rocm_prefill_active,
-                            g.rocm_kernel_dispatches,
-                            g.active_silicon_route_label(),
-                            g.isa.avx512bf16,
-                            w,
-                            t,
-                            d,
-                        )
-                    }
-                    Err(_) => (false, false, 0, "zen5-avx512", false, 0, 0, false),
-                };
+            let (
+                weight_backend,
+                st_loaded,
+                gguf_loaded,
+                gguf_arch,
+                gguf_shards,
+                gguf_tensors,
+                engram_format,
+                rocm_active,
+                rocm_dispatches,
+                silicon_route,
+                avx512_bf16,
+                moe_warm,
+                moe_total,
+                moe_done,
+                precision_profile,
+                qsa_kv_precision,
+                gdn_state_precision,
+                sensitive_bf16,
+            ) = match engine.try_lock() {
+                Ok(g) => {
+                    let (w, t, d) = g.bg_moe_prefetch_stats();
+                    let (g_arch, g_shards, g_tensors) = g
+                        .gguf_summary()
+                        .map(|(a, s, n)| (a.to_string(), s, n))
+                        .unwrap_or_default();
+                    (
+                        g.weight_backend_label(),
+                        g.safetensors.is_some(),
+                        g.gguf.is_some(),
+                        g_arch,
+                        g_shards,
+                        g_tensors,
+                        g.engram_format_label(),
+                        g.rocm_prefill_active,
+                        g.rocm_kernel_dispatches,
+                        g.active_silicon_route_label(),
+                        g.isa.avx512bf16,
+                        w,
+                        t,
+                        d,
+                        g.precision.profile_label(),
+                        g.precision.qsa_kv_precision.as_str(),
+                        g.precision.gdn_state_precision.as_str(),
+                        g.precision.sensitive_bf16,
+                    )
+                }
+                Err(_) => (
+                    "unloaded",
+                    false,
+                    false,
+                    String::new(),
+                    0,
+                    0,
+                    "none",
+                    false,
+                    0,
+                    "zen5-avx512",
+                    false,
+                    0,
+                    0,
+                    false,
+                    "dense-q4",
+                    "bf16",
+                    "bf16",
+                    false,
+                ),
+            };
             let (policy_str, flm_client_opt) = match scheduler.try_lock() {
                 Ok(s_guard) => (
                     s_guard.cfg.policy.as_str(),
@@ -698,12 +769,23 @@ fn handle_connection(
             let ram_gib = query_memory_telemetry()
                 .map(|m| m.total_usable_gib())
                 .unwrap_or(27.8);
+            let primary_model = if gguf_loaded {
+                PRIMARY_GGUF_MODEL_ID
+            } else {
+                PRIMARY_BNB4_MODEL_ID
+            };
             let payload = qwen4_json::to_string(&HealthResponse {
                 status: "ok",
-                runtime: "triforge-rust-hyperengine-v2.1.3-zero-deps",
+                runtime: "triforge-rust-hyperengine-v2.2.0-zero-deps",
                 bound_port: ctrl.bound_port,
-                primary_model: "unsloth/Qwen4-35B-A3B-unsloth-bnb-4bit",
+                primary_model,
+                weight_backend,
                 safetensors_loaded: st_loaded,
+                gguf_loaded,
+                gguf_architecture: &gguf_arch,
+                gguf_shards,
+                gguf_tensors,
+                engram_format,
                 rocm_gfx1150_active: rocm_active,
                 rocm_kernel_dispatches: rocm_dispatches,
                 silicon_route,
@@ -715,6 +797,10 @@ fn handle_connection(
                 moe_warm_experts: moe_warm,
                 moe_total_experts: moe_total,
                 moe_prefetch_completed: moe_done,
+                precision_profile,
+                qsa_kv_precision,
+                gdn_state_precision,
+                sensitive_bf16,
             });
             write_json(&mut stream, 200, &payload)
         }
@@ -788,6 +874,7 @@ fn handle_connection(
                 )
             }
         }
+        ("POST", "/v1/eval/logprobs") => handle_eval_logprobs(&mut stream, &body_bytes, engine),
         ("POST", "/v1/chat/completions") => {
             let raw_json_val: Value = match qwen4_json::parse_slice(&body_bytes) {
                 Ok(v) => v,
@@ -831,10 +918,49 @@ fn handle_admin_get_state(
     let mem = query_memory_telemetry().ok();
     let usable_gib = mem.map(|m| m.total_usable_gib()).unwrap_or(27.80);
     let avail_gib = mem.map(|m| m.available_gib()).unwrap_or(18.00);
-    let (mtp_depth, safetensors_mounted, vision_mounted) = engine
+    let (
+        mtp_depth,
+        safetensors_mounted,
+        vision_mounted,
+        weight_backend,
+        gguf_loaded,
+        gguf_arch,
+        gguf_shards,
+        gguf_tensors,
+        engram_format,
+        precision_profile,
+    ) = engine
         .lock()
-        .map(|g| (g.mtp_draft_depth, g.bound.is_some(), g.is_vision_mounted()))
-        .unwrap_or((cfg.mtp_draft_depth, false, false));
+        .map(|g| {
+            let (g_arch, g_shards, g_tensors) = g
+                .gguf_summary()
+                .map(|(a, s, n)| (a.to_string(), s, n))
+                .unwrap_or_default();
+            (
+                g.mtp_draft_depth,
+                g.bound.is_some(),
+                g.is_vision_mounted(),
+                g.weight_backend_label(),
+                g.gguf.is_some(),
+                g_arch,
+                g_shards,
+                g_tensors,
+                g.engram_format_label(),
+                g.precision.profile_label(),
+            )
+        })
+        .unwrap_or((
+            cfg.mtp_draft_depth,
+            false,
+            false,
+            "unloaded",
+            false,
+            String::new(),
+            0,
+            0,
+            "none",
+            "dense-q4",
+        ));
     let (policy_str, flm_port, flm_client_opt, flm_bin_ok, flm_child_running, active_npu_model) = {
         let mut sg = scheduler.lock().unwrap();
         let fp = sg
@@ -904,35 +1030,59 @@ fn handle_admin_get_state(
         effective_loaded_models.push(cfg.npu_model.clone());
     }
 
-    let state_json = json!({
-        "running": true,
-        "pid": ctrl.pid,
-        "host": ctrl.host,
-        "port": ctrl.bound_port,
-        "uptime_sec": now_unix_secs().saturating_sub(ctrl.started_unix_sec),
-        "idle_timeout_minutes": ctrl.idle_timeout_minutes.load(Ordering::Relaxed),
-        "flm_port": flm_port,
-        "flm_sidecar_live": flm_live,
-        "flm_sidecar_starting": flm_starting,
-        "active_npu_model": active_npu_model,
-        "fast_npu_model": cfg.fast_npu_model,
-        "npu_speculative_active": qwen4_hal_npu::is_speculative_flm_tag(&active_npu_model),
-        "flm_binary_detected": flm_bin_ok,
-        "safetensors_mounted": safetensors_mounted,
-        "vision_encoder_mounted": vision_mounted,
-        "primary_model_dir": effective_model_dir,
-        "npu_policy": policy_str,
-        "npu_pmode": pmode,
-        "mtp_draft_depth": mtp_depth,
-        "on_battery": pwr.on_battery,
-        "battery_percent": pwr.battery_percent,
-        "usable_ram_gib": (usable_gib * 100.0).round() / 100.0,
-        "available_ram_gib": (avail_gib * 100.0).round() / 100.0,
-        "cache_location": cfg.cache_location,
-        "loaded_models": effective_loaded_models,
-        "cached_models": cached,
-        "recent_logs": logs,
-    });
+    let mut state_map = qwen4_json::Map::new();
+    state_map.insert("running".into(), true.to_json());
+    state_map.insert("pid".into(), ctrl.pid.to_json());
+    state_map.insert("host".into(), ctrl.host.to_json());
+    state_map.insert("port".into(), ctrl.bound_port.to_json());
+    state_map.insert(
+        "uptime_sec".into(),
+        now_unix_secs().saturating_sub(ctrl.started_unix_sec).to_json(),
+    );
+    state_map.insert(
+        "idle_timeout_minutes".into(),
+        ctrl.idle_timeout_minutes.load(Ordering::Relaxed).to_json(),
+    );
+    state_map.insert("flm_port".into(), flm_port.to_json());
+    state_map.insert("flm_sidecar_live".into(), flm_live.to_json());
+    state_map.insert("flm_sidecar_starting".into(), flm_starting.to_json());
+    state_map.insert("active_npu_model".into(), active_npu_model.to_json());
+    state_map.insert("fast_npu_model".into(), cfg.fast_npu_model.to_json());
+    state_map.insert(
+        "npu_speculative_active".into(),
+        qwen4_hal_npu::is_speculative_flm_tag(&active_npu_model).to_json(),
+    );
+    state_map.insert("flm_binary_detected".into(), flm_bin_ok.to_json());
+    state_map.insert("safetensors_mounted".into(), safetensors_mounted.to_json());
+    state_map.insert("weight_backend".into(), weight_backend.to_json());
+    state_map.insert("gguf_loaded".into(), gguf_loaded.to_json());
+    state_map.insert("gguf_architecture".into(), gguf_arch.to_json());
+    state_map.insert("gguf_shards".into(), gguf_shards.to_json());
+    state_map.insert("gguf_tensors".into(), gguf_tensors.to_json());
+    state_map.insert("engram_format".into(), engram_format.to_json());
+    state_map.insert("precision_profile".into(), precision_profile.to_json());
+    state_map.insert("ple_sidecar_path".into(), cfg.ple_sidecar_path.to_json());
+    state_map.insert("mmproj_path".into(), cfg.mmproj_path.to_json());
+    state_map.insert("vision_encoder_mounted".into(), vision_mounted.to_json());
+    state_map.insert("primary_model_dir".into(), effective_model_dir.to_json());
+    state_map.insert("npu_policy".into(), policy_str.to_json());
+    state_map.insert("npu_pmode".into(), pmode.to_json());
+    state_map.insert("mtp_draft_depth".into(), mtp_depth.to_json());
+    state_map.insert("on_battery".into(), pwr.on_battery.to_json());
+    state_map.insert("battery_percent".into(), pwr.battery_percent.to_json());
+    state_map.insert(
+        "usable_ram_gib".into(),
+        ((usable_gib * 100.0).round() / 100.0).to_json(),
+    );
+    state_map.insert(
+        "available_ram_gib".into(),
+        ((avail_gib * 100.0).round() / 100.0).to_json(),
+    );
+    state_map.insert("cache_location".into(), cfg.cache_location.to_json());
+    state_map.insert("loaded_models".into(), effective_loaded_models.to_json());
+    state_map.insert("cached_models".into(), cached.to_json());
+    state_map.insert("recent_logs".into(), logs.to_json());
+    let state_json = Value::Object(state_map);
     write_json(stream, 200, &state_json.to_string())
 }
 
@@ -965,7 +1115,14 @@ fn execute_model_load(
     let spec_opt = resolve_catalog_model(model_q).or_else(|| {
         resolved_local_q4nx.as_ref().and_then(|(_, pkg)| {
             if pkg.family == "qwen3.5" {
-                resolve_catalog_model("qwen3.5:4b")
+                let low = pkg.served_model_id.to_ascii_lowercase();
+                if low.contains("0.8b") {
+                    resolve_catalog_model("qwen3.5:0.8b")
+                } else if low.contains("9b") {
+                    resolve_catalog_model("qwen3.5:9b")
+                } else {
+                    None
+                }
             } else if pkg.family == "lfm2" {
                 resolve_catalog_model("lfm3:1.7b")
             } else {
@@ -981,7 +1138,9 @@ fn execute_model_load(
             return Err((400, reason));
         }
 
-        if spec.id.eq_ignore_ascii_case("unsloth/Qwen4-35B-A3B-unsloth-bnb-4bit") {
+        if spec.id.eq_ignore_ascii_case(PRIMARY_BNB4_MODEL_ID)
+            || spec.id.eq_ignore_ascii_case(PRIMARY_GGUF_MODEL_ID)
+        {
             if !cfg
                 .cached_models
                 .iter()
@@ -1002,14 +1161,21 @@ fn execute_model_load(
             {
                 cfg.primary_model_dir = Some(dir.to_string_lossy().into_owned());
                 let skip_v = cfg.skip_vision;
+                let ple_opt = cfg
+                    .ple_sidecar_path
+                    .as_deref()
+                    .filter(|s| !s.is_empty())
+                    .map(Path::new);
                 if let Ok(mut g) = engine.lock() {
-                    match g.reload_model_dir(&dir, skip_v) {
+                    match g.reload_model_dir_with_ple(&dir, ple_opt, skip_v) {
                         Ok(n_tensors) => {
                             g.start_background_moe_prefetch();
                             reason = format!(
-                                "已热挂载 {} ({} 个 Safetensors 张量就绪)",
+                                "已热挂载 {} [backend={}, {} 个张量, engram={}]",
                                 dir.display(),
-                                n_tensors
+                                g.weight_backend_label(),
+                                n_tensors,
+                                g.engram_format_label()
                             );
                         }
                         Err(e) => {
@@ -1018,7 +1184,7 @@ fn execute_model_load(
                     }
                 }
             } else {
-                reason = "主引擎准入通过 (当前尚未绑定本地 Safetensors 目录，可在『服务与集成』中填入 --model-dir 热挂载)".to_string();
+                reason = "主引擎准入通过 (当前尚未绑定本地权重目录，可在『服务与集成』中填入 --model-dir 热挂载)".to_string();
             }
             let _ = save_config(&cfg);
             append_daemon_log(
@@ -1052,7 +1218,17 @@ fn execute_model_load(
         };
         let main_res = engine
             .lock()
-            .map(|g| if g.bound.is_some() { 10.05 } else { 0.0 })
+            .map(|g| {
+                if g.bound.is_some() {
+                    if g.gguf.is_some() {
+                        13.50
+                    } else {
+                        10.05
+                    }
+                } else {
+                    0.0
+                }
+            })
             .unwrap_or(0.0);
 
         let mut pending_npu: Option<(qwen4_hal_npu::FlmNpuClient, String, String)> = None;
@@ -1472,6 +1648,25 @@ fn handle_admin_post_service(
                 }
             }
 
+            if let Some(ple_raw) = payload.get("ple_sidecar_path").and_then(|s| s.as_str()) {
+                let ple_trim = ple_raw.trim();
+                cfg.ple_sidecar_path = if ple_trim.is_empty() {
+                    None
+                } else {
+                    Some(ple_trim.to_string())
+                };
+            }
+            if let Some(mm_raw) = payload.get("mmproj_path").and_then(|s| s.as_str()) {
+                let mm_trim = mm_raw.trim();
+                cfg.mmproj_path = if mm_trim.is_empty() {
+                    None
+                } else {
+                    Some(mm_trim.to_string())
+                };
+                if let Ok(mut eg) = engine.lock() {
+                    eg.set_mmproj_path(cfg.mmproj_path.as_ref().map(PathBuf::from));
+                }
+            }
             let mut mount_msg: Option<String> = None;
             if let Some(md_raw) = payload.get("primary_model_dir").and_then(|s| s.as_str()) {
                 let md = md_raw.trim();
@@ -1482,7 +1677,14 @@ fn handle_admin_post_service(
                     let path = PathBuf::from(md);
                     if let Some(q4nx_pkg) = qwen4_hal_npu::inspect_local_q4nx_dir(&path) {
                         let target_tag = if q4nx_pkg.family == "qwen3.5" {
-                            "qwen3.5:4b"
+                            let low = q4nx_pkg.served_model_id.to_ascii_lowercase();
+                            if low.contains("0.8b") {
+                                "qwen3.5:0.8b"
+                            } else if low.contains("9b") {
+                                "qwen3.5:9b"
+                            } else {
+                                cfg.npu_model.as_str()
+                            }
                         } else {
                             cfg.npu_model.as_str()
                         }
@@ -1497,7 +1699,17 @@ fn handle_admin_post_service(
                         }
                         let main_res = engine
                             .lock()
-                            .map(|g| if g.bound.is_some() { 10.05 } else { 0.0 })
+                            .map(|g| {
+                                if g.bound.is_some() {
+                                    if g.gguf.is_some() {
+                                        13.50
+                                    } else {
+                                        10.05
+                                    }
+                                } else {
+                                    0.0
+                                }
+                            })
                             .unwrap_or(0.0);
                         let mut pending_npu_wait: Option<(qwen4_hal_npu::FlmNpuClient, String)> = None;
                         if let Ok(mut sg) = scheduler.lock() {
@@ -1545,25 +1757,35 @@ fn handle_admin_post_service(
                         );
                     } else {
                         let skip_v = cfg.skip_vision;
+                        let ple_opt = cfg
+                            .ple_sidecar_path
+                            .as_deref()
+                            .filter(|s| !s.is_empty())
+                            .map(Path::new);
                         if let Ok(mut eg) = engine.lock() {
-                            match eg.reload_model_dir(&path, skip_v) {
+                            match eg.reload_model_dir_with_ple(&path, ple_opt, skip_v) {
                                 Ok(n) => {
                                     eg.start_background_moe_prefetch();
-                                    if !cfg.loaded_models.iter().any(|x| {
-                                        x.eq_ignore_ascii_case(
-                                            "unsloth/Qwen4-35B-A3B-unsloth-bnb-4bit",
-                                        )
-                                    }) {
-                                        cfg.loaded_models.push(
-                                            "unsloth/Qwen4-35B-A3B-unsloth-bnb-4bit".to_string(),
-                                        );
+                                    let model_id = if eg.gguf.is_some() {
+                                        PRIMARY_GGUF_MODEL_ID
+                                    } else {
+                                        PRIMARY_BNB4_MODEL_ID
+                                    };
+                                    if !cfg
+                                        .loaded_models
+                                        .iter()
+                                        .any(|x| x.eq_ignore_ascii_case(model_id))
+                                    {
+                                        cfg.loaded_models.push(model_id.to_string());
                                     }
                                     mount_msg = Some(format!(
-                                        "成功热挂载 35B Safetensors 权重 ({n} 个张量)"
+                                        "成功热挂载 35B 权重 ({}, {n} 个张量, engram={})",
+                                        eg.weight_backend_label(),
+                                        eg.engram_format_label()
                                     ));
                                     append_daemon_log(
                                         "INFO",
-                                        "hyperengine::safetensors",
+                                        "hyperengine::weights",
                                         mount_msg.as_deref().unwrap_or(""),
                                     );
                                 }
@@ -1571,7 +1793,7 @@ fn handle_admin_post_service(
                                     mount_msg = Some(format!("权重目录热挂载失败: {e}"));
                                     append_daemon_log(
                                         "ERROR",
-                                        "hyperengine::safetensors",
+                                        "hyperengine::weights",
                                         mount_msg.as_deref().unwrap_or(""),
                                     );
                                 }
@@ -1706,7 +1928,7 @@ fn handle_admin_post_cli(
             let mut eg = engine.lock().unwrap();
             let rep = eg.run_10x_comparison_benchmark(16);
             format!(
-                "[TriForge HyperEngine v2.1.3 实机硅片压测 — PID {}]
+                "[TriForge HyperEngine v2.2.0 实机硅片压测 — PID {}]
 {}",
                 ctrl.pid,
                 qwen4_json::to_string_pretty(&rep)
@@ -1828,7 +2050,7 @@ Idle Timeout : {} minutes",
             };
             let target = positional_target
                 .or(model_dir_flag)
-                .unwrap_or("qwen3.5-4b-npu");
+                .unwrap_or("lfm3-1.7b-npu");
             match execute_model_load(target, model_dir_flag, engine, scheduler, ctrl) {
                 Ok(v) => format!(
                     "[OK] 已加载 `{}` | flm_sidecar_live={} | {}",
@@ -1879,7 +2101,7 @@ Idle Timeout : {} minutes",
                 found
             };
             let fallback_npu = if cfg.npu_model.trim().is_empty() {
-                "qwen3.5:4b"
+                "lfm3:1.7b"
             } else {
                 cfg.npu_model.as_str()
             };
@@ -1963,7 +2185,7 @@ Idle Timeout : {} minutes",
             };
             let (main_g, npu_g) = compute_loaded_memory(&cfg.loaded_models);
             format!(
-                "[TriForge v2.1.3 Live Silicon Telemetry · PID {}]
+                "[TriForge v2.2.0 Live Silicon Telemetry · PID {}]
 Win32 Memory : {:.2} GiB Usable | {:.2} GiB Available | Battery={} ({}%)
 Active Budget: Main={:.2} GiB (Safetensors Mounted={}) + NPU={:.2} GiB / {:.2} GiB Cap
 Zen 5 CPUID  : {}
@@ -1992,6 +2214,261 @@ Cache Dir    : {}",
 
     let resp = json!({"ok": true, "output": out_txt});
     write_json(stream, 200, &resp.to_string())
+}
+
+fn handle_eval_logprobs(
+    stream: &mut TcpStream,
+    body_bytes: &[u8],
+    engine: Arc<Mutex<Qwen4BareMetalEngine>>,
+) -> std::io::Result<()> {
+    let raw_json_val: Value = match qwen4_json::parse_slice(body_bytes) {
+        Ok(v) => v,
+        Err(e) => {
+            let msg = json!({"error": format!("invalid json: {e}")}).to_string();
+            return write_json(stream, 400, &msg);
+        }
+    };
+
+    let top_k = raw_json_val.get_usize("top_k", 64).clamp(1, 256);
+    let chunk_size = raw_json_val.get_usize("chunk_size", 64).clamp(1, 64);
+    let max_tokens = raw_json_val.get_usize("max_tokens", 0);
+    let eval_offset = raw_json_val.get_usize("eval_offset", 0);
+    let return_positions = raw_json_val
+        .get("return_positions")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(true);
+
+    let parsed_token_ids: Option<Vec<u32>> = match raw_json_val.get("token_ids") {
+        Some(Value::Array(arr)) => {
+            let mut ids = Vec::with_capacity(arr.len());
+            for item in arr {
+                let Some(n) = item.as_u64() else {
+                    return write_json(
+                        stream,
+                        400,
+                        r#"{"error":"token_ids entries must be non-negative integers"}"#,
+                    );
+                };
+                if n > u32::MAX as u64 {
+                    return write_json(stream, 400, r#"{"error":"token_id exceeds u32::MAX"}"#);
+                }
+                ids.push(n as u32);
+            }
+            Some(ids)
+        }
+        Some(Value::Null) | None => None,
+        _ => {
+            return write_json(
+                stream,
+                400,
+                r#"{"error":"token_ids must be an array of integers"}"#,
+            );
+        }
+    };
+
+    let text_opt = raw_json_val.get("text").and_then(|v| v.as_str());
+    let has_probe_ids = matches!(raw_json_val.get("probe_ids"), Some(Value::Array(_)));
+    let probe_ids: Option<Vec<Vec<u32>>> = match raw_json_val.get("probe_ids") {
+        Some(Value::Array(outer)) => {
+            let mut out = Vec::with_capacity(outer.len());
+            for row in outer {
+                let Some(arr) = row.as_array() else {
+                    return write_json(
+                        stream,
+                        400,
+                        r#"{"error":"probe_ids must be an array of integer arrays"}"#,
+                    );
+                };
+                let mut rids = Vec::with_capacity(arr.len());
+                for item in arr {
+                    let Some(n) = item.as_u64() else {
+                        return write_json(
+                            stream,
+                            400,
+                            r#"{"error":"probe_ids entries must be non-negative integers"}"#,
+                        );
+                    };
+                    if n > u32::MAX as u64 {
+                        return write_json(stream, 400, r#"{"error":"probe_id exceeds u32::MAX"}"#);
+                    }
+                    rids.push(n as u32);
+                }
+                out.push(rids);
+            }
+            Some(out)
+        }
+        Some(Value::Null) | None => None,
+        _ => {
+            return write_json(
+                stream,
+                400,
+                r#"{"error":"probe_ids must be an array of integer arrays"}"#,
+            );
+        }
+    };
+
+    let mut guard = engine.lock().unwrap();
+    if guard.bound.is_none() {
+        return write_json(stream, 503, r#"{"error":"primary model weights are not loaded"}"#);
+    }
+
+    let mut token_ids = if let Some(ids) = parsed_token_ids {
+        ids
+    } else if let Some(text) = text_opt {
+        let bpe_opt = guard.cached_bpe.clone().or_else(|| {
+            if let Some(g) = guard.gguf.as_ref() {
+                if let Ok(bpe) = qwen4_core::SimpleTiktokenBpe::load_from_gguf(g) {
+                    return Some(Arc::new(bpe));
+                }
+            }
+            guard
+                .safetensors
+                .as_ref()
+                .and_then(|st| st.shard_paths().first())
+                .and_then(|p| p.parent())
+                .and_then(|d| qwen4_core::SimpleTiktokenBpe::load_from_model_dir(d).ok())
+                .map(Arc::new)
+        });
+        let Some(bpe) = bpe_opt else {
+            return write_json(stream, 503, r#"{"error":"BPE tokenizer unavailable for text input"}"#);
+        };
+        bpe.encode_with_special(text, false)
+    } else {
+        return write_json(stream, 400, r#"{"error":"provide either token_ids or text"}"#);
+    };
+
+    if max_tokens >= 2 && token_ids.len() > max_tokens {
+        token_ids.truncate(max_tokens);
+    }
+    if token_ids.len() < 2 {
+        return write_json(stream, 400, r#"{"error":"need at least 2 tokens to evaluate logprobs"}"#);
+    }
+    let total_positions = token_ids.len() - 1;
+    if eval_offset >= total_positions {
+        let msg = json!({
+            "error": format!(
+                "eval_offset ({eval_offset}) must be < total_tokens - 1 ({total_positions})"
+            )
+        })
+        .to_string();
+        return write_json(stream, 400, &msg);
+    }
+    let eval_expected = total_positions - eval_offset;
+    if let Some(ref probes) = probe_ids {
+        if probes.len() != eval_expected {
+            let msg = json!({
+                "error": format!(
+                    "probe_ids length mismatch: expected {eval_expected}, got {}",
+                    probes.len()
+                )
+            })
+            .to_string();
+            return write_json(stream, 400, &msg);
+        }
+    }
+
+    let report = match guard.evaluate_logprobs_bound(
+        &token_ids,
+        top_k,
+        chunk_size,
+        eval_offset,
+        probe_ids.as_deref(),
+    ) {
+        Ok(r) => r,
+        Err(e) => {
+            let msg = json!({"error": e}).to_string();
+            return write_json(stream, 500, &msg);
+        }
+    };
+
+    let precision_profile = guard.precision.profile_label();
+    let qsa_kv_precision = guard.precision.qsa_kv_precision.as_str();
+    let gdn_state_precision = guard.precision.gdn_state_precision.as_str();
+    let sensitive_bf16 = guard.precision.sensitive_bf16;
+    let weight_backend = guard.weight_backend_label();
+    let silicon_route = guard.active_silicon_route_label();
+
+    let eval_tok_per_sec = if report.eval_ms > 0.0 {
+        (report.eval_tokens as f64) / (report.eval_ms / 1000.0)
+    } else {
+        0.0
+    };
+
+    let mut root = qwen4_json::Map::new();
+    root.insert("object".into(), Value::String("eval.logprobs".into()));
+    root.insert(
+        "precision_profile".into(),
+        Value::String(precision_profile.into()),
+    );
+    root.insert(
+        "qsa_kv_precision".into(),
+        Value::String(qsa_kv_precision.into()),
+    );
+    root.insert(
+        "gdn_state_precision".into(),
+        Value::String(gdn_state_precision.into()),
+    );
+    root.insert("sensitive_bf16".into(), Value::Bool(sensitive_bf16));
+    root.insert(
+        "weight_backend".into(),
+        Value::String(weight_backend.into()),
+    );
+    root.insert("silicon_route".into(), Value::String(silicon_route.into()));
+    root.insert("vocab_size".into(), Value::UInt(report.vocab_size as u64));
+    root.insert(
+        "total_tokens".into(),
+        Value::UInt(report.total_tokens as u64),
+    );
+    root.insert("eval_offset".into(), Value::UInt(report.eval_offset as u64));
+    root.insert("eval_tokens".into(), Value::UInt(report.eval_tokens as u64));
+    root.insert("mean_nll".into(), Value::Float(report.mean_nll));
+    root.insert("ppl".into(), Value::Float(report.ppl));
+    root.insert("mean_entropy".into(), Value::Float(report.mean_entropy));
+    root.insert("prefix_ms".into(), Value::Float(report.prefix_ms));
+    root.insert("eval_ms".into(), Value::Float(report.eval_ms));
+    root.insert("eval_tok_per_sec".into(), Value::Float(eval_tok_per_sec));
+    root.insert(
+        "rocm_kernel_dispatches".into(),
+        Value::UInt(report.rocm_kernel_dispatches),
+    );
+    root.insert(
+        "token_ids".into(),
+        Value::Array(token_ids.iter().map(|&id| Value::UInt(id as u64)).collect()),
+    );
+
+    if return_positions {
+        let pos_vals: Vec<Value> = report
+            .positions
+            .into_iter()
+            .map(|p| {
+                let mut m = qwen4_json::Map::new();
+                m.insert("pos".into(), Value::UInt(p.pos as u64));
+                m.insert("target_id".into(), Value::UInt(p.target_id as u64));
+                m.insert("target_logp".into(), Value::Float(p.target_logp));
+                m.insert("entropy".into(), Value::Float(p.entropy));
+                m.insert(
+                    "top_ids".into(),
+                    Value::Array(p.top_ids.into_iter().map(|id| Value::UInt(id as u64)).collect()),
+                );
+                m.insert(
+                    "top_logps".into(),
+                    Value::Array(p.top_logps.into_iter().map(Value::Float).collect()),
+                );
+                m.insert("tail_prob".into(), Value::Float(p.tail_prob));
+                if has_probe_ids {
+                    m.insert(
+                        "probe_logps".into(),
+                        Value::Array(p.probe_logps.into_iter().map(Value::Float).collect()),
+                    );
+                    m.insert("probe_tail_prob".into(), Value::Float(p.probe_tail_prob));
+                }
+                Value::Object(m)
+            })
+            .collect();
+        root.insert("positions".into(), Value::Array(pos_vals));
+    }
+
+    write_json(stream, 200, &Value::Object(root).to_string())
 }
 
 fn handle_chat_completion(
@@ -2163,7 +2640,7 @@ fn handle_chat_completion(
                 )
             } else {
                 format!(
-                    "XDNA 2 NPU 模型 `{flm_model_tag}` 尚未加载（FastFlowLM 处于待命状态）。请在 Web 控制台顶部点击『加载 NPU』，或执行 CLI：`triforge model load qwen3.5-4b-npu` / `triforge npu load`。"
+                    "XDNA 2 NPU 模型 `{flm_model_tag}` 尚未加载（FastFlowLM 处于待命状态）。请在 Web 控制台顶部点击『加载 NPU』，或执行 CLI：`triforge model load lfm3-1.7b-npu` / `triforge npu load`。"
                 )
             });
         }
@@ -2298,7 +2775,9 @@ fn handle_chat_completion(
     }
 
     // 分支 C: 主引擎 Zen 5 AVX-512 + Radeon 880M gfx1150 (`unsloth/Qwen4-35B-A3B-unsloth-bnb-4bit`)
-    let formatted_prompt = Qwen4ChatFormatter::format_prompt(&turns, effort, preserve_thinking);
+    let prompt_segments =
+        Qwen4ChatFormatter::encode_segments(&turns, effort, preserve_thinking);
+    let formatted_prompt: String = prompt_segments.iter().map(|s| s.text.as_str()).collect();
     let model_name = req
         .model
         .unwrap_or_else(|| "unsloth/Qwen4-35B-A3B-unsloth-bnb-4bit".to_string());
@@ -2339,7 +2818,7 @@ fn handle_chat_completion(
             };
             if has_bound {
                 let prompt_ids: Vec<u32> = if let Some(bpe) = &bpe_opt {
-                    bpe.encode_greedy(&formatted_prompt)
+                    bpe.encode_segments(&prompt_segments)
                 } else {
                     formatted_prompt.bytes().map(|b| b as u32).collect()
                 };
@@ -2623,7 +3102,7 @@ fn handle_chat_completion(
             });
 
             let prompt_ids: Vec<u32> = if let Some(bpe) = &bpe_opt {
-                bpe.encode_greedy(&formatted_prompt)
+                bpe.encode_segments(&prompt_segments)
             } else {
                 formatted_prompt.bytes().map(|b| b as u32).collect()
             };
@@ -2865,7 +3344,7 @@ fn handle_chat_completion(
                 )
             } else {
                 format!(
-                    "[本地权重待挂载 · PID {}]\n当前服务与 AVX-512 算子池运行正常（实测硬件基准吞吐 {:.2} tok/s），但主模型与 NPU 均处于待命状态。请在 Web 控制台顶部点击『加载 NPU』、执行 `triforge model load qwen3.5-4b-npu` / `triforge npu load`，或在『服务与集成』页绑定 35B Safetensors 目录。",
+                    "[本地权重待挂载 · PID {}]\n当前服务与 AVX-512 算子池运行正常（实测硬件基准吞吐 {:.2} tok/s），但主模型与 NPU 均处于待命状态。请在 Web 控制台顶部点击『加载 NPU』、执行 `triforge model load lfm3-1.7b-npu` / `triforge npu load`，或在『服务与集成』页绑定 35B Safetensors 目录。",
                     std::process::id(),
                     tel.decode_tok_per_sec
                 )

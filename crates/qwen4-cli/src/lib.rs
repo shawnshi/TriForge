@@ -37,7 +37,7 @@ fn find_subcommand_index(args: &[String]) -> Option<usize> {
             if !a.contains('=')
                 && matches!(
                     a,
-                    "--color" | "--hsaco" | "--flm-port" | "--threads" | "--mtp-draft"
+                    "--color" | "--hsaco" | "--flm-port" | "--threads" | "--mtp-draft" | "--ple" | "--mmproj"
                 )
             {
                 i += 2;
@@ -69,7 +69,7 @@ pub fn run_cli_with_exit_code(args: &[String]) -> i32 {
     let subcmd = args[sub_idx].as_str();
     let sub_tail = &args[sub_idx + 1..];
 
-    let compact_dense_q8 = foundry_cli::resolve_compact_dense_q8(args);
+    let precision = foundry_cli::resolve_engine_precision(args);
     let hsaco_path = resolve_default_hsaco_path(cli_ux::flag_val_any(args, "--hsaco"));
     let flm_port: u16 = cli_ux::flag_val_any(args, "--flm-port")
         .and_then(|v| v.parse().ok())
@@ -141,7 +141,7 @@ pub fn run_cli_with_exit_code(args: &[String]) -> i32 {
             if ctx.json {
                 let mut obj = qwen4_json::Map::new();
                 obj.insert("name".into(), qwen4_json::Value::String("triforge".into()));
-                obj.insert("version".into(), qwen4_json::Value::String("2.1.3".into()));
+                obj.insert("version".into(), qwen4_json::Value::String("2.2.0".into()));
                 obj.insert(
                     "architecture".into(),
                     qwen4_json::Value::String("HyperEngine 10x+ / Foundry Local CLI".into()),
@@ -150,7 +150,7 @@ pub fn run_cli_with_exit_code(args: &[String]) -> i32 {
             } else {
                 println!(
                     "{} {}",
-                    ctx.bold("triforge 2.1.3"),
+                    ctx.bold("triforge 2.2.0"),
                     ctx.dim("(HyperEngine 10x+ / Zero-Dependency Foundry Local CLI)")
                 );
             }
@@ -197,8 +197,9 @@ pub fn run_cli_with_exit_code(args: &[String]) -> i32 {
                     fg.idle_timeout_minutes,
                     fg.open_ui,
                     fg.auto_load_npu,
-                    compact_dense_q8,
+                    precision,
                     &hsaco_path,
+                    None,
                 );
                 0
             }
@@ -217,8 +218,9 @@ pub fn run_cli_with_exit_code(args: &[String]) -> i32 {
                         fg.idle_timeout_minutes,
                         fg.open_ui,
                         fg.auto_load_npu,
-                        compact_dense_q8,
+                        precision,
                         &hsaco_path,
+                        None,
                     );
                     0
                 }
@@ -244,20 +246,28 @@ pub fn run_cli_with_exit_code(args: &[String]) -> i32 {
                 .unwrap_or(cfg.idle_timeout_minutes);
             let auto_load_npu = cli_ux::has_flag_any(args, "--auto-load-npu")
                 || cli_ux::has_flag_any(args, "--spawn-flm");
+            let ple_override = cli_ux::flag_val_any(args, "--ple")
+                .filter(|s| !s.is_empty())
+                .map(PathBuf::from);
+            if let Some(mm) = cli_ux::flag_val_any(args, "--mmproj").filter(|s| !s.is_empty()) {
+                env::set_var("TRIFORGE_MMPROJ_PATH", mm);
+            }
             run_daemon_loop_from_persisted_config(
                 &host,
                 port,
                 idle,
                 false,
                 auto_load_npu,
-                compact_dense_q8,
+                precision,
                 &hsaco_path,
+                ple_override.as_deref(),
             );
             0
         }
 
         // 原有 HyperEngine 裸金属命令完全向后兼容
         "doctor" => run_doctor(&ctx, &hsaco_path, flm_port),
+        "inspect-gguf" => run_inspect_gguf(&ctx, sub_tail),
         "verify-silicon" => {
             let model_dir = cli_ux::flag_val_any(args, "--model-dir")
                 .map(PathBuf::from)
@@ -272,11 +282,11 @@ pub fn run_cli_with_exit_code(args: &[String]) -> i32 {
             let span: usize = cli_ux::flag_val_any(args, "--span")
                 .and_then(|v| v.parse().ok())
                 .unwrap_or(16);
-            match Qwen4BareMetalEngine::initialize(
+            match Qwen4BareMetalEngine::initialize_with_precision(
                 None,
                 Some(&hsaco_path),
                 threads,
-                compact_dense_q8,
+                precision,
                 true,
                 6,
             )
@@ -302,11 +312,11 @@ pub fn run_cli_with_exit_code(args: &[String]) -> i32 {
             let steps: usize = cli_ux::flag_val_any(args, "--steps")
                 .and_then(|v| v.parse().ok())
                 .unwrap_or(16);
-            match Qwen4BareMetalEngine::initialize(
+            match Qwen4BareMetalEngine::initialize_with_precision(
                 None,
                 Some(&hsaco_path),
                 threads,
-                compact_dense_q8,
+                precision,
                 true,
                 mtp_draft,
             ) {
@@ -337,7 +347,13 @@ pub fn run_cli_with_exit_code(args: &[String]) -> i32 {
         "serve" => {
             let mut cfg = foundry_cli::load_config();
             let model_dir = cli_ux::flag_val_any(args, "--model-dir")
-                .or_else(|| cfg.primary_model_dir.clone())
+                .map(PathBuf::from)
+                .or_else(|| foundry_cli::resolve_effective_primary_model_dir(&cfg));
+            let ple_flag = cli_ux::flag_val_any(args, "--ple");
+            let ple_path = ple_flag
+                .clone()
+                .or_else(|| cfg.ple_sidecar_path.clone())
+                .filter(|s| !s.is_empty())
                 .map(PathBuf::from);
             let host =
                 cli_ux::flag_val_any(args, "--host").unwrap_or_else(|| cfg.host.clone());
@@ -373,13 +389,21 @@ pub fn run_cli_with_exit_code(args: &[String]) -> i32 {
             if let Some(ref md) = model_dir {
                 cfg.primary_model_dir = Some(md.to_string_lossy().into_owned());
             }
+            if let Some(ple) = ple_flag {
+                cfg.ple_sidecar_path = if ple.is_empty() { None } else { Some(ple) };
+            }
+            let mmproj_flag = cli_ux::flag_val_any(args, "--mmproj");
+            if let Some(mm) = mmproj_flag {
+                cfg.mmproj_path = if mm.is_empty() { None } else { Some(mm) };
+            }
             let _ = foundry_cli::save_config(&cfg);
 
-            let eng = match Qwen4BareMetalEngine::initialize(
+            let mut eng = match Qwen4BareMetalEngine::initialize_with_precision_and_ple(
                 model_dir.as_deref(),
+                ple_path.as_deref(),
                 Some(&hsaco_path),
                 threads,
-                compact_dense_q8,
+                precision,
                 skip_vision,
                 mtp_draft,
             ) {
@@ -389,8 +413,21 @@ pub fn run_cli_with_exit_code(args: &[String]) -> i32 {
                     return 1;
                 }
             };
+            if let Some(ref mm) = cfg.mmproj_path {
+                if !mm.is_empty() {
+                    eng.set_mmproj_path(Some(PathBuf::from(mm)));
+                }
+            }
 
-            let main_resident_gib = if eng.safetensors.is_some() { 10.05 } else { 0.0 };
+            let main_resident_gib = if eng.bound.is_some() {
+                if eng.gguf.is_some() {
+                    13.50
+                } else {
+                    10.05
+                }
+            } else {
+                0.0
+            };
             let flm_cfg = FlmSidecarConfig {
                 flm_bin: "flm".into(),
                 model_tag: npu_model.clone(),
@@ -415,6 +452,7 @@ pub fn run_cli_with_exit_code(args: &[String]) -> i32 {
                     fast_complexity_threshold: 22,
                     npu_max_prompt_tokens: cfg.npu_ctx_len.max(4096),
                     complexity_threshold: 45,
+                    ..TriSiliconRouterConfig::default()
                 },
                 Some(flm_cfg),
             );
@@ -461,6 +499,7 @@ pub fn run_cli_with_exit_code(args: &[String]) -> i32 {
                 "complete",
                 "transcribe",
                 "doctor",
+                "inspect-gguf",
                 "verify-silicon",
                 "npu",
                 "bench-10x",
@@ -489,25 +528,35 @@ fn run_daemon_loop_from_persisted_config(
     idle_timeout_minutes: u64,
     open_ui: bool,
     auto_load_npu: bool,
-    compact_dense_q8: bool,
+    precision: qwen4_core::EnginePrecisionConfig,
     hsaco_path: &Path,
+    ple_override: Option<&Path>,
 ) {
     let mut cfg = foundry_cli::load_config();
     let primary_loaded = cfg.loaded_models.iter().any(|x| {
-        x.eq_ignore_ascii_case("unsloth/Qwen4-35B-A3B-unsloth-bnb-4bit")
+        x.eq_ignore_ascii_case(foundry_cli::PRIMARY_BNB4_MODEL_ID)
             || x.eq_ignore_ascii_case("qwen4-35b-bnb4")
+            || x.eq_ignore_ascii_case(foundry_cli::PRIMARY_GGUF_MODEL_ID)
+            || x.eq_ignore_ascii_case("qwen4-35b-gguf")
     });
     let model_dir_opt = if primary_loaded {
         foundry_cli::resolve_effective_primary_model_dir(&cfg)
     } else {
         None
     };
+    let ple_path = ple_override.map(Path::to_path_buf).or_else(|| {
+        cfg.ple_sidecar_path
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from)
+    });
 
-    let eng = match Qwen4BareMetalEngine::initialize(
+    let mut eng = match Qwen4BareMetalEngine::initialize_with_precision_and_ple(
         model_dir_opt.as_deref(),
+        ple_path.as_deref(),
         Some(hsaco_path),
         cfg.threads,
-        compact_dense_q8,
+        precision,
         cfg.skip_vision,
         cfg.mtp_draft_depth,
     ) {
@@ -521,6 +570,11 @@ fn run_daemon_loop_from_persisted_config(
             return;
         }
     };
+    if let Some(ref mm) = cfg.mmproj_path {
+        if !mm.is_empty() {
+            eng.set_mmproj_path(Some(PathBuf::from(mm)));
+        }
+    }
 
     let policy =
         NpuRoutingPolicy::parse(&cfg.npu_policy).unwrap_or(NpuRoutingPolicy::ComplexityCascade);
@@ -564,10 +618,19 @@ fn run_daemon_loop_from_persisted_config(
             fast_complexity_threshold: 22,
             npu_max_prompt_tokens: cfg.npu_ctx_len.max(4096),
             complexity_threshold: 45,
+            ..TriSiliconRouterConfig::default()
         },
         Some(flm_cfg),
     );
-    let main_res = if eng.bound.is_some() { 10.05 } else { 0.0 };
+    let main_res = if eng.bound.is_some() {
+        if eng.gguf.is_some() {
+            13.50
+        } else {
+            10.05
+        }
+    } else {
+        0.0
+    };
     let scheduler = Arc::new(Mutex::new(scheduler));
     let flm_already_live = scheduler
         .lock()
@@ -627,7 +690,7 @@ fn run_daemon_loop_from_persisted_config(
         foundry_cli::append_daemon_log(
             "INFO",
             "hyperengine::npu",
-            "XDNA 2 NPU 旁路待命（启动不自动加载）；请在 Web 控制台点击『加载 NPU』或执行 triforge model load qwen3.5-4b-npu / triforge npu load 按需加载",
+            "XDNA 2 NPU 旁路待命（启动不自动加载）；请在 Web 控制台点击『加载 NPU』或执行 triforge model load lfm3-1.7b-npu / triforge npu load 按需加载",
         );
     }
 
@@ -646,6 +709,122 @@ fn run_daemon_loop_from_persisted_config(
             &format!("监听 {host}:{port} 异常退出: {err}"),
         );
     }
+}
+
+fn run_inspect_gguf(ctx: &cli_ux::CliContext, args: &[String]) -> i32 {
+    let mut positional: Option<String> = None;
+    let mut skip_next = false;
+    for a in args {
+        if skip_next {
+            skip_next = false;
+            continue;
+        }
+        if a == "--ple" {
+            skip_next = true;
+            continue;
+        }
+        if a.starts_with('-') {
+            continue;
+        }
+        positional = Some(a.clone());
+        break;
+    }
+    let Some(target) = positional else {
+        ctx.print_error(
+            "请指定 GGUF 文件或目录路径",
+            Some(&format!(
+                "用法: {} inspect-gguf <path_or_dir> [--ple <engram.gguf>] [--header-only] [--json]",
+                ctx.bin_name
+            )),
+        );
+        return 2;
+    };
+
+    let ple_path = cli_ux::flag_val_any(args, "--ple").map(PathBuf::from);
+    let target_path = PathBuf::from(&target);
+    let shards = match qwen4_core::discover_gguf_shards(&target_path, ple_path.as_deref()) {
+        Ok(s) => s,
+        Err(e) => {
+            ctx.print_error(&format!("发现 GGUF 分片失败: {e}"), None);
+            return 1;
+        }
+    };
+    let gguf = match qwen4_core::MultiShardGguf::open_headers(&shards, false) {
+        Ok(g) => g,
+        Err(e) => {
+            ctx.print_error(&format!("解析 GGUF header 失败: {e}"), None);
+            return 1;
+        }
+    };
+    let rep = gguf.build_inspection_report();
+    if ctx.json {
+        println!("{}", qwen4_json::to_string_pretty(&rep));
+        return 0;
+    }
+
+    ctx.print_section(
+        &format!("GGUF v{} 张量与量化分布勘测", rep.gguf_version),
+        Some(&rep.architecture),
+    );
+    println!("  模型名称   : {}", rep.model_name);
+    println!("  分片列表   : {}", rep.shard_files.join(", "));
+    println!(
+        "  张量总数   : {} | 总载荷体积: {:.3} GiB ({} bytes)",
+        rep.total_tensors,
+        (rep.total_payload_bytes as f64) / (1024.0 * 1024.0 * 1024.0),
+        rep.total_payload_bytes
+    );
+
+    println!("\n{}", ctx.bold("关键架构元数据:"));
+    for (k, v) in &rep.arch_metadata {
+        println!("  {k:<42} = {v}");
+    }
+
+    println!("\n{}", ctx.bold("按模块类别分布:"));
+    for (cat, st) in &rep.categories {
+        let gib = (st.total_bytes as f64) / (1024.0 * 1024.0 * 1024.0);
+        let types: Vec<String> = st
+            .by_type
+            .iter()
+            .map(|(tk, &b)| format!("{tk}:{:.2}G", (b as f64) / (1024.0 * 1024.0 * 1024.0)))
+            .collect();
+        println!(
+            "  {cat:<16} {:>4} 张量 | {:>7.3} GiB | {}",
+            st.tensor_count,
+            gib,
+            types.join(", ")
+        );
+        for s in &st.sample_names {
+            println!("    · {s}");
+        }
+    }
+
+    println!("\n{}", ctx.bold("按 GGML 量化类型汇总:"));
+    for (tk, &(cnt, bytes)) in &rep.by_type {
+        println!(
+            "  {tk:<10} {:>5} 张量 | {:>7.3} GiB",
+            cnt,
+            (bytes as f64) / (1024.0 * 1024.0 * 1024.0)
+        );
+    }
+
+    if !rep.layer_type_summary.is_empty() {
+        println!("\n{}", ctx.bold("按层量化类型抽样 (前4 / 中间 / 末2 层):"));
+        let keys: Vec<usize> = rep.layer_type_summary.keys().copied().collect();
+        for &l in &keys {
+            let show = l < 4 || l + 2 >= keys.len() || l == keys.len() / 2 || l == 10 || l == 20 || l == 29;
+            if !show {
+                continue;
+            }
+            let tm = &rep.layer_type_summary[&l];
+            let desc: Vec<String> = tm
+                .iter()
+                .map(|(tk, &b)| format!("{tk}:{:.1}M", (b as f64) / (1024.0 * 1024.0)))
+                .collect();
+            println!("  blk.{l:<2}  {}", desc.join("  "));
+        }
+    }
+    0
 }
 
 fn run_doctor(ctx: &cli_ux::CliContext, hsaco_path: &Path, flm_port: u16) -> i32 {
@@ -680,7 +859,7 @@ fn run_doctor(ctx: &cli_ux::CliContext, hsaco_path: &Path, flm_port: u16) -> i32
 
     let candidates = [
         "lfm3:1.7b",
-        "qwen3.5:4b",
+        "qwen3.5:0.8b",
         "qwen3.5:9b",
         "qwen3.6-moe-core:35b-a3b",
     ];
@@ -889,6 +1068,23 @@ fn build_npu_json(
         qwen4_json::Value::Bool(rep.xrt_direct_available),
     );
     obj.insert(
+        "xrt_kernel_api_ready".into(),
+        qwen4_json::Value::Bool(rep.xrt_kernel_api_ready),
+    );
+    obj.insert(
+        "local_xclbin_count".into(),
+        qwen4_json::Value::Int(rep.local_xclbin_count as i64),
+    );
+    obj.insert(
+        "qwen4_xclbins".into(),
+        qwen4_json::Value::Array(
+            rep.qwen4_xclbins
+                .iter()
+                .map(|m| qwen4_json::Value::String(m.clone()))
+                .collect(),
+        ),
+    );
+    obj.insert(
         "flm_binary_path".into(),
         rep.flm_binary_path
             .clone()
@@ -1027,7 +1223,7 @@ fn print_npu_report(ctx: &cli_ux::CliContext, flm_port: u16, usable_gib: f64) {
     }
     let candidates = [
         "lfm3:1.7b",
-        "qwen3.5:4b",
+        "qwen3.5:0.8b",
         "qwen3.5:9b",
         "qwen3.6-moe-core:35b-a3b",
     ];
@@ -1072,7 +1268,7 @@ fn run_npu_subcommand(ctx: &cli_ux::CliContext, sub_args: &[String], flm_port: u
             let Some(tag) = rest.iter().find(|a| !a.starts_with('-')).cloned() else {
                 ctx.print_error(
                     "请指定要拉取的 Q4NX 模型标签",
-                    Some(&format!("例如: {} npu pull qwen3.5:4b", ctx.bin_name)),
+                    Some(&format!("例如: {} npu pull lfm3:1.7b", ctx.bin_name)),
                 );
                 return 2;
             };
@@ -1404,9 +1600,9 @@ fn run_verify_silicon(hsaco_path: &Path, model_dir: &Path, flm_port: u16, thread
                     let gate_f32: Vec<f32> = (0..32 * 128).map(|i| ((i % 29) as f32 - 14.0) * 0.05).collect();
 
                     let mut out_cpu = vec![0.0f32; 32 * 128];
-                    gdn_cpu.step_zen5(&q_f32, &k_f32, &v_f32, &alpha_f32, &beta_f32, &gate_f32, None, 1e-6, false, &mut out_cpu, &pool);
+                    gdn_cpu.step_zen5(&q_f32, &k_f32, &v_f32, &alpha_f32, &beta_f32, &gate_f32, None, 1e-6, false, false, &mut out_cpu, &pool);
                     let t_gc = Instant::now();
-                    gdn_cpu.step_zen5(&q_f32, &k_f32, &v_f32, &alpha_f32, &beta_f32, &gate_f32, None, 1e-6, false, &mut out_cpu, &pool);
+                    gdn_cpu.step_zen5(&q_f32, &k_f32, &v_f32, &alpha_f32, &beta_f32, &gate_f32, None, 1e-6, false, false, &mut out_cpu, &pool);
                     let gdn_cpu_ms = t_gc.elapsed().as_secs_f64() * 1000.0;
 
                     let mut out_gpu = vec![0.0f32; 32 * 128];
@@ -1825,7 +2021,7 @@ fn run_verify_silicon(hsaco_path: &Path, model_dir: &Path, flm_port: u16, thread
     let client = FlmNpuClient::new("127.0.0.1", flm_port);
     if !client.is_server_alive() {
         println!(
-            "  XDNA 2 NPU (127.0.0.1:{flm_port}) 当前未运行；请先执行 `triforge npu load qwen3.5-4b-npu` 后重测跨硅草稿环。"
+            "  XDNA 2 NPU (127.0.0.1:{flm_port}) 当前未运行；请先执行 `triforge npu load lfm3-1.7b-npu` 后重测跨硅草稿环。"
         );
         return;
     }
@@ -1880,7 +2076,8 @@ fn run_verify_silicon(hsaco_path: &Path, model_dir: &Path, flm_port: u16, thread
 
 #[cfg(test)]
 mod tests {
-    use super::foundry_cli::resolve_compact_dense_q8;
+    use super::foundry_cli::{resolve_compact_dense_q8, resolve_engine_precision};
+    use qwen4_core::{GdnStatePrecision, QsaKvPrecision};
 
     #[test]
     fn test_resolve_compact_dense_q8_flag_precedence() {
@@ -1894,8 +2091,47 @@ mod tests {
         // When neither env override TRIFORGE_DENSE_Q8=1 nor TRIFORGE_DENSE_Q4=0 is set, Q4 is default.
         if std::env::var("TRIFORGE_DENSE_Q8").ok().as_deref() != Some("1")
             && std::env::var("TRIFORGE_DENSE_Q4").ok().as_deref() != Some("0")
+            && std::env::var("TRIFORGE_HIGH_PRECISION").ok().as_deref() != Some("1")
         {
             assert!(!resolve_compact_dense_q8(&default_args));
         }
+    }
+
+    #[test]
+    fn test_resolve_engine_precision_flag_precedence() {
+        let hp_args: Vec<String> = vec!["triforge".into(), "--dense-q4".into(), "--high-precision".into()];
+        let hp = resolve_engine_precision(&hp_args);
+        assert!(hp.is_high_precision());
+        assert!(hp.compact_dense_q8);
+        assert!(hp.sensitive_bf16);
+        assert_eq!(hp.qsa_kv_precision, QsaKvPrecision::Bf16);
+        assert_eq!(hp.gdn_state_precision, GdnStatePrecision::Fp32);
+        assert_eq!(hp.profile_label(), "high-precision");
+
+        let q8_args: Vec<String> = vec!["triforge".into(), "--dense-q8".into()];
+        let q8 = resolve_engine_precision(&q8_args);
+        assert!(q8.compact_dense_q8);
+        assert!(!q8.sensitive_bf16);
+        assert_eq!(q8.qsa_kv_precision, QsaKvPrecision::Bf16);
+        assert_eq!(q8.gdn_state_precision, GdnStatePrecision::Bf16);
+        assert_eq!(q8.profile_label(), "dense-q8");
+
+        let default_args: Vec<String> = vec!["triforge".into(), "server".into()];
+        if std::env::var("TRIFORGE_HIGH_PRECISION").ok().as_deref() != Some("1")
+            && std::env::var("TRIFORGE_DENSE_Q8").ok().as_deref() != Some("1")
+            && std::env::var("TRIFORGE_DENSE_Q4").ok().as_deref() != Some("0")
+            && std::env::var("TRIFORGE_KV_PRECISION").is_err()
+        {
+            let d = resolve_engine_precision(&default_args);
+            assert!(!d.compact_dense_q8);
+            assert!(!d.sensitive_bf16);
+            assert_eq!(d.qsa_kv_precision, QsaKvPrecision::Bf16);
+            assert_eq!(d.gdn_state_precision, GdnStatePrecision::Bf16);
+            assert_eq!(d.profile_label(), "dense-q4");
+        }
+
+        let mut int4_override = q8;
+        int4_override.qsa_kv_precision = QsaKvPrecision::Int4;
+        assert_eq!(int4_override.profile_label(), "custom-precision");
     }
 }
