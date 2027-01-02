@@ -510,7 +510,7 @@ pub fn print_root_help(ctx: &CliContext) {
     let bin = &ctx.bin_name;
     println!(
         "{}  {}",
-        ctx.bold(&ctx.cyan(&format!("TriForge HyperEngine v2.2.0 ({bin})"))),
+        ctx.bold(&ctx.cyan(&format!("TriForge HyperEngine v2.2.1 ({bin})"))),
         ctx.dim("Zero-Dependency Tri-Silicon Inference CLI")
     );
     println!(

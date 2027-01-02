@@ -568,6 +568,8 @@ DEVICE_INLINE int32_t pack_i8x4(int8_t b0, int8_t b1, int8_t b2, int8_t b3) {
 DEVICE_INLINE i32x8_t rdna35_wmma_i8_16x16x16(i32x4_t a, i32x4_t b, i32x8_t c) {
 #if defined(__gfx1150__) || defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || defined(__gfx1151__)
     return __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, a, true, b, c, false);
+#elif defined(__HIPCC__)
+    #error "Unsupported GPU arch for RDNA3.5 WMMA i32_16x16x16_iu8_w32"
 #else
     return c;
 #endif
@@ -604,12 +606,13 @@ void qwen4_nf4_wmma_prefill_gfx1150(
     const bool has_m3       = (m_base + 48 < batch_size);
 
     const uint32_t nblk_per_row = in_cols >> 6;
+    if (nblk_per_row == 0U) return;
     const uint32_t packed_cols  = in_cols >> 1;
     const uint32_t n_my         = n_base + lane16;
     const bool valid_n          = (n_my < out_rows);
 
-    // Double-buffered LDS: [2][64][16] int32 (= 8 KiB) + [2][64] float (= 512 B) + 16 B NF4 LUT
-    __shared__ int32_t s_a_i32[2][64][16];
+    // Double-buffered bank-conflict-free LDS (+1 stride padding): [2][64][17] int32 + [2][64] float + 16 B NF4 LUT
+    __shared__ int32_t s_a_i32[2][64][17];
     __shared__ float   s_a_sc[2][64];
     __shared__ int8_t  s_nf4_lut[16];
 
@@ -844,6 +847,7 @@ void qwen4_q4_dense_wmma_prefill_gfx1150(
     const bool has_m3       = (m_base + 48 < batch_size);
 
     const uint32_t nblk_per_row = in_cols >> 6;
+    if (nblk_per_row == 0U) return;
     const uint32_t num_panels   = (out_rows + 3U) >> 2;
     const uint32_t n_my         = n_base + lane16;
     const bool valid_n          = (n_my < out_rows);

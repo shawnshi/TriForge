@@ -9,6 +9,7 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use qwen4_hal_win32::ReadOnlyMmap;
 use qwen4_json::Value;
@@ -97,13 +98,26 @@ pub struct VisionMountReport {
 }
 
 pub struct MultiShardSafetensors {
-    shards: Vec<ReadOnlyMmap>,
+    shards: Vec<Arc<ReadOnlyMmap>>,
     shard_paths: Vec<PathBuf>,
     tensors: HashMap<String, TensorEntry>,
     vision_prefetched: bool,
 }
 
 impl MultiShardSafetensors {
+    fn validate_relative_shard_name(rel: &str) -> Result<(), String> {
+        let p = Path::new(rel);
+        if p.is_absolute() || rel.starts_with('\\') || rel.starts_with('/') {
+            return Err(format!("非法 Safetensors 分片路径（禁止绝对或 UNC 路径）: {rel}"));
+        }
+        for comp in p.components() {
+            if !matches!(comp, std::path::Component::Normal(_)) {
+                return Err(format!("非法 Safetensors 分片相对路径（含路径穿越）: {rel}"));
+            }
+        }
+        Ok(())
+    }
+
     fn list_expected_shards(model_dir: &Path) -> Result<Vec<String>, String> {
         let index_path = model_dir.join("model.safetensors.index.json");
         if index_path.exists() {
@@ -122,6 +136,9 @@ impl MultiShardSafetensors {
                 .unwrap_or_default();
             unique.sort();
             unique.dedup();
+            for rel in &unique {
+                Self::validate_relative_shard_name(rel)?;
+            }
             Ok(unique)
         } else {
             Ok(vec!["model.safetensors".to_string()])
@@ -199,14 +216,16 @@ impl MultiShardSafetensors {
             if bytes.len() < 8 {
                 return Err(format!("分片 {} 长度非法 (<8B)", full_path.display()));
             }
-            let header_len = u64::from_le_bytes(bytes[0..8].try_into().unwrap()) as usize;
-            if 8 + header_len > bytes.len() {
-                return Err(format!("分片 {} header 越界", full_path.display()));
-            }
-            let header_json = qwen4_json::parse_slice(&bytes[8..8 + header_len])
+            let raw_hdr_len = u64::from_le_bytes(bytes[0..8].try_into().unwrap());
+            let header_len = usize::try_from(raw_hdr_len)
+                .map_err(|_| format!("分片 {} header 长度溢出", full_path.display()))?;
+            let data_base = 8usize
+                .checked_add(header_len)
+                .filter(|&end| end <= bytes.len())
+                .ok_or_else(|| format!("分片 {} header 越界", full_path.display()))?;
+            let header_json = qwen4_json::parse_slice(&bytes[8..data_base])
                 .map_err(|e| format!("解析分片 {} header JSON 失败: {e}", rel_name))?;
 
-            let data_base = 8 + header_len;
             if let Some(obj) = header_json.as_object() {
                 for (t_name, meta) in obj {
                     if t_name == "__metadata__" {
@@ -218,17 +237,39 @@ impl MultiShardSafetensors {
                         .and_then(|v| v.as_array())
                         .map(|arr| {
                             arr.iter()
-                                .filter_map(|x| x.as_u64().map(|n| n as usize))
+                                .filter_map(|x| x.as_u64().and_then(|n| usize::try_from(n).ok()))
                                 .collect()
                         })
                         .unwrap_or_default();
                     let offsets = meta.get("data_offsets").and_then(|v| v.as_array());
                     if let Some(offs) = offsets {
                         if offs.len() == 2 {
-                            let start = offs[0].as_u64().unwrap_or(0) as usize;
-                            let end = offs[1].as_u64().unwrap_or(0) as usize;
-                            let abs_offset = (data_base + start) as u64;
-                            let len = end.saturating_sub(start);
+                            let start_u64 = offs[0]
+                                .as_u64()
+                                .ok_or_else(|| format!("张量 `{t_name}` start offset 非法"))?;
+                            let end_u64 = offs[1]
+                                .as_u64()
+                                .ok_or_else(|| format!("张量 `{t_name}` end offset 非法"))?;
+                            let start = usize::try_from(start_u64)
+                                .map_err(|_| format!("张量 `{t_name}` start offset 溢出"))?;
+                            let end = usize::try_from(end_u64)
+                                .map_err(|_| format!("张量 `{t_name}` end offset 溢出"))?;
+                            if end < start {
+                                return Err(format!(
+                                    "张量 `{t_name}` data_offsets 反转 ({start} > {end})"
+                                ));
+                            }
+                            let abs_start = data_base
+                                .checked_add(start)
+                                .ok_or_else(|| format!("张量 `{t_name}` 文件偏移溢出"))?;
+                            let abs_end = data_base
+                                .checked_add(end)
+                                .filter(|&e| e <= bytes.len())
+                                .ok_or_else(|| {
+                                    format!("张量 `{t_name}` data_offsets 超出分片文件边界")
+                                })?;
+                            let abs_offset = abs_start as u64;
+                            let len = abs_end - abs_start;
 
                             // 关键内存纪律：绝不对 19.1 GB ngram_embedding、17.0 GB 路由专家及大型 BF16 稠密矩阵做启动全量预读；
                             // 仅预读轻量级元数据/缩放向量 (<= 4 MiB)，由后续按需映射与 WorkingSet 修剪稳住 32 GB 物理水位。
@@ -240,7 +281,7 @@ impl MultiShardSafetensors {
                                 && !(skip_vision && is_vision)
                                 && len <= 4 * 1024 * 1024
                             {
-                                mmap.prefetch_range(data_base + start, len);
+                                mmap.prefetch_range(abs_start, len);
                             }
 
                             tensors.insert(
@@ -259,7 +300,7 @@ impl MultiShardSafetensors {
                 }
             }
             shard_paths.push(full_path);
-            shards.push(mmap);
+            shards.push(Arc::new(mmap));
         }
 
         let has_vision_tensors = tensors.keys().any(|k| k.contains("visual"));
@@ -318,13 +359,18 @@ impl MultiShardSafetensors {
     #[inline]
     pub fn tensor_bytes(&self, name: &str) -> Option<&[u8]> {
         let entry = self.tensors.get(name)?;
-        let shard = self.shards[entry.shard_idx].as_slice();
-        let start = entry.file_byte_offset as usize;
-        Some(&shard[start..start + entry.byte_len])
+        let shard = self.shards.get(entry.shard_idx)?.as_slice();
+        let start = usize::try_from(entry.file_byte_offset).ok()?;
+        let end = start.checked_add(entry.byte_len)?;
+        shard.get(start..end)
     }
 
     pub fn shard_paths(&self) -> &[PathBuf] {
         &self.shard_paths
+    }
+
+    pub fn shard_mmaps(&self) -> &[Arc<ReadOnlyMmap>] {
+        &self.shards
     }
 
     pub fn tensor_names(&self) -> impl Iterator<Item = &String> {
@@ -406,6 +452,30 @@ mod tests {
         assert!(rep2.already_mounted);
 
         drop(st);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_safetensors_rejects_inverted_or_oob_offsets_and_path_traversal() {
+        let dir = std::env::temp_dir().join(format!("triforge_st_sec_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // 1. Out-of-bounds tensor data_offsets must return Err rather than panicking
+        let bad_hdr = "{\"t\":{\"dtype\":\"BF16\",\"shape\":[16],\"data_offsets\":[0,999999]}}";
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(&(bad_hdr.len() as u64).to_le_bytes());
+        bytes.extend_from_slice(bad_hdr.as_bytes());
+        bytes.resize(8 + bad_hdr.len() + 32, 0u8);
+        std::fs::write(dir.join("model.safetensors"), &bytes).unwrap();
+        assert!(MultiShardSafetensors::open_dir(&dir, true).is_err());
+
+        // 2. Path traversal in model.safetensors.index.json weight_map must be rejected
+        let _ = std::fs::remove_file(dir.join("model.safetensors"));
+        let bad_idx = "{\"weight_map\":{\"a\":\"../outside.safetensors\"}}";
+        std::fs::write(dir.join("model.safetensors.index.json"), bad_idx).unwrap();
+        assert!(MultiShardSafetensors::open_dir(&dir, true).is_err());
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

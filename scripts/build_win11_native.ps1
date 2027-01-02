@@ -1,7 +1,11 @@
 ﻿<#
 .SYNOPSIS
   在 Windows 11 (AMD Ryzen AI 9 H 365 + Radeon 880M gfx1150 + XDNA 2 NPU) 上零网络依赖离线编译 TriForge 裸金属引擎 (`triforge.exe`，内嵌可视化 Web UI) 与 RDNA 3.5 Wave32 HIP 机器码。
+  默认沿用 `.cargo/config.toml` 的 AVX2+FMA+F16C 便携基线并依靠运行时动态分派 Zen 5 AVX-512；传入 `-NativeZen5` 时启用 `-C target-cpu=znver5` 本机极限专有构建。
 #>
+param(
+    [switch]$NativeZen5
+)
 $ErrorActionPreference = "Stop"
 
 # 自动解除解压文件的 Windows Mark-of-the-Web 标记，避免后续运行重复弹出安全确认
@@ -44,12 +48,17 @@ if ($HipccPath) {
     Write-Host "[提示] 未在 PATH 中检测到 hipcc；将编译 Zen 5 AVX-512 (VBMI + VNNI + BF16) 原生二进制，运行时仍可动态探测 amdhip64.dll。" -ForegroundColor Yellow
 }
 
-Write-Host "=== [3/3] 零外部依赖离线编译 Zen 5 (target-cpu=znver5, LTO=fat) Release 可执行文件 ===" -ForegroundColor Cyan
 $RustHost = (rustc -vV | Select-String '^host:').Line
-if ($RustHost -match 'windows-gnu') {
-    $env:RUSTFLAGS = "-C target-cpu=znver5 -C link-arg=-Wl,--stack,16777216"
+if ($NativeZen5) {
+    Write-Host "=== [3/3] 零外部依赖离线编译 Zen 5 专有指令集 (-NativeZen5: target-cpu=znver5, LTO=fat) Release 可执行文件 ===" -ForegroundColor Cyan
+    if ($RustHost -match 'windows-gnu') {
+        $env:RUSTFLAGS = "-C target-cpu=znver5 -C link-arg=-Wl,--stack,16777216"
+    } else {
+        $env:RUSTFLAGS = "-C target-cpu=znver5 -C link-arg=/STACK:16777216"
+    }
 } else {
-    $env:RUSTFLAGS = "-C target-cpu=znver5 -C link-arg=/STACK:16777216"
+    Write-Host "=== [3/3] 零外部依赖离线编译 AVX2 便携基线 + 运行时 AVX-512 动态分派 (LTO=fat) Release 可执行文件 ===" -ForegroundColor Cyan
+    Remove-Item Env:RUSTFLAGS -ErrorAction SilentlyContinue
 }
 & cargo build --release --offline --bins
 if ($LASTEXITCODE -ne 0) {

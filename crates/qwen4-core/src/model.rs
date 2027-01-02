@@ -78,6 +78,16 @@ const MAX_MTP_CACHED_EXPERTS: usize = 256;
 const MTP_Q4_CACHE_MAGIC: &[u8; 8] = b"TFMTPQ41";
 const MTP_Q4_CACHE_HEADER_BYTES: usize = 4096;
 
+#[path = "cache_banks.rs"]
+mod cache_banks;
+use cache_banks::*;
+
+#[path = "rocm_dispatch.rs"]
+mod rocm_dispatch;
+use rocm_dispatch::*;
+pub use rocm_dispatch::RocmShapePlan;
+
+
 #[inline]
 fn parse_mtp_max_k(val: Option<&str>) -> usize {
     val.and_then(|v| v.trim().parse::<usize>().ok()).unwrap_or(1)
@@ -187,880 +197,6 @@ pub fn compute_thinking_budget_limit(
     }
 }
 
-struct MtpQ4ExpertBankMmap {
-    mmap: ReadOnlyMmap,
-    num_experts: usize,
-    gu_rows: usize,
-    gu_cols: usize,
-    gu_panel_bytes: usize,
-    gu_scales_bytes: usize,
-    gu_expert_bytes: usize,
-    dn_rows: usize,
-    dn_cols: usize,
-    dn_panel_bytes: usize,
-    dn_scales_bytes: usize,
-    dn_expert_bytes: usize,
-    expert_stride_bytes: usize,
-}
-
-impl MtpQ4ExpertBankMmap {
-    fn default_cache_path() -> Option<PathBuf> {
-        if let Some(v) = std::env::var_os("TRIFORGE_MTP_Q4_CACHE") {
-            let s = v.to_string_lossy();
-            let trimmed = s.trim();
-            if trimmed.eq_ignore_ascii_case("0")
-                || trimmed.eq_ignore_ascii_case("false")
-                || trimmed.eq_ignore_ascii_case("off")
-            {
-                return None;
-            }
-            if !trimmed.is_empty() {
-                return Some(PathBuf::from(v));
-            }
-        }
-        let home = std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME"))?;
-        Some(
-            PathBuf::from(home)
-                .join(".qwen4_foundry")
-                .join("cache")
-                .join("mtp_experts_q4_v1.bin"),
-        )
-    }
-
-    fn compute_source_fingerprint(gu_raw: &[u8], dn_raw: &[u8]) -> u64 {
-        let mut h: u64 = 0xcbf2_9ce4_8422_2325;
-        let mut mix = |bytes: &[u8]| {
-            for &b in bytes {
-                h ^= b as u64;
-                h = h.wrapping_mul(0x0000_0100_0000_01b3);
-            }
-        };
-        mix(&(gu_raw.len() as u64).to_le_bytes());
-        mix(&(dn_raw.len() as u64).to_le_bytes());
-        for src in [gu_raw, dn_raw] {
-            if src.is_empty() {
-                continue;
-            }
-            let take = src.len().min(64);
-            mix(&src[..take]);
-            let mid = src.len() / 2;
-            let mid_start = mid.saturating_sub(take / 2);
-            mix(&src[mid_start..(mid_start + take).min(src.len())]);
-            let tail_start = src.len().saturating_sub(take);
-            mix(&src[tail_start..]);
-        }
-        h
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn try_open_validated(
-        path: &Path,
-        num_experts: usize,
-        gu_rows: usize,
-        gu_cols: usize,
-        dn_rows: usize,
-        dn_cols: usize,
-        gu_src_len: usize,
-        dn_src_len: usize,
-        fingerprint: u64,
-    ) -> Option<Self> {
-        if gu_cols % 64 != 0 || dn_cols % 64 != 0 || num_experts == 0 {
-            return None;
-        }
-        let (gu_panel_bytes, gu_scales_bytes, gu_expert_bytes) =
-            CompactQ4Matrix::layout_for(gu_rows, gu_cols);
-        let (dn_panel_bytes, dn_scales_bytes, dn_expert_bytes) =
-            CompactQ4Matrix::layout_for(dn_rows, dn_cols);
-        let expert_stride_bytes = gu_expert_bytes.checked_add(dn_expert_bytes)?;
-        let expected_len = MTP_Q4_CACHE_HEADER_BYTES
-            .checked_add(num_experts.checked_mul(expert_stride_bytes)?)?;
-
-        let mmap = ReadOnlyMmap::open(path).ok()?;
-        let data = mmap.as_slice();
-        if data.len() != expected_len || data.len() < MTP_Q4_CACHE_HEADER_BYTES {
-            return None;
-        }
-        if &data[0..8] != MTP_Q4_CACHE_MAGIC {
-            return None;
-        }
-        let read_u64 = |off: usize| -> Option<u64> {
-            Some(u64::from_le_bytes(data[off..off + 8].try_into().ok()?))
-        };
-        if read_u64(8)? as usize != num_experts
-            || read_u64(16)? as usize != gu_rows
-            || read_u64(24)? as usize != gu_cols
-            || read_u64(32)? as usize != dn_rows
-            || read_u64(40)? as usize != dn_cols
-            || read_u64(48)? as usize != gu_panel_bytes
-            || read_u64(56)? as usize != gu_scales_bytes
-            || read_u64(64)? as usize != gu_expert_bytes
-            || read_u64(72)? as usize != dn_panel_bytes
-            || read_u64(80)? as usize != dn_scales_bytes
-            || read_u64(88)? as usize != dn_expert_bytes
-            || read_u64(96)? as usize != gu_src_len
-            || read_u64(104)? as usize != dn_src_len
-            || read_u64(112)? != fingerprint
-        {
-            return None;
-        }
-        Some(Self {
-            mmap,
-            num_experts,
-            gu_rows,
-            gu_cols,
-            gu_panel_bytes,
-            gu_scales_bytes,
-            gu_expert_bytes,
-            dn_rows,
-            dn_cols,
-            dn_panel_bytes,
-            dn_scales_bytes,
-            dn_expert_bytes,
-            expert_stride_bytes,
-        })
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn build_and_open(
-        path: &Path,
-        gu_raw: &[u8],
-        dn_raw: &[u8],
-        num_experts: usize,
-        gu_rows: usize,
-        gu_cols: usize,
-        dn_rows: usize,
-        dn_cols: usize,
-        pool: &Zen5SpinPool,
-    ) -> Result<Self, String> {
-        use std::io::Write;
-
-        let gu_bf16_bytes = gu_rows
-            .checked_mul(gu_cols)
-            .and_then(|v| v.checked_mul(2))
-            .ok_or_else(|| "MTP gate_up shape overflow".to_string())?;
-        let dn_bf16_bytes = dn_rows
-            .checked_mul(dn_cols)
-            .and_then(|v| v.checked_mul(2))
-            .ok_or_else(|| "MTP down shape overflow".to_string())?;
-        if num_experts * gu_bf16_bytes > gu_raw.len() || num_experts * dn_bf16_bytes > dn_raw.len()
-        {
-            return Err("MTP BF16 tensor shorter than expected expert count".to_string());
-        }
-        if gu_cols % 64 != 0 || dn_cols % 64 != 0 {
-            return Err("MTP cols must be divisible by 64".to_string());
-        }
-
-        let (gu_panel_bytes, gu_scales_bytes, gu_expert_bytes) =
-            CompactQ4Matrix::layout_for(gu_rows, gu_cols);
-        let (dn_panel_bytes, dn_scales_bytes, dn_expert_bytes) =
-            CompactQ4Matrix::layout_for(dn_rows, dn_cols);
-        let fingerprint = Self::compute_source_fingerprint(gu_raw, dn_raw);
-
-        if let Some(parent) = path.parent() {
-            if !parent.as_os_str().is_empty() {
-                std::fs::create_dir_all(parent)
-                    .map_err(|e| format!("create MTP Q4 cache dir failed: {e}"))?;
-            }
-        }
-        let tmp_path = path.with_extension("bin.tmp");
-        let file = std::fs::File::create(&tmp_path)
-            .map_err(|e| format!("create MTP Q4 cache tmp failed: {e}"))?;
-        let mut writer = std::io::BufWriter::with_capacity(4 * 1024 * 1024, file);
-
-        let mut hdr = [0u8; MTP_Q4_CACHE_HEADER_BYTES];
-        hdr[0..8].copy_from_slice(MTP_Q4_CACHE_MAGIC);
-        hdr[8..16].copy_from_slice(&(num_experts as u64).to_le_bytes());
-        hdr[16..24].copy_from_slice(&(gu_rows as u64).to_le_bytes());
-        hdr[24..32].copy_from_slice(&(gu_cols as u64).to_le_bytes());
-        hdr[32..40].copy_from_slice(&(dn_rows as u64).to_le_bytes());
-        hdr[40..48].copy_from_slice(&(dn_cols as u64).to_le_bytes());
-        hdr[48..56].copy_from_slice(&(gu_panel_bytes as u64).to_le_bytes());
-        hdr[56..64].copy_from_slice(&(gu_scales_bytes as u64).to_le_bytes());
-        hdr[64..72].copy_from_slice(&(gu_expert_bytes as u64).to_le_bytes());
-        hdr[72..80].copy_from_slice(&(dn_panel_bytes as u64).to_le_bytes());
-        hdr[80..88].copy_from_slice(&(dn_scales_bytes as u64).to_le_bytes());
-        hdr[88..96].copy_from_slice(&(dn_expert_bytes as u64).to_le_bytes());
-        hdr[96..104].copy_from_slice(&(gu_raw.len() as u64).to_le_bytes());
-        hdr[104..112].copy_from_slice(&(dn_raw.len() as u64).to_le_bytes());
-        hdr[112..120].copy_from_slice(&fingerprint.to_le_bytes());
-        writer
-            .write_all(&hdr)
-            .map_err(|e| format!("write MTP Q4 cache header failed: {e}"))?;
-
-        for exp_id in 0..num_experts {
-            let gu_slice = &gu_raw[exp_id * gu_bf16_bytes..(exp_id + 1) * gu_bf16_bytes];
-            let dn_slice = &dn_raw[exp_id * dn_bf16_bytes..(exp_id + 1) * dn_bf16_bytes];
-            let gu_q4 = CompactQ4Matrix::from_bf16_le_bytes_par(gu_slice, gu_rows, gu_cols, pool);
-            let dn_q4 = CompactQ4Matrix::from_bf16_le_bytes_par(dn_slice, dn_rows, dn_cols, pool);
-            writer
-                .write_all(&gu_q4.panel_data)
-                .map_err(|e| format!("write MTP Q4 gate_up expert {exp_id} failed: {e}"))?;
-            writer
-                .write_all(&dn_q4.panel_data)
-                .map_err(|e| format!("write MTP Q4 down expert {exp_id} failed: {e}"))?;
-        }
-        writer
-            .flush()
-            .map_err(|e| format!("flush MTP Q4 cache failed: {e}"))?;
-        drop(writer);
-
-        if std::fs::rename(&tmp_path, path).is_err() {
-            let _ = std::fs::remove_file(path);
-            if std::fs::rename(&tmp_path, path).is_err() {
-                std::fs::copy(&tmp_path, path)
-                    .map_err(|e| format!("copy MTP Q4 cache into place failed: {e}"))?;
-                let _ = std::fs::remove_file(&tmp_path);
-            }
-        }
-
-        Self::try_open_validated(
-            path,
-            num_experts,
-            gu_rows,
-            gu_cols,
-            dn_rows,
-            dn_cols,
-            gu_raw.len(),
-            dn_raw.len(),
-            fingerprint,
-        )
-        .ok_or_else(|| "failed to reopen newly built MTP Q4 cache".to_string())
-    }
-
-    #[inline]
-    fn gu_view(&self, exp_id: usize) -> CompactQ4MatrixView<'_> {
-        let base = MTP_Q4_CACHE_HEADER_BYTES + exp_id * self.expert_stride_bytes;
-        CompactQ4MatrixView {
-            rows: self.gu_rows,
-            cols: self.gu_cols,
-            panel_bytes: self.gu_panel_bytes,
-            scales_bytes: self.gu_scales_bytes,
-            panel_data: &self.mmap.as_slice()[base..base + self.gu_expert_bytes],
-        }
-    }
-
-    #[inline]
-    fn dn_view(&self, exp_id: usize) -> CompactQ4MatrixView<'_> {
-        let base =
-            MTP_Q4_CACHE_HEADER_BYTES + exp_id * self.expert_stride_bytes + self.gu_expert_bytes;
-        CompactQ4MatrixView {
-            rows: self.dn_rows,
-            cols: self.dn_cols,
-            panel_bytes: self.dn_panel_bytes,
-            scales_bytes: self.dn_scales_bytes,
-            panel_data: &self.mmap.as_slice()[base..base + self.dn_expert_bytes],
-        }
-    }
-
-    #[inline]
-    fn body_raw_range(&self) -> (usize, usize) {
-        (
-            self.mmap.as_slice().as_ptr() as usize + MTP_Q4_CACHE_HEADER_BYTES,
-            self.num_experts * self.expert_stride_bytes,
-        )
-    }
-}
-
-const HOT_MOE_CACHE_MAGIC: &[u8; 8] = b"TFHMOE01";
-const HOT_MOE_Q3_CACHE_MAGIC: &[u8; 8] = b"TFHMOE03";
-const HOT_MOE_CACHE_HEADER_BYTES: usize = 128;
-
-fn resolve_hot_moe_bits() -> usize {
-    if let Ok(v) = std::env::var("TRIFORGE_HOT_MOE_BITS") {
-        if v.trim() == "4" {
-            return 4;
-        }
-        if v.trim() == "3" {
-            return 3;
-        }
-    }
-    4
-}
-
-fn resolve_hot_moe_k(num_experts: usize, is_q3: bool) -> usize {
-    if let Ok(v) = std::env::var("TRIFORGE_HOT_MOE_K") {
-        if let Ok(k) = v.trim().parse::<usize>() {
-            return k.min(num_experts);
-        }
-    }
-    let default_k = if is_q3 { 160usize } else { 256usize };
-    default_k.min(num_experts)
-}
-
-#[derive(Clone, Copy)]
-enum RoutedExpertPair<'a> {
-    Nf4(Nf4QuantStateView<'a>, Nf4QuantStateView<'a>),
-    CompactNf4(CompactQ4MatrixView<'a>, CompactQ4MatrixView<'a>),
-    CompactNf3(CompactQ3MatrixView<'a>, CompactQ3MatrixView<'a>),
-}
-
-/// 主模型 40 层热专家 4-row-tiled NF4 (4-bit) / NF3_opt (3.25 bpw) 面板只读 mmap 银行（0 MiB 私有堆）。
-struct HotMoeNf4BankMmap {
-    mmap: ReadOnlyMmap,
-    is_q3: bool,
-    num_layers: usize,
-    num_experts: usize,
-    hot_k: usize,
-    gu_rows: usize,
-    gu_cols: usize,
-    gu_panel_bytes: usize,
-    gu_scales_bytes: usize,
-    gu_expert_bytes: usize,
-    dn_rows: usize,
-    dn_cols: usize,
-    dn_panel_bytes: usize,
-    dn_scales_bytes: usize,
-    dn_expert_bytes: usize,
-    expert_stride_bytes: usize,
-    layer_stride_bytes: usize,
-    body_offset: usize,
-    hot_ids: Vec<Vec<u16>>,
-    slot_lookup: Vec<[u16; 256]>,
-}
-
-impl HotMoeNf4BankMmap {
-    fn default_cache_path_for(is_q3: bool) -> Option<PathBuf> {
-        if let Some(v) = std::env::var_os("TRIFORGE_HOT_MOE_CACHE") {
-            if !v.is_empty() {
-                return Some(PathBuf::from(v));
-            }
-        }
-        let home = std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME"))?;
-        let fname = if is_q3 {
-            "hot_moe_nf3_panels_v1.bin"
-        } else {
-            "hot_moe_nf4_panels_v1.bin"
-        };
-        Some(PathBuf::from(home).join(".qwen4_foundry").join("cache").join(fname))
-    }
-
-    fn compute_weight_fingerprint(
-        st: &MultiShardSafetensors,
-        bw: &BoundModelWeights,
-    ) -> Option<u64> {
-        if bw.layers.is_empty() {
-            return None;
-        }
-        fn mix(h: &mut u64, bytes: &[u8]) {
-            for &b in bytes {
-                *h ^= b as u64;
-                *h = h.wrapping_mul(0x0000_0100_0000_01b3);
-            }
-        }
-        fn mix_sample(h: &mut u64, slice: &[u8]) {
-            mix(h, &(slice.len() as u64).to_le_bytes());
-            if slice.is_empty() {
-                return;
-            }
-            let take = slice.len().min(64);
-            mix(h, &slice[..take]);
-            let mid = slice.len() / 2;
-            let mid_start = mid.saturating_sub(take / 2);
-            mix(h, &slice[mid_start..(mid_start + take).min(slice.len())]);
-            let tail_start = slice.len().saturating_sub(take);
-            mix(h, &slice[tail_start..]);
-        }
-        let mut h: u64 = 0xcbf2_9ce4_8422_2325;
-        mix(&mut h, &(bw.layers.len() as u64).to_le_bytes());
-        let first_idx = 0usize;
-        let last_idx = bw.layers.len() - 1;
-        for &li in &[first_idx, last_idx] {
-            let layer = &bw.layers[li];
-            let gu_rb = layer.routed_gate_up.as_ref()?.resolve_bank(st)?;
-            let dn_rb = layer.routed_down.as_ref()?.resolve_bank(st)?;
-            let (gp, _, ga, _, gn) = gu_rb.raw_bank_layout();
-            let (dp, _, da, _, dn) = dn_rb.raw_bank_layout();
-            let gv = gu_rb.slice_expert(0);
-            let dv = dn_rb.slice_expert(0);
-            mix(&mut h, &(gn as u64).to_le_bytes());
-            mix(&mut h, &(dn as u64).to_le_bytes());
-            mix(&mut h, &[u8::from(gp == 0)]);
-            mix(&mut h, &[u8::from(dp == 0)]);
-            mix(&mut h, &[u8::from(ga == 0)]);
-            mix(&mut h, &[u8::from(da == 0)]);
-            mix_sample(&mut h, gv.packed_weights);
-            if let Some(qa) = gv.q_absmax_u8 {
-                mix_sample(&mut h, qa);
-            }
-            mix_sample(&mut h, dv.packed_weights);
-            if let Some(qa) = dv.q_absmax_u8 {
-                mix_sample(&mut h, qa);
-            }
-            if li == last_idx && first_idx == last_idx {
-                break;
-            }
-        }
-        Some(h)
-    }
-
-    fn extract_layer_shapes(
-        st: &MultiShardSafetensors,
-        bw: &BoundModelWeights,
-        default_num_experts: usize,
-    ) -> Option<(usize, usize, usize, usize, usize, usize)> {
-        if bw.layers.is_empty() || default_num_experts == 0 || default_num_experts > 256 {
-            return None;
-        }
-        let l0 = &bw.layers[0];
-        let gu0 = l0.routed_gate_up.as_ref()?.resolve_bank(st)?;
-        let dn0 = l0.routed_down.as_ref()?.resolve_bank(st)?;
-        let gu_v = gu0.slice_expert(0);
-        let dn_v = dn0.slice_expert(0);
-        if gu_v.blocksize != 64
-            || dn_v.blocksize != 64
-            || gu_v.in_cols % 64 != 0
-            || dn_v.in_cols % 64 != 0
-        {
-            return None;
-        }
-        let num_experts = gu0.bank.num_experts.min(dn0.bank.num_experts).min(default_num_experts);
-        if num_experts == 0 {
-            return None;
-        }
-        let gu_rows = gu_v.out_rows;
-        let gu_cols = gu_v.in_cols;
-        let dn_rows = dn_v.out_rows;
-        let dn_cols = dn_v.in_cols;
-        for layer in &bw.layers[1..] {
-            let gu = layer.routed_gate_up.as_ref()?.resolve_bank(st)?;
-            let dn = layer.routed_down.as_ref()?.resolve_bank(st)?;
-            if gu.bank.num_experts < num_experts
-                || dn.bank.num_experts < num_experts
-                || gu.bank.expert_out_rows != gu_rows
-                || gu.bank.expert_in_cols != gu_cols
-                || dn.bank.expert_out_rows != dn_rows
-                || dn.bank.expert_in_cols != dn_cols
-            {
-                return None;
-            }
-        }
-        Some((bw.layers.len(), num_experts, gu_rows, gu_cols, dn_rows, dn_cols))
-    }
-
-    #[cfg(test)]
-    #[allow(clippy::too_many_arguments)]
-    fn try_open_validated(
-        path: &Path,
-        num_layers: usize,
-        num_experts: usize,
-        hot_k: usize,
-        gu_rows: usize,
-        gu_cols: usize,
-        dn_rows: usize,
-        dn_cols: usize,
-        fingerprint: u64,
-    ) -> Option<Self> {
-        Self::try_open_validated_fmt(
-            path,
-            false,
-            num_layers,
-            num_experts,
-            hot_k,
-            gu_rows,
-            gu_cols,
-            dn_rows,
-            dn_cols,
-            fingerprint,
-        )
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn try_open_validated_fmt(
-        path: &Path,
-        is_q3: bool,
-        num_layers: usize,
-        num_experts: usize,
-        hot_k: usize,
-        gu_rows: usize,
-        gu_cols: usize,
-        dn_rows: usize,
-        dn_cols: usize,
-        fingerprint: u64,
-    ) -> Option<Self> {
-        if hot_k == 0
-            || hot_k > num_experts
-            || num_experts > 256
-            || gu_cols % 64 != 0
-            || dn_cols % 64 != 0
-        {
-            return None;
-        }
-        let (gu_panel_bytes, gu_scales_bytes, gu_expert_bytes) = if is_q3 {
-            CompactQ3MatrixView::layout_for(gu_rows, gu_cols)
-        } else {
-            CompactQ4Matrix::layout_for(gu_rows, gu_cols)
-        };
-        let (dn_panel_bytes, dn_scales_bytes, dn_expert_bytes) = if is_q3 {
-            CompactQ3MatrixView::layout_for(dn_rows, dn_cols)
-        } else {
-            CompactQ4Matrix::layout_for(dn_rows, dn_cols)
-        };
-        let expert_stride_bytes = gu_expert_bytes.checked_add(dn_expert_bytes)?;
-        let layer_stride_bytes = hot_k.checked_mul(expert_stride_bytes)?;
-        let ids_bytes = num_layers.checked_mul(hot_k)?.checked_mul(2)?;
-        let body_offset = (HOT_MOE_CACHE_HEADER_BYTES.checked_add(ids_bytes)? + 4095) & !4095;
-        let expected_len =
-            body_offset.checked_add(num_layers.checked_mul(layer_stride_bytes)?)?;
-
-        let mmap = ReadOnlyMmap::open(path).ok()?;
-        let data = mmap.as_slice();
-        if data.len() != expected_len || data.len() < body_offset {
-            return None;
-        }
-        let expected_magic = if is_q3 {
-            HOT_MOE_Q3_CACHE_MAGIC
-        } else {
-            HOT_MOE_CACHE_MAGIC
-        };
-        if &data[0..8] != expected_magic {
-            return None;
-        }
-        let read_u64 = |off: usize| -> Option<u64> {
-            Some(u64::from_le_bytes(data[off..off + 8].try_into().ok()?))
-        };
-        if read_u64(8)? as usize != num_layers
-            || read_u64(16)? as usize != num_experts
-            || read_u64(24)? as usize != hot_k
-            || read_u64(32)? as usize != gu_rows
-            || read_u64(40)? as usize != gu_cols
-            || read_u64(48)? as usize != dn_rows
-            || read_u64(56)? as usize != dn_cols
-            || read_u64(64)? as usize != gu_panel_bytes
-            || read_u64(72)? as usize != gu_scales_bytes
-            || read_u64(80)? as usize != gu_expert_bytes
-            || read_u64(88)? as usize != dn_panel_bytes
-            || read_u64(96)? as usize != dn_scales_bytes
-            || read_u64(104)? as usize != dn_expert_bytes
-            || read_u64(112)? as usize != body_offset
-            || read_u64(120)? != fingerprint
-        {
-            return None;
-        }
-
-        let mut hot_ids = Vec::with_capacity(num_layers);
-        let mut slot_lookup = Vec::with_capacity(num_layers);
-        let mut off = HOT_MOE_CACHE_HEADER_BYTES;
-        for _ in 0..num_layers {
-            let mut ids = Vec::with_capacity(hot_k);
-            let mut lut = [u16::MAX; 256];
-            for s in 0..hot_k {
-                let eid = u16::from_le_bytes([data[off], data[off + 1]]) as usize;
-                off += 2;
-                if eid >= num_experts || lut[eid] != u16::MAX {
-                    return None;
-                }
-                lut[eid] = s as u16;
-                ids.push(eid as u16);
-            }
-            hot_ids.push(ids);
-            slot_lookup.push(lut);
-        }
-
-        Some(Self {
-            mmap,
-            is_q3,
-            num_layers,
-            num_experts,
-            hot_k,
-            gu_rows,
-            gu_cols,
-            gu_panel_bytes,
-            gu_scales_bytes,
-            gu_expert_bytes,
-            dn_rows,
-            dn_cols,
-            dn_panel_bytes,
-            dn_scales_bytes,
-            dn_expert_bytes,
-            expert_stride_bytes,
-            layer_stride_bytes,
-            body_offset,
-            hot_ids,
-            slot_lookup,
-        })
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn build_and_open(
-        path: &Path,
-        is_q3: bool,
-        st: &MultiShardSafetensors,
-        bw: &BoundModelWeights,
-        default_num_experts: usize,
-        hot_counts: &[[u32; 256]],
-        hot_k: usize,
-        pool: &Zen5SpinPool,
-    ) -> Result<Self, String> {
-        use std::io::Write;
-
-        let (num_layers, num_experts, gu_rows, gu_cols, dn_rows, dn_cols) =
-            Self::extract_layer_shapes(st, bw, default_num_experts)
-                .ok_or_else(|| "HotMoE shape validation failed".to_string())?;
-        if hot_counts.len() < num_layers {
-            return Err("HotMoE hot_counts shorter than layer count".to_string());
-        }
-        let hot_k = hot_k.min(num_experts);
-        if hot_k == 0 {
-            return Err("HotMoE hot_k must be > 0".to_string());
-        }
-        let fingerprint = Self::compute_weight_fingerprint(st, bw)
-            .ok_or_else(|| "HotMoE weight fingerprint failed".to_string())?;
-
-        let (gu_panel_bytes, gu_scales_bytes, gu_expert_bytes) = if is_q3 {
-            CompactQ3MatrixView::layout_for(gu_rows, gu_cols)
-        } else {
-            CompactQ4Matrix::layout_for(gu_rows, gu_cols)
-        };
-        let (dn_panel_bytes, dn_scales_bytes, dn_expert_bytes) = if is_q3 {
-            CompactQ3MatrixView::layout_for(dn_rows, dn_cols)
-        } else {
-            CompactQ4Matrix::layout_for(dn_rows, dn_cols)
-        };
-        let expert_stride_bytes = gu_expert_bytes
-            .checked_add(dn_expert_bytes)
-            .ok_or_else(|| "HotMoE stride overflow".to_string())?;
-        let layer_stride_bytes = hot_k
-            .checked_mul(expert_stride_bytes)
-            .ok_or_else(|| "HotMoE layer stride overflow".to_string())?;
-        let ids_bytes = num_layers
-            .checked_mul(hot_k)
-            .and_then(|v| v.checked_mul(2))
-            .ok_or_else(|| "HotMoE ids size overflow".to_string())?;
-        let body_offset = (HOT_MOE_CACHE_HEADER_BYTES + ids_bytes + 4095) & !4095;
-
-        let mut hot_ids: Vec<Vec<u16>> = Vec::with_capacity(num_layers);
-        for l_idx in 0..num_layers {
-            let mut order: Vec<usize> = (0..num_experts).collect();
-            let lc = &hot_counts[l_idx];
-            order.sort_unstable_by(|&a, &b| lc[b].cmp(&lc[a]).then_with(|| a.cmp(&b)));
-            hot_ids.push(order.into_iter().take(hot_k).map(|e| e as u16).collect());
-        }
-
-        if let Some(parent) = path.parent() {
-            if !parent.as_os_str().is_empty() {
-                std::fs::create_dir_all(parent)
-                    .map_err(|e| format!("create HotMoE cache dir failed: {e}"))?;
-            }
-        }
-        let tmp_path = path.with_extension("bin.tmp");
-        let file = std::fs::File::create(&tmp_path)
-            .map_err(|e| format!("create HotMoE cache tmp failed: {e}"))?;
-        let mut writer = std::io::BufWriter::with_capacity(4 * 1024 * 1024, file);
-
-        let magic = if is_q3 {
-            HOT_MOE_Q3_CACHE_MAGIC
-        } else {
-            HOT_MOE_CACHE_MAGIC
-        };
-        let mut hdr = [0u8; HOT_MOE_CACHE_HEADER_BYTES];
-        hdr[0..8].copy_from_slice(magic);
-        hdr[8..16].copy_from_slice(&(num_layers as u64).to_le_bytes());
-        hdr[16..24].copy_from_slice(&(num_experts as u64).to_le_bytes());
-        hdr[24..32].copy_from_slice(&(hot_k as u64).to_le_bytes());
-        hdr[32..40].copy_from_slice(&(gu_rows as u64).to_le_bytes());
-        hdr[40..48].copy_from_slice(&(gu_cols as u64).to_le_bytes());
-        hdr[48..56].copy_from_slice(&(dn_rows as u64).to_le_bytes());
-        hdr[56..64].copy_from_slice(&(dn_cols as u64).to_le_bytes());
-        hdr[64..72].copy_from_slice(&(gu_panel_bytes as u64).to_le_bytes());
-        hdr[72..80].copy_from_slice(&(gu_scales_bytes as u64).to_le_bytes());
-        hdr[80..88].copy_from_slice(&(gu_expert_bytes as u64).to_le_bytes());
-        hdr[88..96].copy_from_slice(&(dn_panel_bytes as u64).to_le_bytes());
-        hdr[96..104].copy_from_slice(&(dn_scales_bytes as u64).to_le_bytes());
-        hdr[104..112].copy_from_slice(&(dn_expert_bytes as u64).to_le_bytes());
-        hdr[112..120].copy_from_slice(&(body_offset as u64).to_le_bytes());
-        hdr[120..128].copy_from_slice(&fingerprint.to_le_bytes());
-        writer
-            .write_all(&hdr)
-            .map_err(|e| format!("write HotMoE header failed: {e}"))?;
-        for ids in &hot_ids {
-            for &eid in ids {
-                writer
-                    .write_all(&eid.to_le_bytes())
-                    .map_err(|e| format!("write HotMoE id failed: {e}"))?;
-            }
-        }
-        let pad_len = body_offset - (HOT_MOE_CACHE_HEADER_BYTES + ids_bytes);
-        if pad_len > 0 {
-            let zeros = vec![0u8; pad_len];
-            writer
-                .write_all(&zeros)
-                .map_err(|e| format!("write HotMoE padding failed: {e}"))?;
-        }
-
-        let mut layer_buf = vec![0u8; layer_stride_bytes];
-        for l_idx in 0..num_layers {
-            let layer = &bw.layers[l_idx];
-            let gu_rb = layer
-                .routed_gate_up
-                .as_ref()
-                .and_then(|b| b.resolve_bank(st))
-                .ok_or_else(|| format!("HotMoE missing gate_up bank at layer {l_idx}"))?;
-            let dn_rb = layer
-                .routed_down
-                .as_ref()
-                .and_then(|b| b.resolve_bank(st))
-                .ok_or_else(|| format!("HotMoE missing down bank at layer {l_idx}"))?;
-            let ids_ref = &hot_ids[l_idx];
-            let buf_addr = layer_buf.as_mut_ptr() as usize;
-            pool.parallel_for(hot_k, |s_start, s_end| {
-                for s in s_start..s_end {
-                    let eid = ids_ref[s] as usize;
-                    let gu_v = gu_rb.slice_expert(eid);
-                    let dn_v = dn_rb.slice_expert(eid);
-                    let slot_base = s * expert_stride_bytes;
-                    let gu_dst = unsafe {
-                        std::slice::from_raw_parts_mut(
-                            (buf_addr + slot_base) as *mut u8,
-                            gu_expert_bytes,
-                        )
-                    };
-                    let dn_dst = unsafe {
-                        std::slice::from_raw_parts_mut(
-                            (buf_addr + slot_base + gu_expert_bytes) as *mut u8,
-                            dn_expert_bytes,
-                        )
-                    };
-                    if is_q3 {
-                        pack_nf4_view_into_q3_panels(&gu_v, gu_dst);
-                        pack_nf4_view_into_q3_panels(&dn_v, dn_dst);
-                    } else {
-                        pack_nf4_view_into_panels(&gu_v, gu_dst);
-                        pack_nf4_view_into_panels(&dn_v, dn_dst);
-                    }
-                }
-            });
-            writer
-                .write_all(&layer_buf)
-                .map_err(|e| format!("write HotMoE layer {l_idx} failed: {e}"))?;
-        }
-        drop(layer_buf);
-        writer
-            .flush()
-            .map_err(|e| format!("flush HotMoE cache failed: {e}"))?;
-        drop(writer);
-
-        if std::fs::rename(&tmp_path, path).is_err() {
-            let _ = std::fs::remove_file(path);
-            if std::fs::rename(&tmp_path, path).is_err() {
-                std::fs::copy(&tmp_path, path)
-                    .map_err(|e| format!("copy HotMoE cache into place failed: {e}"))?;
-                let _ = std::fs::remove_file(&tmp_path);
-            }
-        }
-        let _ = trim_process_working_set();
-
-        Self::try_open_validated_fmt(
-            path,
-            is_q3,
-            num_layers,
-            num_experts,
-            hot_k,
-            gu_rows,
-            gu_cols,
-            dn_rows,
-            dn_cols,
-            fingerprint,
-        )
-        .ok_or_else(|| "failed to reopen newly built HotMoE panel cache".to_string())
-    }
-
-    #[cfg(test)]
-    #[inline]
-    fn expert_views(
-        &self,
-        layer_idx: usize,
-        exp_id: usize,
-    ) -> Option<(CompactQ4MatrixView<'_>, CompactQ4MatrixView<'_>)> {
-        if self.is_q3 {
-            return None;
-        }
-        match self.routed_pair(layer_idx, exp_id)? {
-            RoutedExpertPair::CompactNf4(g, d) => Some((g, d)),
-            _ => None,
-        }
-    }
-
-    #[inline]
-    fn routed_pair(&self, layer_idx: usize, exp_id: usize) -> Option<RoutedExpertPair<'_>> {
-        if layer_idx >= self.num_layers || exp_id >= self.num_experts {
-            return None;
-        }
-        let slot = self.slot_lookup[layer_idx][exp_id];
-        if slot == u16::MAX {
-            return None;
-        }
-        let base = self.body_offset
-            + layer_idx * self.layer_stride_bytes
-            + (slot as usize) * self.expert_stride_bytes;
-        let dn_base = base + self.gu_expert_bytes;
-        let data = self.mmap.as_slice();
-        if self.is_q3 {
-            let gu_v = CompactQ3MatrixView {
-                rows: self.gu_rows,
-                cols: self.gu_cols,
-                panel_bytes: self.gu_panel_bytes,
-                scales_bytes: self.gu_scales_bytes,
-                panel_data: &data[base..base + self.gu_expert_bytes],
-            };
-            let dn_v = CompactQ3MatrixView {
-                rows: self.dn_rows,
-                cols: self.dn_cols,
-                panel_bytes: self.dn_panel_bytes,
-                scales_bytes: self.dn_scales_bytes,
-                panel_data: &data[dn_base..dn_base + self.dn_expert_bytes],
-            };
-            Some(RoutedExpertPair::CompactNf3(gu_v, dn_v))
-        } else {
-            let gu_v = CompactQ4MatrixView {
-                rows: self.gu_rows,
-                cols: self.gu_cols,
-                panel_bytes: self.gu_panel_bytes,
-                scales_bytes: self.gu_scales_bytes,
-                panel_data: &data[base..base + self.gu_expert_bytes],
-            };
-            let dn_v = CompactQ4MatrixView {
-                rows: self.dn_rows,
-                cols: self.dn_cols,
-                panel_bytes: self.dn_panel_bytes,
-                scales_bytes: self.dn_scales_bytes,
-                panel_data: &data[dn_base..dn_base + self.dn_expert_bytes],
-            };
-            Some(RoutedExpertPair::CompactNf4(gu_v, dn_v))
-        }
-    }
-
-    #[inline]
-    fn body_raw_range(&self) -> (usize, usize) {
-        (
-            self.mmap.as_slice().as_ptr() as usize + self.body_offset,
-            self.num_layers * self.layer_stride_bytes,
-        )
-    }
-
-    fn prefetch_all(&self) {
-        let (base, total_bytes) = self.body_raw_range();
-        if total_bytes == 0 {
-            return;
-        }
-        const CHUNK: usize = 64 * 1024 * 1024;
-        let mut ranges: [(*const u8, usize); 16] = [(std::ptr::null(), 0); 16];
-        let mut n = 0usize;
-        let mut off = 0usize;
-        while off < total_bytes {
-            let len = (total_bytes - off).min(CHUNK);
-            ranges[n] = ((base + off) as *const u8, len);
-            n += 1;
-            off += len;
-            if n == ranges.len() {
-                prefetch_memory_ranges(&ranges[..n]);
-                n = 0;
-            }
-        }
-        if n > 0 {
-            prefetch_memory_ranges(&ranges[..n]);
-        }
-    }
-}
 
 struct FusedLmHeadSampleCfg<'a> {
     sampling: SamplingParams,
@@ -1627,6 +763,20 @@ impl GgufMatrix {
         }
     }
 
+    #[inline]
+    pub fn is_supported_dense_type(t: GgmlType) -> bool {
+        matches!(
+            t,
+            GgmlType::F32
+                | GgmlType::Bf16
+                | GgmlType::Q4K
+                | GgmlType::Q5K
+                | GgmlType::Q6K
+                | GgmlType::Q8_0
+                | GgmlType::Iq4Nl
+        )
+    }
+
     pub fn from_owned(bytes: Vec<u8>, rows: usize, cols: usize, ggml_type: GgmlType) -> Self {
         Self {
             rows,
@@ -1723,7 +873,7 @@ impl GgufMatrix {
                 });
             }
             GgmlType::Bf16 => self.dispatch_bf16(x_f32, batch_size, y_batch),
-            other => panic!("unsupported GgufMatrix type: {}", other.as_str()),
+            _ => y_batch[..batch_size * self.rows].fill(0.0),
         }
     }
 
@@ -1739,7 +889,7 @@ impl GgufMatrix {
         match self.ggml_type {
             GgmlType::Q8_0 => ggml_q8_0_batched_gemm(raw, self.rows, self.cols, act, batch_size, y_batch, pool),
             GgmlType::Iq4Nl => ggml_iq4_nl_batched_gemm(raw, self.rows, self.cols, act, batch_size, y_batch, pool),
-            other => panic!("batched_gemm_prequant_q8_32 unsupported type: {}", other.as_str()),
+            _ => y_batch[..batch_size * self.rows].fill(0.0),
         }
     }
 
@@ -1754,7 +904,7 @@ impl GgufMatrix {
         match self.ggml_type {
             GgmlType::Q8_0 => ggml_q8_0_batched_gemm_st(raw, self.rows, self.cols, act, batch_size, y_batch),
             GgmlType::Iq4Nl => ggml_iq4_nl_batched_gemm_st(raw, self.rows, self.cols, act, batch_size, y_batch),
-            other => panic!("batched_gemm_prequant_q8_32_st unsupported type: {}", other.as_str()),
+            _ => y_batch[..batch_size * self.rows].fill(0.0),
         }
     }
 
@@ -1776,7 +926,7 @@ impl GgufMatrix {
             GgmlType::Q4K => ggml_q4_k_batched_gemm(raw, self.rows, self.cols, act, batch_size, y_batch, pool),
             GgmlType::Q5K => ggml_q5_k_batched_gemm(raw, self.rows, self.cols, act, batch_size, y_batch, pool),
             GgmlType::Q6K => ggml_q6_k_batched_gemm(raw, self.rows, self.cols, act, batch_size, y_batch, pool),
-            other => panic!("batched_gemm_prequant_k256 unsupported type: {}", other.as_str()),
+            _ => y_batch[..batch_size * self.rows].fill(0.0),
         }
     }
 
@@ -1995,14 +1145,14 @@ fn run_gguf_mat_prequant_st(
     batch: usize,
     out: &mut [f32],
 ) {
-    match gtype {
-        GgmlType::Q4K => ggml_q4_k_batched_gemm_st(raw, rows, cols, act_k256, batch, out),
-        GgmlType::Q5K => ggml_q5_k_batched_gemm_st(raw, rows, cols, act_k256, batch, out),
-        GgmlType::Q6K => ggml_q6_k_batched_gemm_st(raw, rows, cols, act_k256, batch, out),
-        GgmlType::Q8_0 => ggml_q8_0_batched_gemm_st(raw, rows, cols, act_q8_32, batch, out),
-        GgmlType::Iq4Nl => ggml_iq4_nl_batched_gemm_st(raw, rows, cols, act_q8_32, batch, out),
-        other => panic!("unsupported GGUF expert type: {}", other.as_str()),
-    }
+        match gtype {
+            GgmlType::Q4K => ggml_q4_k_batched_gemm_st(raw, rows, cols, act_k256, batch, out),
+            GgmlType::Q5K => ggml_q5_k_batched_gemm_st(raw, rows, cols, act_k256, batch, out),
+            GgmlType::Q6K => ggml_q6_k_batched_gemm_st(raw, rows, cols, act_k256, batch, out),
+            GgmlType::Q8_0 => ggml_q8_0_batched_gemm_st(raw, rows, cols, act_q8_32, batch, out),
+            GgmlType::Iq4Nl => ggml_iq4_nl_batched_gemm_st(raw, rows, cols, act_q8_32, batch, out),
+            _ => out[..batch * rows].fill(0.0),
+        }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2159,482 +1309,6 @@ fn run_gguf_expert_batched_st(
     );
 }
 
-#[inline]
-fn align_up_usize(v: usize, align: usize) -> usize {
-    (v + align - 1) & !(align - 1)
-}
-
-fn resolve_hot_moe_gguf_k(num_experts: usize) -> usize {
-    if let Ok(v) = std::env::var("TRIFORGE_HOT_MOE_GGUF_K") {
-        if let Ok(k) = v.trim().parse::<usize>() {
-            return k.min(num_experts).min(256);
-        }
-    }
-    48usize.min(num_experts).min(256)
-}
-
-#[derive(Clone, Copy)]
-struct GgufHotLayerMeta {
-    gate_stride: usize,
-    up_stride: usize,
-    down_stride: usize,
-    slot_stride: usize,
-    layer_body_offset: usize,
-}
-
-/// Lossless contiguous cache for hot GGUF MoE experts (`[gate || up || down || pad64]`).
-/// Eliminates scattered page faults across 3 separate 3D expert tensors during decode & prefill.
-struct HotMoeGgufBankMmap {
-    mmap: ReadOnlyMmap,
-    num_layers: usize,
-    layer_meta: Vec<GgufHotLayerMeta>,
-    hot_ids: Vec<Vec<u16>>,
-    slot_lookup: Vec<[u16; 256]>,
-}
-
-impl HotMoeGgufBankMmap {
-    const MAGIC: &'static [u8; 8] = b"TFHMG001";
-    const VERSION: u32 = 1;
-
-    fn default_cache_path() -> Option<PathBuf> {
-        if let Ok(v) = std::env::var("TRIFORGE_HOT_MOE_GGUF_CACHE") {
-            let trimmed = v.trim();
-            if trimmed.is_empty()
-                || trimmed.eq_ignore_ascii_case("0")
-                || trimmed.eq_ignore_ascii_case("off")
-                || trimmed.eq_ignore_ascii_case("false")
-            {
-                return None;
-            }
-            return Some(PathBuf::from(trimmed));
-        }
-        let home = std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME"))?;
-        Some(
-            PathBuf::from(home)
-                .join(".qwen4_foundry")
-                .join("cache")
-                .join("hot_moe_gguf_v1.bin"),
-        )
-    }
-
-    fn fnv1a_mix(h: &mut u64, bytes: &[u8]) {
-        for &b in bytes {
-            *h ^= b as u64;
-            *h = h.wrapping_mul(0x0000_0100_0000_01b3);
-        }
-    }
-
-    fn fnv1a_sample(h: &mut u64, slice: &[u8]) {
-        Self::fnv1a_mix(h, &(slice.len() as u64).to_le_bytes());
-        if slice.is_empty() {
-            return;
-        }
-        let take = slice.len().min(64);
-        Self::fnv1a_mix(h, &slice[..take]);
-        let mid = slice.len() / 2;
-        let ms = mid.saturating_sub(take / 2);
-        Self::fnv1a_mix(h, &slice[ms..(ms + take).min(slice.len())]);
-        let ts = slice.len().saturating_sub(take);
-        Self::fnv1a_mix(h, &slice[ts..]);
-    }
-
-    fn compute_weight_fingerprint(bw: &BoundModelWeights) -> Option<u64> {
-        if bw.layers.is_empty() {
-            return None;
-        }
-        let mut h: u64 = 0xcbf2_9ce4_8422_2325;
-        Self::fnv1a_mix(&mut h, &(bw.layers.len() as u64).to_le_bytes());
-        let first_idx = 0usize;
-        let last_idx = bw.layers.len() - 1;
-        for &li in &[first_idx, last_idx] {
-            let gb = bw.layers[li].routed_gguf.as_ref()?;
-            Self::fnv1a_mix(&mut h, &(gb.num_experts as u64).to_le_bytes());
-            for t in [&gb.gate, &gb.up, &gb.down] {
-                Self::fnv1a_mix(&mut h, t.ggml_type.as_str().as_bytes());
-                Self::fnv1a_mix(&mut h, &(t.rows as u64).to_le_bytes());
-                Self::fnv1a_mix(&mut h, &(t.cols as u64).to_le_bytes());
-                Self::fnv1a_mix(&mut h, &(t.expert_stride as u64).to_le_bytes());
-            }
-            let (g0, u0, d0) = gb.slice_expert(0);
-            Self::fnv1a_sample(&mut h, g0);
-            Self::fnv1a_sample(&mut h, u0);
-            Self::fnv1a_sample(&mut h, d0);
-            if li == last_idx && first_idx == last_idx {
-                break;
-            }
-        }
-        Some(h)
-    }
-
-    fn compute_hot_ids_fingerprint(hot_ids: &[Vec<u16>]) -> u64 {
-        let mut h: u64 = 0xcbf2_9ce4_8422_2325;
-        Self::fnv1a_mix(&mut h, &(hot_ids.len() as u64).to_le_bytes());
-        for layer in hot_ids {
-            Self::fnv1a_mix(&mut h, &(layer.len() as u64).to_le_bytes());
-            for &id in layer {
-                Self::fnv1a_mix(&mut h, &id.to_le_bytes());
-            }
-        }
-        h
-    }
-
-    fn select_hot_ids(
-        bw: &BoundModelWeights,
-        hot_k: usize,
-        hot_counts: Option<&[[u32; 256]]>,
-    ) -> Vec<Vec<u16>> {
-        let mut out = Vec::with_capacity(bw.layers.len());
-        for (l_idx, layer) in bw.layers.iter().enumerate() {
-            let n_exp = layer
-                .routed_gguf
-                .as_ref()
-                .map(|g| g.num_experts.min(256))
-                .unwrap_or(0);
-            let k = hot_k.min(n_exp);
-            let mut order: Vec<(u32, usize)> = (0..n_exp)
-                .map(|eid| {
-                    let cnt = hot_counts
-                        .and_then(|c| c.get(l_idx))
-                        .and_then(|r| r.get(eid))
-                        .copied()
-                        .unwrap_or(0);
-                    (cnt, eid)
-                })
-                .collect();
-            order.sort_unstable_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
-            out.push(order.into_iter().take(k).map(|(_, eid)| eid as u16).collect());
-        }
-        out
-    }
-
-    fn build_to_path(
-        path: &Path,
-        bw: &BoundModelWeights,
-        hot_ids: &[Vec<u16>],
-        weight_fp: u64,
-        hot_ids_fp: u64,
-    ) -> Result<(), String> {
-        use std::io::{BufWriter, Write};
-
-        let num_layers = bw.layers.len();
-        if num_layers == 0 || hot_ids.len() != num_layers {
-            return Err("HotMoeGgufBankMmap: layer count mismatch".into());
-        }
-        let hot_k = hot_ids.iter().map(|v| v.len()).max().unwrap_or(0);
-        let num_experts = bw
-            .layers
-            .iter()
-            .filter_map(|l| l.routed_gguf.as_ref().map(|g| g.num_experts))
-            .min()
-            .unwrap_or(0);
-        if hot_k == 0 || num_experts == 0 {
-            return Err("HotMoeGgufBankMmap: empty GGUF experts".into());
-        }
-
-        let header_size = 8 + 4 * 4 + 3 * 8; // 48 bytes
-        let table_entry_size = 5 * 8 + hot_k * 2;
-        let body_offset = align_up_usize(header_size + num_layers * table_entry_size, 4096);
-
-        let mut metas = Vec::with_capacity(num_layers);
-        let mut cursor = body_offset;
-        for (l_idx, layer) in bw.layers.iter().enumerate() {
-            let gb = layer
-                .routed_gguf
-                .as_ref()
-                .ok_or_else(|| format!("layer {l_idx} missing routed_gguf"))?;
-            let gs = gb.gate.expert_stride;
-            let us = gb.up.expert_stride;
-            let ds = gb.down.expert_stride;
-            let slot_stride = align_up_usize(gs + us + ds, 64);
-            let k_len = hot_ids[l_idx].len();
-            metas.push(GgufHotLayerMeta {
-                gate_stride: gs,
-                up_stride: us,
-                down_stride: ds,
-                slot_stride,
-                layer_body_offset: cursor,
-            });
-            cursor = cursor.saturating_add(k_len.saturating_mul(slot_stride));
-        }
-
-        if let Some(parent) = path.parent() {
-            let _ = std::fs::create_dir_all(parent);
-        }
-        let tmp_path = path.with_extension("tmp");
-        let file = std::fs::File::create(&tmp_path)
-            .map_err(|e| format!("create {}: {e}", tmp_path.display()))?;
-        let mut w = BufWriter::with_capacity(4 * 1024 * 1024, file);
-
-        // Header
-        w.write_all(Self::MAGIC).map_err(|e| e.to_string())?;
-        w.write_all(&Self::VERSION.to_le_bytes()).map_err(|e| e.to_string())?;
-        w.write_all(&(num_layers as u32).to_le_bytes()).map_err(|e| e.to_string())?;
-        w.write_all(&(num_experts as u32).to_le_bytes()).map_err(|e| e.to_string())?;
-        w.write_all(&(hot_k as u32).to_le_bytes()).map_err(|e| e.to_string())?;
-        w.write_all(&weight_fp.to_le_bytes()).map_err(|e| e.to_string())?;
-        w.write_all(&hot_ids_fp.to_le_bytes()).map_err(|e| e.to_string())?;
-        w.write_all(&(body_offset as u64).to_le_bytes()).map_err(|e| e.to_string())?;
-
-        // Layer table
-        for l_idx in 0..num_layers {
-            let m = &metas[l_idx];
-            w.write_all(&(m.gate_stride as u64).to_le_bytes()).map_err(|e| e.to_string())?;
-            w.write_all(&(m.up_stride as u64).to_le_bytes()).map_err(|e| e.to_string())?;
-            w.write_all(&(m.down_stride as u64).to_le_bytes()).map_err(|e| e.to_string())?;
-            w.write_all(&(m.slot_stride as u64).to_le_bytes()).map_err(|e| e.to_string())?;
-            w.write_all(&(m.layer_body_offset as u64).to_le_bytes()).map_err(|e| e.to_string())?;
-            let ids = &hot_ids[l_idx];
-            for s in 0..hot_k {
-                let id = ids.get(s).copied().unwrap_or(u16::MAX);
-                w.write_all(&id.to_le_bytes()).map_err(|e| e.to_string())?;
-            }
-        }
-
-        // Pad to 4 KiB body_offset
-        let written = header_size + num_layers * table_entry_size;
-        if body_offset > written {
-            let pad = vec![0u8; body_offset - written];
-            w.write_all(&pad).map_err(|e| e.to_string())?;
-        }
-
-        // Verbatim hot expert payloads
-        let zeros = [0u8; 64];
-        for (l_idx, layer) in bw.layers.iter().enumerate() {
-            let gb = layer.routed_gguf.as_ref().unwrap();
-            let m = &metas[l_idx];
-            let pad_len = m.slot_stride - (m.gate_stride + m.up_stride + m.down_stride);
-            for &eid_u16 in &hot_ids[l_idx] {
-                let eid = eid_u16 as usize;
-                let (g, u, d) = gb.slice_expert(eid);
-                w.write_all(g).map_err(|e| e.to_string())?;
-                w.write_all(u).map_err(|e| e.to_string())?;
-                w.write_all(d).map_err(|e| e.to_string())?;
-                if pad_len > 0 {
-                    w.write_all(&zeros[..pad_len]).map_err(|e| e.to_string())?;
-                }
-            }
-        }
-        w.flush().map_err(|e| e.to_string())?;
-        drop(w);
-
-        let _ = std::fs::remove_file(path);
-        std::fs::rename(&tmp_path, path)
-            .map_err(|e| format!("rename {} -> {}: {e}", tmp_path.display(), path.display()))
-    }
-
-    fn try_open_validated(
-        path: &Path,
-        bw: &BoundModelWeights,
-        hot_k: usize,
-        weight_fp: u64,
-        hot_ids_fp: u64,
-    ) -> Option<Self> {
-        let mmap = ReadOnlyMmap::open(path).ok()?;
-        let data = mmap.as_slice();
-        let header_size = 48usize;
-        if data.len() < header_size {
-            return None;
-        }
-        if &data[0..8] != Self::MAGIC {
-            return None;
-        }
-        let read_u32 = |o: usize| u32::from_le_bytes([data[o], data[o + 1], data[o + 2], data[o + 3]]);
-        let read_u64 = |o: usize| {
-            u64::from_le_bytes([
-                data[o], data[o + 1], data[o + 2], data[o + 3],
-                data[o + 4], data[o + 5], data[o + 6], data[o + 7],
-            ])
-        };
-        let version = read_u32(8);
-        let num_layers = read_u32(12) as usize;
-        let _num_experts = read_u32(16) as usize;
-        let file_hot_k = read_u32(20) as usize;
-        let file_wfp = read_u64(24);
-        let file_hfp = read_u64(32);
-        let body_offset = read_u64(40) as usize;
-
-        if version != Self::VERSION
-            || num_layers != bw.layers.len()
-            || file_hot_k != hot_k
-            || file_wfp != weight_fp
-            || file_hfp != hot_ids_fp
-        {
-            return None;
-        }
-        let table_entry_size = 5 * 8 + file_hot_k * 2;
-        if data.len() < header_size + num_layers * table_entry_size || body_offset > data.len() {
-            return None;
-        }
-
-        let mut layer_meta = Vec::with_capacity(num_layers);
-        let mut hot_ids = Vec::with_capacity(num_layers);
-        let mut slot_lookup = Vec::with_capacity(num_layers);
-        let mut off = header_size;
-        for l_idx in 0..num_layers {
-            let gb = bw.layers[l_idx].routed_gguf.as_ref()?;
-            let gs = read_u64(off) as usize;
-            let us = read_u64(off + 8) as usize;
-            let ds = read_u64(off + 16) as usize;
-            let slot_stride = read_u64(off + 24) as usize;
-            let layer_body_offset = read_u64(off + 32) as usize;
-            off += 40;
-            if gs != gb.gate.expert_stride
-                || us != gb.up.expert_stride
-                || ds != gb.down.expert_stride
-                || slot_stride < gs + us + ds
-            {
-                return None;
-            }
-            let mut ids = Vec::with_capacity(file_hot_k);
-            let mut lut = [u16::MAX; 256];
-            for s in 0..file_hot_k {
-                let id = u16::from_le_bytes([data[off], data[off + 1]]);
-                off += 2;
-                if id != u16::MAX {
-                    if (id as usize) >= gb.num_experts || (id as usize) >= 256 {
-                        return None;
-                    }
-                    lut[id as usize] = s as u16;
-                    ids.push(id);
-                }
-            }
-            let end = layer_body_offset.checked_add(ids.len().checked_mul(slot_stride)?)?;
-            if end > data.len() {
-                return None;
-            }
-            layer_meta.push(GgufHotLayerMeta {
-                gate_stride: gs,
-                up_stride: us,
-                down_stride: ds,
-                slot_stride,
-                layer_body_offset,
-            });
-            hot_ids.push(ids);
-            slot_lookup.push(lut);
-        }
-
-        Some(Self {
-            mmap,
-            num_layers,
-            layer_meta,
-            hot_ids,
-            slot_lookup,
-        })
-    }
-
-    fn try_open_or_build_hot_moe_gguf_mmap(
-        bw: &BoundModelWeights,
-        default_num_experts: usize,
-    ) -> Option<Self> {
-        if bw.layers.len() <= 4 || default_num_experts <= 16 {
-            return None;
-        }
-        if !bw.layers.iter().all(|l| l.routed_gguf.is_some()) {
-            return None;
-        }
-        let hot_k = resolve_hot_moe_gguf_k(default_num_experts);
-        if hot_k == 0 {
-            return None;
-        }
-        let path = Self::default_cache_path()?;
-        let weight_fp = Self::compute_weight_fingerprint(bw)?;
-        let hot_counts = ExpertWorkingSetTracker::default_hot_cache_path()
-            .and_then(|p| ExpertWorkingSetTracker::load_hot_counts(&p, bw.layers.len()));
-        let hot_ids = Self::select_hot_ids(bw, hot_k, hot_counts.as_deref());
-        let hot_ids_fp = Self::compute_hot_ids_fingerprint(&hot_ids);
-
-        // Memory guard: avoid double-mmap thrashing on 28-32 GB UMA hosts when free headroom < 4.5 GiB.
-        if std::env::var("TRIFORGE_HOT_MOE_GGUF_FORCE").ok().as_deref() != Some("1") {
-            let est_bytes: u64 = bw
-                .layers
-                .iter()
-                .filter_map(|l| l.routed_gguf.as_ref())
-                .map(|g| {
-                    let s = (g.gate.expert_stride + g.up.expert_stride + g.down.expert_stride) as u64;
-                    s.saturating_mul(hot_k as u64)
-                })
-                .sum();
-            let guard_free = (4.5f64 * 1024.0 * 1024.0 * 1024.0) as u64;
-            if let Ok(mem) = query_memory_telemetry() {
-                if mem.available_ram_bytes < est_bytes.saturating_add(guard_free) {
-                    eprintln!(
-                        "[hot-moe-gguf] skip raw mmap ({:.2} GiB) to preserve >= 4.5 GiB headroom (avail {:.2} GiB)",
-                        est_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
-                        mem.available_gib()
-                    );
-                    return None;
-                }
-            }
-        }
-
-        if let Some(existing) = Self::try_open_validated(&path, bw, hot_k, weight_fp, hot_ids_fp) {
-            return Some(existing);
-        }
-        Self::build_to_path(&path, bw, &hot_ids, weight_fp, hot_ids_fp).ok()?;
-        Self::try_open_validated(&path, bw, hot_k, weight_fp, hot_ids_fp)
-    }
-
-    #[inline]
-    fn slice_expert(&self, layer_idx: usize, exp_id: usize) -> Option<(&[u8], &[u8], &[u8])> {
-        if layer_idx >= self.num_layers || exp_id >= 256 {
-            return None;
-        }
-        let slot = self.slot_lookup[layer_idx][exp_id];
-        if slot == u16::MAX {
-            return None;
-        }
-        let m = &self.layer_meta[layer_idx];
-        let base = m.layer_body_offset + (slot as usize) * m.slot_stride;
-        let data = self.mmap.as_slice();
-        let g = &data[base..base + m.gate_stride];
-        let u = &data[base + m.gate_stride..base + m.gate_stride + m.up_stride];
-        let d_off = base + m.gate_stride + m.up_stride;
-        let d = &data[d_off..d_off + m.down_stride];
-        Some((g, u, d))
-    }
-
-    #[inline]
-    fn slot_raw_range(&self, layer_idx: usize, exp_id: usize) -> Option<(*const u8, usize)> {
-        if layer_idx >= self.num_layers || exp_id >= 256 {
-            return None;
-        }
-        let slot = self.slot_lookup[layer_idx][exp_id];
-        if slot == u16::MAX {
-            return None;
-        }
-        let m = &self.layer_meta[layer_idx];
-        let base = m.layer_body_offset + (slot as usize) * m.slot_stride;
-        let ptr = unsafe { self.mmap.as_slice().as_ptr().add(base) };
-        Some((ptr, m.slot_stride))
-    }
-
-    #[inline]
-    fn layer_body_raw_ptr(&self, layer_idx: usize) -> Option<(*const u8, usize)> {
-        let m = self.layer_meta.get(layer_idx)?;
-        let ptr = unsafe { self.mmap.as_slice().as_ptr().add(m.layer_body_offset) };
-        Some((ptr, m.slot_stride))
-    }
-
-    fn prefetch_top_slots(&self, max_slots: usize) {
-        if max_slots == 0 || self.num_layers == 0 {
-            return;
-        }
-        let mut ranges: Vec<(*const u8, usize)> = Vec::with_capacity(self.num_layers);
-        for l_idx in 0..self.num_layers {
-            let n = self.hot_ids[l_idx].len().min(max_slots);
-            if n == 0 {
-                continue;
-            }
-            if let Some((ptr, slot_stride)) = self.layer_body_raw_ptr(l_idx) {
-                ranges.push((ptr, n.saturating_mul(slot_stride)));
-            }
-        }
-        if !ranges.is_empty() {
-            let _ = prefetch_memory_ranges(&ranges);
-        }
-    }
-}
-
 pub enum EmbedTable {
     SafetensorsKey(String),
     Gguf {
@@ -2749,7 +1423,7 @@ impl EmbedTable {
             GgmlType::Q6K => ggml_q6_k_rows_range_st(raw, r_start, r_end, cols, act_k256, batch, y_sub),
             GgmlType::Q8_0 => ggml_q8_0_rows_range_st(raw, r_start, r_end, cols, act_q8_32, batch, y_sub),
             GgmlType::Iq4Nl => ggml_iq4_nl_rows_range_st(raw, r_start, r_end, cols, act_q8_32, batch, y_sub),
-            other => panic!("unsupported GGUF expert type: {}", other.as_str()),
+            _ => y_sub.fill(0.0),
         }
     }
 
@@ -2972,7 +1646,8 @@ impl EmbedTable {
             if let Some(parent) = path.parent() {
                 let _ = std::fs::create_dir_all(parent);
             }
-            let tmp_path = path.with_extension("tmp");
+            let tmp_path = crate::arena::unique_temp_path(path);
+            let mut tmp_guard = TempFileCleanup(Some(tmp_path.clone()));
             let mut file = std::io::BufWriter::with_capacity(
                 8 * 1024 * 1024,
                 std::fs::File::create(&tmp_path).ok()?,
@@ -3052,8 +1727,13 @@ impl EmbedTable {
             }
             file.flush().ok()?;
             drop(file);
-            let _ = std::fs::remove_file(path);
-            std::fs::rename(&tmp_path, path).ok()?;
+            if std::fs::rename(&tmp_path, path).is_err() {
+                let _ = std::fs::remove_file(path);
+                if std::fs::rename(&tmp_path, path).is_err() {
+                    return None;
+                }
+            }
+            tmp_guard.0 = None;
             eprintln!(
                 "[gguf-dense-q4] built {} ({} tensors, {:.2} GiB) in {:.2}s",
                 path.display(),
@@ -3112,7 +1792,7 @@ impl EmbedTable {
     /// D1 CompactQ4 fused `[gate_up || down]` hot expert cache (`TFHMG002`).
     /// ~3.1x smaller than raw `TFHMG001` (`~1.59 MiB`/expert) and executes on Zen 5 `vpermb + vpdpbusd`.
     struct HotMoeGgufQ4BankMmap {
-        mmap: ReadOnlyMmap,
+        mmap: Arc<ReadOnlyMmap>,
         num_layers: usize,
         layer_meta: Vec<HotMoeGgufQ4LayerMeta>,
         slot_lookup: Vec<[u16; 256]>,
@@ -3167,7 +1847,28 @@ impl EmbedTable {
             let avail = query_memory_telemetry()
                 .map(|m| m.available_ram_bytes)
                 .unwrap_or(0);
-            let guard = (4.5f64 * 1024.0 * 1024.0 * 1024.0) as u64;
+            let existing_k = Self::default_cache_path().and_then(|p| {
+                use std::io::Read;
+                let mut f = std::fs::File::open(p).ok()?;
+                let mut hdr = [0u8; 24];
+                f.read_exact(&mut hdr).ok()?;
+                if &hdr[0..8] != Self::MAGIC {
+                    return None;
+                }
+                let ver = u32::from_le_bytes(hdr[8..12].try_into().ok()?);
+                if ver != Self::VERSION {
+                    return None;
+                }
+                let k = u32::from_le_bytes(hdr[16..20].try_into().ok()?) as usize;
+                (k > 0 && k <= 256).then_some(k)
+            });
+            if let Some(ek) = existing_k {
+                let open_guard = (1.5f64 * 1024.0 * 1024.0 * 1024.0) as u64;
+                if avail >= open_guard {
+                    return ek.min(num_experts);
+                }
+            }
+            let guard = (2.5f64 * 1024.0 * 1024.0 * 1024.0) as u64;
             for &cand in &[64usize, 48, 32, 16] {
                 let k = cand.min(num_experts);
                 let est = bytes_per_k.saturating_mul(k as u64);
@@ -3178,16 +1879,23 @@ impl EmbedTable {
             0
         }
 
-        fn compute_meta(bw: &BoundModelWeights, hot_ids: &[Vec<u16>]) -> (Vec<HotMoeGgufQ4LayerMeta>, usize) {
+        fn compute_meta(
+            bw: &BoundModelWeights,
+            hot_ids: &[Vec<u16>],
+        ) -> Option<(Vec<HotMoeGgufQ4LayerMeta>, usize)> {
             let num_layers = bw.layers.len();
+            if hot_ids.len() < num_layers {
+                return None;
+            }
             let hot_k = hot_ids.iter().map(|v| v.len()).max().unwrap_or(0);
-            let header_size = 8 + 4 * 4 + 3 * 8;
-            let table_entry_size = 2 + hot_k * 2;
-            let mut cursor = align_up_usize(header_size + num_layers * table_entry_size, 4096);
+            let header_size = 8usize + 4 * 4 + 3 * 8;
+            let table_entry_size = 2usize.checked_add(hot_k.checked_mul(2)?)?;
+            let pre_align = header_size.checked_add(num_layers.checked_mul(table_entry_size)?)?;
+            let mut cursor = align_up_usize(pre_align, 4096);
             let mut metas = Vec::with_capacity(num_layers);
             for (l_idx, layer) in bw.layers.iter().enumerate() {
-                let g = layer.routed_gguf.as_ref().unwrap();
-                let gu_rows = g.gate.rows + g.up.rows;
+                let g = layer.routed_gguf.as_ref()?;
+                let gu_rows = g.gate.rows.checked_add(g.up.rows)?;
                 let gu_cols = g.gate.cols;
                 let (gu_panel_bytes, gu_scales_bytes, gu_byte_len) =
                     CompactQ4Matrix::layout_for(gu_rows, gu_cols);
@@ -3195,7 +1903,7 @@ impl EmbedTable {
                 let dn_cols = g.down.cols;
                 let (dn_panel_bytes, dn_scales_bytes, dn_byte_len) =
                     CompactQ4Matrix::layout_for(dn_rows, dn_cols);
-                let slot_stride = align_up_usize(gu_byte_len + dn_byte_len, 64);
+                let slot_stride = align_up_usize(gu_byte_len.checked_add(dn_byte_len)?, 64);
                 metas.push(HotMoeGgufQ4LayerMeta {
                     gu_rows,
                     gu_cols,
@@ -3210,9 +1918,9 @@ impl EmbedTable {
                     slot_stride,
                     layer_body_offset: cursor,
                 });
-                cursor += hot_ids[l_idx].len() * slot_stride;
+                cursor = cursor.checked_add(hot_ids[l_idx].len().checked_mul(slot_stride)?)?;
             }
-            (metas, cursor)
+            Some((metas, cursor))
         }
 
         fn try_open_validated(
@@ -3232,12 +1940,13 @@ impl EmbedTable {
             let file_k = u32::from_le_bytes(data[16..20].try_into().ok()?) as usize;
             let wfp = u64::from_le_bytes(data[24..32].try_into().ok()?);
             let hfp = u64::from_le_bytes(data[32..40].try_into().ok()?);
+            let stored_total_len = u64::from_le_bytes(data[40..48].try_into().ok()?);
             let hot_k = hot_ids.iter().map(|v| v.len()).max().unwrap_or(0);
             if ver != Self::VERSION || nl != bw.layers.len() || file_k != hot_k || wfp != weight_fp || hfp != hot_ids_fp {
                 return None;
             }
-            let (layer_meta, total_len) = Self::compute_meta(bw, hot_ids);
-            if data.len() < total_len {
+            let (layer_meta, total_len) = Self::compute_meta(bw, hot_ids)?;
+            if stored_total_len != total_len as u64 || data.len() < total_len {
                 return None;
             }
             let mut slot_lookup = Vec::with_capacity(nl);
@@ -3251,7 +1960,7 @@ impl EmbedTable {
                 slot_lookup.push(lut);
             }
             Some(Self {
-                mmap,
+                mmap: Arc::new(mmap),
                 num_layers: nl,
                 layer_meta,
                 slot_lookup,
@@ -3268,12 +1977,14 @@ impl EmbedTable {
             pool: &Zen5SpinPool,
         ) -> Result<(), String> {
             use std::io::Write;
-            let (metas, total_len) = Self::compute_meta(bw, hot_ids);
+            let (metas, total_len) = Self::compute_meta(bw, hot_ids)
+                .ok_or_else(|| "HotMoeGgufQ4 元数据布局溢出或缺少路由专家".to_string())?;
             let hot_k = hot_ids.iter().map(|v| v.len()).max().unwrap_or(0);
             if let Some(parent) = path.parent() {
                 let _ = std::fs::create_dir_all(parent);
             }
-            let tmp_path = path.with_extension("tmp");
+            let tmp_path = crate::arena::unique_temp_path(path);
+            let mut tmp_guard = TempFileCleanup(Some(tmp_path.clone()));
             let mut file = std::io::BufWriter::with_capacity(
                 8 * 1024 * 1024,
                 std::fs::File::create(&tmp_path).map_err(|e| e.to_string())?,
@@ -3349,10 +2060,16 @@ impl EmbedTable {
                 });
                 file.write_all(&layer_buf).map_err(|e| e.to_string())?;
             }
-            file.flush().map_err(|e| e.to_string())?;
+            file.flush().map_err(|e| {
+                let _ = std::fs::remove_file(&tmp_path);
+                e.to_string()
+            })?;
             drop(file);
-            let _ = std::fs::remove_file(path);
-            std::fs::rename(&tmp_path, path).map_err(|e| e.to_string())?;
+            if std::fs::rename(&tmp_path, path).is_err() {
+                let _ = std::fs::remove_file(path);
+                std::fs::rename(&tmp_path, path).map_err(|e| e.to_string())?;
+            }
+            tmp_guard.0 = None;
             eprintln!(
                 "[hot-moe-gguf-q4] built {} (K={}, {:.2} GiB) in {:.2}s",
                 path.display(),
@@ -3399,6 +2116,12 @@ impl EmbedTable {
             let hot_ids = HotMoeGgufBankMmap::select_hot_ids(bw, hot_k, hot_counts.as_deref());
             let hot_ids_fp = HotMoeGgufBankMmap::compute_hot_ids_fingerprint(&hot_ids);
             if let Some(existing) = Self::try_open_validated(&path, bw, &hot_ids, weight_fp, hot_ids_fp) {
+                eprintln!(
+                    "[hot-moe-gguf-q4] mounted existing {} (K={}, {:.2} GiB)",
+                    path.display(),
+                    hot_k,
+                    existing.mmap.as_slice().len() as f64 / (1024.0 * 1024.0 * 1024.0),
+                );
                 return Some(existing);
             }
             Self::build_to_path(&path, bw, &hot_ids, weight_fp, hot_ids_fp, pool).ok()?;
@@ -3433,6 +2156,24 @@ impl EmbedTable {
             for chunk in ranges.chunks(64) {
                 let _ = prefetch_memory_ranges(chunk);
             }
+        }
+
+        #[inline]
+        fn slot_raw_range(&self, layer_idx: usize, exp_id: usize) -> Option<(*const u8, usize)> {
+            if layer_idx >= self.num_layers || exp_id >= 256 {
+                return None;
+            }
+            let slot = self.slot_lookup[layer_idx][exp_id];
+            if slot == u16::MAX {
+                return None;
+            }
+            let m = &self.layer_meta[layer_idx];
+            let base = m.layer_body_offset + (slot as usize) * m.slot_stride;
+            let data = self.mmap.as_slice();
+            if base + m.slot_stride > data.len() {
+                return None;
+            }
+            Some((unsafe { data.as_ptr().add(base) }, m.slot_stride))
         }
 
         #[inline]
@@ -4750,265 +3491,6 @@ pub fn route_top8_experts(router_logits_256: &[f32]) -> [(usize, f32); 8] {
     top
 }
 
-#[derive(Debug, Clone, Copy)]
-pub struct RocmShapePlan {
-    pub rows: usize,
-    pub cols: usize,
-    pub min_batch: usize,
-    pub gpu_rows: usize,
-}
-
-#[derive(Clone, Copy)]
-enum RocmDenseKind {
-    CompactQ4 { panel_bytes: u32, scales_bytes: u32 },
-    GgufQ8_0,
-    GgufQ4K,
-    GgufQ5K,
-    GgufQ6K,
-}
-
-impl RocmDenseKind {
-    #[inline]
-    fn uses_q8_32_act(self) -> bool {
-        matches!(self, Self::GgufQ8_0)
-    }
-}
-
-struct RocmDenseView {
-    view: RocmZeroCopyView,
-    kind: RocmDenseKind,
-    gpu_rows: usize,
-}
-
-#[inline]
-unsafe fn launch_rocm_dense_wmma_async(
-    ctx: &RocmDriverContext,
-    rv: &RocmDenseView,
-    p_arena: &RocmPrefillArena,
-    y_slot_off: usize,
-    rows: u32,
-    cols: u32,
-    batch: u32,
-) -> Result<(), String> {
-    match rv.kind {
-        RocmDenseKind::CompactQ4 {
-            panel_bytes,
-            scales_bytes,
-        } => ctx.launch_q4_dense_wmma_prefill_async(
-            rv.view.dev_ptr,
-            p_arena,
-            y_slot_off,
-            rows,
-            cols,
-            panel_bytes,
-            scales_bytes,
-            batch,
-        ),
-        RocmDenseKind::GgufQ8_0 => ctx.launch_gguf_q8_0_wmma_prefill_async(
-            rv.view.dev_ptr,
-            p_arena,
-            y_slot_off,
-            rows,
-            cols,
-            batch,
-        ),
-        RocmDenseKind::GgufQ4K => ctx.launch_gguf_q4_k_wmma_prefill_async(
-            rv.view.dev_ptr,
-            p_arena,
-            y_slot_off,
-            rows,
-            cols,
-            batch,
-        ),
-        RocmDenseKind::GgufQ5K => ctx.launch_gguf_q5_k_wmma_prefill_async(
-            rv.view.dev_ptr,
-            p_arena,
-            y_slot_off,
-            rows,
-            cols,
-            batch,
-        ),
-        RocmDenseKind::GgufQ6K => ctx.launch_gguf_q6_k_wmma_prefill_async(
-            rv.view.dev_ptr,
-            p_arena,
-            y_slot_off,
-            rows,
-            cols,
-            batch,
-        ),
-    }
-}
-
-#[inline]
-fn dense_rocm_supported_dims(dw: Option<&DenseWeight>) -> Option<(usize, usize)> {
-    match dw {
-        Some(w) if w.is_q4() && w.cols() % 64 == 0 && w.rows() > 0 => Some((w.rows(), w.cols())),
-        Some(DenseWeight::Gguf(m))
-            if m.rows > 0
-                && ((m.ggml_type == GgmlType::Q8_0 && m.cols % 64 == 0)
-                    || (matches!(m.ggml_type, GgmlType::Q4K | GgmlType::Q5K | GgmlType::Q6K)
-                        && m.cols % 256 == 0)) =>
-        {
-            Some((m.rows, m.cols))
-        }
-        _ => None,
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-#[derive(Default)]
-struct LayerRocmQ4Views {
-    gdn_qkv: Option<RocmDenseView>,
-    gdn_out: Option<RocmDenseView>,
-    qsa_q: Option<RocmDenseView>,
-    qsa_k: Option<RocmDenseView>,
-    qsa_v: Option<RocmDenseView>,
-    qsa_o: Option<RocmDenseView>,
-    shared_gu: Option<RocmDenseView>,
-    shared_dn: Option<RocmDenseView>,
-    attn_hc_mix_up: Option<RocmDenseView>,
-    mlp_hc_mix_up: Option<RocmDenseView>,
-}
-
-fn register_dense_view_if_probed(
-    ctx: &RocmDriverContext,
-    dw: Option<&DenseWeight>,
-    probed_plans: &[RocmShapePlan],
-) -> Option<RocmDenseView> {
-    match dw {
-        Some(w)
-            if ctx.is_wmma_prefill_ready()
-                && w.is_q4()
-                && w.cols() % 64 == 0
-                && w.rows() > 0 =>
-        {
-            let (panel_data, rows, cols, panel_bytes, scales_bytes) = w.q4_panel_info()?;
-            let plan = probed_plans
-                .iter()
-                .find(|p| p.rows == rows && p.cols == cols)?;
-            let gpu_rows = plan.gpu_rows.min(rows);
-            let n_panels = (gpu_rows + 3) / 4;
-            let upload_bytes = (n_panels * panel_bytes).min(panel_data.len());
-            let view = ctx.upload_vram_view(&panel_data[..upload_bytes]).ok()?;
-            Some(RocmDenseView {
-                view,
-                kind: RocmDenseKind::CompactQ4 {
-                    panel_bytes: panel_bytes as u32,
-                    scales_bytes: scales_bytes as u32,
-                },
-                gpu_rows,
-            })
-        }
-        Some(DenseWeight::Gguf(m)) if m.rows > 0 => {
-            let plan = probed_plans
-                .iter()
-                .find(|p| p.rows == m.rows && p.cols == m.cols)?;
-            let kind = match m.ggml_type {
-                GgmlType::Q8_0
-                    if m.cols % 64 == 0 && ctx.fn_gguf_q8_0_wmma_prefill.is_some() =>
-                {
-                    RocmDenseKind::GgufQ8_0
-                }
-                GgmlType::Q4K
-                    if m.cols % 256 == 0 && ctx.fn_gguf_q4_k_wmma_prefill.is_some() =>
-                {
-                    RocmDenseKind::GgufQ4K
-                }
-                GgmlType::Q5K
-                    if m.cols % 256 == 0 && ctx.fn_gguf_q5_k_wmma_prefill.is_some() =>
-                {
-                    RocmDenseKind::GgufQ5K
-                }
-                GgmlType::Q6K
-                    if m.cols % 256 == 0 && ctx.fn_gguf_q6_k_wmma_prefill.is_some() =>
-                {
-                    RocmDenseKind::GgufQ6K
-                }
-                _ => return None,
-            };
-            let gpu_rows = plan.gpu_rows.min(m.rows);
-            let rb = m.row_bytes();
-            let upload_bytes = (gpu_rows * rb).min(m.as_bytes().len());
-            let view = ctx.upload_vram_view(&m.as_bytes()[..upload_bytes]).ok()?;
-            Some(RocmDenseView {
-                view,
-                kind,
-                gpu_rows,
-            })
-        }
-        _ => None,
-    }
-}
-
-/// Upload the first half of `lm_head` (up to 131,072 rows, ~130-260 MiB) into Radeon 880M
-/// Carveout VRAM for concurrent CPU+GPU batch/verify `lm_head` computation.
-fn register_lm_head_rocm_view(
-    ctx: &RocmDriverContext,
-    bw: &BoundModelWeights,
-) -> Option<RocmDenseView> {
-    if let Ok(v) = std::env::var("TRIFORGE_ROCM_LM_HEAD") {
-        let lv = v.trim().to_ascii_lowercase();
-        if lv == "0" || lv == "off" || lv == "false" {
-            return None;
-        }
-    }
-    match bw.lm_head.as_ref()? {
-        w if ctx.is_wmma_prefill_ready()
-            && w.is_q4()
-            && w.cols() % 64 == 0
-            && w.rows() >= 65_536 =>
-        {
-            let (panel_data, rows, _, panel_bytes, scales_bytes) = w.q4_panel_info()?;
-            let gpu_rows = (((rows / 2) / 64) * 64).min(131_072);
-            let n_panels = (gpu_rows + 3) / 4;
-            let upload_bytes = (n_panels * panel_bytes).min(panel_data.len());
-            let view = ctx.upload_vram_view(&panel_data[..upload_bytes]).ok()?;
-            Some(RocmDenseView {
-                view,
-                kind: RocmDenseKind::CompactQ4 {
-                    panel_bytes: panel_bytes as u32,
-                    scales_bytes: scales_bytes as u32,
-                },
-                gpu_rows,
-            })
-        }
-        DenseWeight::Gguf(m) if m.rows >= 65_536 => {
-            let kind = match m.ggml_type {
-                GgmlType::Q8_0
-                    if m.cols % 64 == 0 && ctx.fn_gguf_q8_0_wmma_prefill.is_some() =>
-                {
-                    RocmDenseKind::GgufQ8_0
-                }
-                GgmlType::Q4K
-                    if m.cols % 256 == 0 && ctx.fn_gguf_q4_k_wmma_prefill.is_some() =>
-                {
-                    RocmDenseKind::GgufQ4K
-                }
-                GgmlType::Q5K
-                    if m.cols % 256 == 0 && ctx.fn_gguf_q5_k_wmma_prefill.is_some() =>
-                {
-                    RocmDenseKind::GgufQ5K
-                }
-                GgmlType::Q6K
-                    if m.cols % 256 == 0 && ctx.fn_gguf_q6_k_wmma_prefill.is_some() =>
-                {
-                    RocmDenseKind::GgufQ6K
-                }
-                _ => return None,
-            };
-            let gpu_rows = (((m.rows / 2) / 64) * 64).min(131_072);
-            let upload_bytes = (gpu_rows * m.row_bytes()).min(m.as_bytes().len());
-            let view = ctx.upload_vram_view(&m.as_bytes()[..upload_bytes]).ok()?;
-            Some(RocmDenseView {
-                view,
-                kind,
-                gpu_rows,
-            })
-        }
-        _ => None,
-    }
-}
-
 /// Per-request isolated state slot for continuous batching (`B = 1..=32`).
 pub struct SequenceSlotState {
     pub gdn_states: Vec<GdnRecurrentState>,
@@ -5378,7 +3860,11 @@ fn run_qsa_attention_layer(
                 let ik_addr = arena.qsa_ik_scratch.as_mut_ptr() as usize;
                 pool.parallel_for_dynamic(batch, 8, |t_start, t_end| {
                     for t in t_start..t_end {
-                        let pos = start_pos + t;
+                        let pos = if alt_slot0_idx == Some(t) {
+                            start_pos + 1
+                        } else {
+                            start_pos + t
+                        };
                         let src = unsafe {
                             std::slice::from_raw_parts(
                                 (iqk_addr as *const f32).add(t * 640),
@@ -5630,7 +4116,11 @@ fn run_qsa_attention_layer(
             pool.parallel_for_dynamic(batch, 8, |t_start, t_end| {
                 let mut tmp = [0.0f32; 256];
                 for t in t_start..t_end {
-                    let pos = start_pos + t;
+                    let pos = if alt_slot0_idx == Some(t) {
+                        start_pos + 1
+                    } else {
+                        start_pos + t
+                    };
                     let k_t = unsafe {
                         std::slice::from_raw_parts_mut((k_addr as *mut f32).add(t * 512), 512)
                     };
@@ -5678,7 +4168,11 @@ fn run_qsa_attention_layer(
         if batch >= 8 && pool.num_threads() > 1 {
             pool.parallel_for_dynamic(batch, 4, |t_start, t_end| {
                 for t in t_start..t_end {
-                    let pos = start_pos + t;
+                    let pos = if alt_slot0_idx == Some(t) {
+                        start_pos + 1
+                    } else {
+                        start_pos + t
+                    };
                     let q_src = unsafe {
                         std::slice::from_raw_parts(
                             (q_raw_addr as *const f32).add(t * q_stride),
@@ -5841,857 +4335,6 @@ impl Drop for InferencePauseGuard {
     }
 }
 
-#[inline]
-fn shape_plan_for(plans: &[RocmShapePlan], rows: usize, cols: usize) -> Option<&RocmShapePlan> {
-    plans.iter().find(|p| p.rows == rows && p.cols == cols)
-}
-
-#[inline]
-fn shape_allows_rocm(plans: &[RocmShapePlan], batch: usize, rows: usize, cols: usize) -> bool {
-    shape_plan_for(plans, rows, cols)
-        .map(|p| batch >= p.min_batch)
-        .unwrap_or(false)
-}
-
-#[inline]
-fn resolve_rocm_moe_min_hits() -> usize {
-    static VAL: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-    *VAL.get_or_init(|| {
-        std::env::var("TRIFORGE_ROCM_MOE_MIN_HITS")
-            .ok()
-            .and_then(|s| s.trim().parse::<usize>().ok())
-            .unwrap_or(0)
-    })
-}
-
-#[inline]
-fn ggml_type_supports_wmma(ctx: &RocmDriverContext, t: GgmlType, cols: usize) -> bool {
-    match t {
-        GgmlType::Q8_0 => cols % 64 == 0 && ctx.fn_gguf_q8_0_wmma_prefill.is_some(),
-        GgmlType::Q4K => cols % 256 == 0 && ctx.fn_gguf_q4_k_wmma_prefill.is_some(),
-        GgmlType::Q5K => cols % 256 == 0 && ctx.fn_gguf_q5_k_wmma_prefill.is_some(),
-        GgmlType::Q6K => cols % 256 == 0 && ctx.fn_gguf_q6_k_wmma_prefill.is_some(),
-        _ => false,
-    }
-}
-
-#[inline]
-unsafe fn launch_ggml_wmma_async(
-    ctx: &RocmDriverContext,
-    t: GgmlType,
-    dev_w: *mut std::ffi::c_void,
-    arena: &RocmPrefillArena,
-    y_slot_off: usize,
-    rows: u32,
-    cols: u32,
-    batch: u32,
-) -> Result<(), String> {
-    match t {
-        GgmlType::Q8_0 => ctx.launch_gguf_q8_0_wmma_prefill_async(dev_w, arena, y_slot_off, rows, cols, batch),
-        GgmlType::Q4K => ctx.launch_gguf_q4_k_wmma_prefill_async(dev_w, arena, y_slot_off, rows, cols, batch),
-        GgmlType::Q5K => ctx.launch_gguf_q5_k_wmma_prefill_async(dev_w, arena, y_slot_off, rows, cols, batch),
-        GgmlType::Q6K => ctx.launch_gguf_q6_k_wmma_prefill_async(dev_w, arena, y_slot_off, rows, cols, batch),
-        other => Err(format!("unsupported WMMA ggml type: {}", other.as_str())),
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn run_rocm_gguf_expert_chunk(
-    ctx: &RocmDriverContext,
-    p_arena: &mut RocmPrefillArena,
-    g_raw: &[u8],
-    u_raw: &[u8],
-    d_raw: &[u8],
-    g_type: GgmlType,
-    u_type: GgmlType,
-    d_type: GgmlType,
-    x_gather: &[f32],
-    hlen: usize,
-    h_dim: usize,
-    inter: usize,
-    y_out: &mut [f32],
-    gate_buf: &mut [f32],
-    up_buf: &mut [f32],
-    act_buf: &mut [f32],
-) -> bool {
-    if hlen == 0 || h_dim % 64 != 0 || inter % 64 != 0 || g_type != u_type {
-        return false;
-    }
-    if !ggml_type_supports_wmma(ctx, g_type, h_dim) || !ggml_type_supports_wmma(ctx, d_type, inter) {
-        return false;
-    }
-    let u_off = (g_raw.len() + 255) & !255;
-    let d_off = (u_off + u_raw.len() + 255) & !255;
-    if d_off + d_raw.len() > p_arena.expert_w_cap {
-        return false;
-    }
-    let max_chunk_y = (p_arena.y_cap / ((inter.max(h_dim) * 2) * 4)).max(1);
-    let max_chunk = max_chunk_y.min(512).min(hlen);
-
-    let (Ok(dev_g), Ok(dev_u), Ok(dev_d)) = (
-        ctx.upload_expert_weights_async(p_arena, 0, g_raw),
-        ctx.upload_expert_weights_async(p_arena, u_off, u_raw),
-        ctx.upload_expert_weights_async(p_arena, d_off, d_raw),
-    ) else {
-        return false;
-    };
-
-    let mut off = 0usize;
-    while off < hlen {
-        let ch = (hlen - off).min(max_chunk);
-        let x_sl = &x_gather[off * h_dim..(off + ch) * h_dim];
-        let stage_ok = if g_type == GgmlType::Q8_0 {
-            ctx.stage_wmma_activations_q8_32(p_arena, x_sl, ch, h_dim).is_ok()
-        } else {
-            ctx.stage_wmma_activations(p_arena, x_sl, ch, h_dim).is_ok()
-        };
-        let gu_bytes = ch * inter * 4;
-        let up_y_off = (gu_bytes + 255) & !255;
-        if !stage_ok
-            || unsafe {
-                launch_ggml_wmma_async(ctx, g_type, dev_g, p_arena, 0, inter as u32, h_dim as u32, ch as u32)
-            }
-            .is_err()
-            || unsafe {
-                launch_ggml_wmma_async(ctx, u_type, dev_u, p_arena, up_y_off, inter as u32, h_dim as u32, ch as u32)
-            }
-            .is_err()
-            || ctx.synchronize().is_err()
-            || p_arena.read_y_slot(0, &mut gate_buf[..ch * inter]).is_err()
-            || p_arena.read_y_slot(up_y_off, &mut up_buf[..ch * inter]).is_err()
-        {
-            return false;
-        }
-        for hi in 0..ch {
-            swiglu_zen5(
-                &gate_buf[hi * inter..(hi + 1) * inter],
-                &up_buf[hi * inter..(hi + 1) * inter],
-                &mut act_buf[hi * inter..(hi + 1) * inter],
-            );
-        }
-        let stage_dn_ok = if d_type == GgmlType::Q8_0 {
-            ctx.stage_wmma_activations_q8_32(p_arena, &act_buf[..ch * inter], ch, inter).is_ok()
-        } else {
-            ctx.stage_wmma_activations(p_arena, &act_buf[..ch * inter], ch, inter).is_ok()
-        };
-        if !stage_dn_ok
-            || unsafe {
-                launch_ggml_wmma_async(ctx, d_type, dev_d, p_arena, 0, h_dim as u32, inter as u32, ch as u32)
-            }
-            .is_err()
-            || ctx.synchronize().is_err()
-            || p_arena.read_y_slot(0, &mut y_out[off * h_dim..(off + ch) * h_dim]).is_err()
-        {
-            return false;
-        }
-        off += ch;
-    }
-    true
-}
-
-#[allow(clippy::too_many_arguments)]
-fn run_dense_row_split_gpu_cpu_gemm(
-    ctx: &RocmDriverContext,
-    p_arena: &mut RocmPrefillArena,
-    gpu_view: &RocmDenseView,
-    dw: &DenseWeight,
-    x_f32: &[f32],
-    x_stride: usize,
-    qx_in_opt: Option<&[QuantActBlock64]>,
-    qx_scratch: &mut [QuantActBlock64],
-    y_out: &mut [f32],
-    batch: usize,
-    pool: &Zen5SpinPool,
-    shape_plans: &[RocmShapePlan],
-    dispatches: &mut u64,
-) -> bool {
-    let rows = dw.rows();
-    let cols = dw.cols();
-    if cols % 64 != 0 || x_stride != cols || !shape_allows_rocm(shape_plans, batch, rows, cols) {
-        return false;
-    }
-    run_dense_row_split_gpu_cpu_gemm_unchecked(
-        ctx, p_arena, gpu_view, dw, x_f32, x_stride, qx_in_opt, qx_scratch, y_out, batch, pool,
-        dispatches,
-    )
-}
-
-/// Same-layer row-split concurrent CPU+GPU dense matrix multiply:
-/// Launches rows `[0..gpu_rows)` on Radeon 880M WMMA asynchronously, computes rows `[gpu_rows..total_rows)`
-/// in parallel on Zen 5 AVX-512, then synchronizes and merges per-token output rows.
-#[allow(clippy::too_many_arguments)]
-fn run_dense_row_split_gpu_cpu_gemm_unchecked(
-    ctx: &RocmDriverContext,
-    p_arena: &mut RocmPrefillArena,
-    gpu_view: &RocmDenseView,
-    dw: &DenseWeight,
-    x_f32: &[f32],
-    x_stride: usize,
-    qx_in_opt: Option<&[QuantActBlock64]>,
-    qx_scratch: &mut [QuantActBlock64],
-    y_out: &mut [f32],
-    batch: usize,
-    pool: &Zen5SpinPool,
-    dispatches: &mut u64,
-) -> bool {
-    let total_rows = dw.rows();
-    let cols = dw.cols();
-    let gpu_rows = gpu_view.gpu_rows.min(total_rows);
-    if batch == 0 || gpu_rows == 0 || cols % 64 != 0 || x_stride != cols {
-        return false;
-    }
-    let cpu_rows = total_rows - gpu_rows;
-    let col_blks = cols / 64;
-    let need_qx = !dw.needs_f32_input();
-    let max_chunk_y = (p_arena.y_cap / (gpu_rows * 4)).max(1);
-    let max_chunk = max_chunk_y.min(512).min(batch);
-
-    #[derive(Default)]
-    struct RowSplitScratch {
-        y_gpu_head: Vec<f32>,
-        y_cpu_tail: Vec<f32>,
-        local_qx: Vec<QuantActBlock64>,
-    }
-    thread_local! {
-        static ROW_SPLIT_TLS: std::cell::RefCell<RowSplitScratch> =
-            std::cell::RefCell::new(RowSplitScratch {
-                y_gpu_head: Vec::new(),
-                y_cpu_tail: Vec::new(),
-                local_qx: Vec::new(),
-            });
-    }
-    let mut scratch_guard = ROW_SPLIT_TLS.with(|c| std::mem::take(&mut *c.borrow_mut()));
-    if cpu_rows > 0 {
-        let need_g = max_chunk * gpu_rows;
-        let need_c = max_chunk * cpu_rows;
-        if scratch_guard.y_gpu_head.len() < need_g {
-            scratch_guard.y_gpu_head.resize(need_g, 0.0);
-        }
-        if scratch_guard.y_cpu_tail.len() < need_c {
-            scratch_guard.y_cpu_tail.resize(need_c, 0.0);
-        }
-    }
-    let RowSplitScratch {
-        y_gpu_head,
-        y_cpu_tail,
-        local_qx,
-    } = &mut scratch_guard;
-
-    let mut ok_all = true;
-    let mut off = 0usize;
-    while off < batch {
-        let chunk = (batch - off).min(max_chunk);
-        let x_chunk = &x_f32[off * cols..(off + chunk) * cols];
-
-        let staged_ok = if gpu_view.kind.uses_q8_32_act() {
-            ctx.stage_wmma_activations_q8_32_with(p_arena, x_chunk, chunk, cols, |n, f| {
-                pool.parallel_for(n, |s, e| f(s, e));
-            })
-            .is_ok()
-        } else {
-            ctx.stage_wmma_activations_with(p_arena, x_chunk, chunk, cols, |n, f| {
-                pool.parallel_for(n, |s, e| f(s, e));
-            })
-            .is_ok()
-        };
-        if !staged_ok
-            || unsafe {
-                launch_rocm_dense_wmma_async(
-                    ctx,
-                    gpu_view,
-                    p_arena,
-                    0,
-                    gpu_rows as u32,
-                    cols as u32,
-                    chunk as u32,
-                )
-            }
-            .is_err()
-        {
-            ok_all = false;
-            break;
-        }
-        let async_d2h = p_arena
-            .read_y_slot_async(ctx.stream(), 0, chunk * gpu_rows)
-            .unwrap_or(false);
-        ctx.flush_stream();
-
-        if cpu_rows > 0 {
-            let qx_chunk: &[QuantActBlock64] = if !need_qx {
-                &[]
-            } else if let Some(qx_all) = qx_in_opt {
-                &qx_all[off * col_blks..(off + chunk) * col_blks]
-            } else if qx_scratch.len() >= chunk * col_blks {
-                for i in 0..chunk {
-                    quantize_activations_even_odd_w4a8(
-                        &x_chunk[i * cols..(i + 1) * cols],
-                        &mut qx_scratch[i * col_blks..(i + 1) * col_blks],
-                    );
-                }
-                &qx_scratch[..chunk * col_blks]
-            } else {
-                if local_qx.len() < chunk * col_blks {
-                    local_qx.resize(chunk * col_blks, QuantActBlock64::default());
-                }
-                for i in 0..chunk {
-                    quantize_activations_even_odd_w4a8(
-                        &x_chunk[i * cols..(i + 1) * cols],
-                        &mut local_qx[i * col_blks..(i + 1) * col_blks],
-                    );
-                }
-                &local_qx[..chunk * col_blks]
-            };
-            if !dw.batched_gemm_row_range_f32_or_q(
-                gpu_rows,
-                total_rows,
-                x_chunk,
-                qx_chunk,
-                chunk,
-                &mut y_cpu_tail[..chunk * cpu_rows],
-                pool,
-            ) {
-                let _ = ctx.synchronize();
-                ok_all = false;
-                break;
-            }
-            if ctx.synchronize().is_err() {
-                ok_all = false;
-                break;
-            }
-            let read_res = if async_d2h {
-                p_arena.copy_y_slot_staged(0, &mut y_gpu_head[..chunk * gpu_rows])
-            } else {
-                p_arena.read_y_slot(0, &mut y_gpu_head[..chunk * gpu_rows])
-            };
-            if read_res.is_err() {
-                ok_all = false;
-                break;
-            }
-            for t in 0..chunk {
-                let dst = &mut y_out[(off + t) * total_rows..(off + t + 1) * total_rows];
-                dst[..gpu_rows].copy_from_slice(&y_gpu_head[t * gpu_rows..(t + 1) * gpu_rows]);
-                dst[gpu_rows..].copy_from_slice(&y_cpu_tail[t * cpu_rows..(t + 1) * cpu_rows]);
-            }
-        } else {
-            if ctx.synchronize().is_err() {
-                ok_all = false;
-                break;
-            }
-            let read_res = if async_d2h {
-                p_arena.copy_y_slot_staged(0, &mut y_out[off * total_rows..(off + chunk) * total_rows])
-            } else {
-                p_arena.read_y_slot(0, &mut y_out[off * total_rows..(off + chunk) * total_rows])
-            };
-            if read_res.is_err() {
-                ok_all = false;
-                break;
-            }
-        }
-        *dispatches += 1;
-        off += chunk;
-    }
-
-    ROW_SPLIT_TLS.with(|c| *c.borrow_mut() = scratch_guard);
-    ok_all
-}
-
-fn collect_distinct_rocm_shapes<'a>(bw: &'a BoundModelWeights) -> Vec<&'a DenseWeight> {
-    let mut seen: Vec<(usize, usize)> = Vec::new();
-    let mut reps: Vec<&'a DenseWeight> = Vec::new();
-    fn maybe_push<'a>(
-        seen: &mut Vec<(usize, usize)>,
-        reps: &mut Vec<&'a DenseWeight>,
-        w: Option<&'a DenseWeight>,
-        valid_pred: impl FnOnce(usize, usize) -> bool,
-    ) {
-        let Some((rows, cols)) = dense_rocm_supported_dims(w) else {
-            return;
-        };
-        if !valid_pred(rows, cols) {
-            return;
-        }
-        if cols <= 4096 && !seen.contains(&(rows, cols)) {
-            seen.push((rows, cols));
-            reps.push(w.unwrap());
-        }
-    }
-    for l in &bw.layers {
-        match &l.mixer {
-            LayerMixerWeights::Gdn {
-                qkv_proj, out_proj, ..
-            } => {
-                maybe_push(&mut seen, &mut reps, qkv_proj.as_ref(), |r, _| r <= 12288);
-                maybe_push(&mut seen, &mut reps, out_proj.as_ref(), |_, c| c == 4096);
-            }
-            LayerMixerWeights::Qsa {
-                q_proj,
-                k_proj,
-                v_proj,
-                o_proj,
-                ..
-            } => {
-                maybe_push(&mut seen, &mut reps, q_proj.as_ref(), |r, _| r == 8192 || r == 4096);
-                maybe_push(&mut seen, &mut reps, k_proj.as_ref(), |r, _| r == 512);
-                maybe_push(&mut seen, &mut reps, v_proj.as_ref(), |r, _| r == 512);
-                maybe_push(&mut seen, &mut reps, o_proj.as_ref(), |_, c| c == 4096);
-            }
-        }
-        maybe_push(&mut seen, &mut reps, l.shared_gate_up.as_ref(), |r, c| r <= 8192 && c <= 4096);
-        maybe_push(&mut seen, &mut reps, l.shared_down.as_ref(), |r, c| r <= 4096 && c <= 4096);
-        if let Some(ref hc) = l.attn_hc {
-            maybe_push(&mut seen, &mut reps, Some(&hc.mix_up), |r, c| r <= 8192 && c <= 2048);
-        }
-        if let Some(ref hc) = l.mlp_hc {
-            maybe_push(&mut seen, &mut reps, Some(&hc.mix_up), |r, c| r <= 8192 && c <= 2048);
-        }
-    }
-    reps
-}
-
-fn compute_rocm_plan_cache_path(
-    ctx: &RocmDriverContext,
-    bw: &BoundModelWeights,
-    hsaco_path: Option<&Path>,
-    on_battery: bool,
-) -> Option<PathBuf> {
-    let home = std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME"))?;
-    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
-    let mix = |h: &mut u64, bytes: &[u8]| {
-        for &b in bytes {
-            *h ^= b as u64;
-            *h = h.wrapping_mul(0x0100_0000_01b3);
-        }
-    };
-    mix(&mut h, b"rocm_plan_v2:");
-    mix(&mut h, ctx.identity.name.as_bytes());
-    mix(&mut h, ctx.identity.gcn_arch_name.as_bytes());
-    mix(&mut h, bw.prefix.as_bytes());
-    mix(&mut h, &(bw.layers.len() as u64).to_le_bytes());
-    if let Some(kp) = hsaco_path {
-        if let Ok(meta) = std::fs::metadata(kp) {
-            mix(&mut h, &meta.len().to_le_bytes());
-        }
-    }
-    for dw in collect_distinct_rocm_shapes(bw) {
-        mix(&mut h, &(dw.rows() as u64).to_le_bytes());
-        mix(&mut h, &(dw.cols() as u64).to_le_bytes());
-    }
-    mix(&mut h, &[u8::from(on_battery)]);
-    Some(
-        PathBuf::from(home)
-            .join(".qwen4_foundry")
-            .join("cache")
-            .join("rocm_plans_v2")
-            .join(format!("{h:016x}.txt")),
-    )
-}
-
-fn load_cached_rocm_plans(path: &Path) -> Option<Vec<RocmShapePlan>> {
-    let text = std::fs::read_to_string(path).ok()?;
-    let mut lines = text.lines();
-    let header = lines.next()?.trim();
-    if header != "V2" {
-        return None;
-    }
-    let mut plans = Vec::new();
-    for line in lines {
-        let parts: Vec<&str> = line.split_whitespace().collect();
-        if parts.is_empty() {
-            continue;
-        }
-        if parts.len() != 4 {
-            return None;
-        }
-        plans.push(RocmShapePlan {
-            rows: parts[0].parse().ok()?,
-            cols: parts[1].parse().ok()?,
-            min_batch: parts[2].parse().ok()?,
-            gpu_rows: parts[3].parse().ok()?,
-        });
-    }
-    Some(plans)
-}
-
-fn save_cached_rocm_plans(path: &Path, plans: &[RocmShapePlan]) {
-    if let Some(parent) = path.parent() {
-        let _ = std::fs::create_dir_all(parent);
-    }
-    let mut out = String::from("V2\n");
-    for p in plans {
-        out.push_str(&format!("{} {} {} {}\n", p.rows, p.cols, p.min_batch, p.gpu_rows));
-    }
-    let _ = std::fs::write(path, out);
-}
-
-fn probe_rocm_shape_thresholds(
-    ctx: &RocmDriverContext,
-    bw: &BoundModelWeights,
-    p_arena: &mut RocmPrefillArena,
-    pool: &Zen5SpinPool,
-    force_rocm_prefill: bool,
-    hsaco_path: Option<&Path>,
-    on_battery: bool,
-) -> Vec<RocmShapePlan> {
-    const N_ITERS: usize = 3;
-    if !ctx.is_wmma_prefill_ready() && !ctx.is_gguf_wmma_prefill_ready() {
-        return Vec::new();
-    }
-    let reprobe = std::env::var("TRIFORGE_ROCM_REPROBE").ok().as_deref() == Some("1");
-    let cache_path = if !force_rocm_prefill {
-        compute_rocm_plan_cache_path(ctx, bw, hsaco_path, on_battery)
-    } else {
-        None
-    };
-    if !reprobe {
-        if let Some(ref cp) = cache_path {
-            if let Some(cached) = load_cached_rocm_plans(cp) {
-                eprintln!("[rocm-plan] loaded {} cached plans from {}", cached.len(), cp.display());
-                return cached;
-            }
-        }
-    }
-    let shapes = collect_distinct_rocm_shapes(bw);
-    let mut plans = Vec::new();
-    for dw in shapes {
-        let rows = dw.rows();
-        let cols = dw.cols();
-        if force_rocm_prefill {
-            if rows >= 2048 {
-                let gpu_rows = (((rows * 6 / 10) / 64) * 64).clamp(64, rows);
-                plans.push(RocmShapePlan {
-                    rows,
-                    cols,
-                    min_batch: 48,
-                    gpu_rows,
-                });
-            } else if rows >= 512 {
-                plans.push(RocmShapePlan {
-                    rows,
-                    cols,
-                    min_batch: 64,
-                    gpu_rows: rows,
-                });
-            }
-            continue;
-        }
-        let (rv_opt, need_qx) = match dw {
-            w if ctx.is_wmma_prefill_ready() && w.is_q4() => {
-                if let Some((panel_data, _, _, panel_bytes, scales_bytes)) = w.q4_panel_info() {
-                    (
-                        ctx.upload_vram_view(panel_data).ok().map(|view| RocmDenseView {
-                            view,
-                            kind: RocmDenseKind::CompactQ4 {
-                                panel_bytes: panel_bytes as u32,
-                                scales_bytes: scales_bytes as u32,
-                            },
-                            gpu_rows: rows,
-                        }),
-                        true,
-                    )
-                } else {
-                    (None, true)
-                }
-            }
-            DenseWeight::Gguf(gm)
-                if gm.ggml_type == GgmlType::Q8_0
-                    && gm.cols % 64 == 0
-                    && ctx.fn_gguf_q8_0_wmma_prefill.is_some() =>
-            {
-                (
-                    ctx.upload_vram_view(gm.as_bytes()).ok().map(|view| RocmDenseView {
-                        view,
-                        kind: RocmDenseKind::GgufQ8_0,
-                        gpu_rows: rows,
-                    }),
-                    false,
-                )
-            }
-            DenseWeight::Gguf(gm)
-                if gm.ggml_type == GgmlType::Q4K
-                    && gm.cols % 256 == 0
-                    && ctx.fn_gguf_q4_k_wmma_prefill.is_some() =>
-            {
-                (
-                    ctx.upload_vram_view(gm.as_bytes()).ok().map(|view| RocmDenseView {
-                        view,
-                        kind: RocmDenseKind::GgufQ4K,
-                        gpu_rows: rows,
-                    }),
-                    false,
-                )
-            }
-            DenseWeight::Gguf(gm)
-                if gm.ggml_type == GgmlType::Q5K
-                    && gm.cols % 256 == 0
-                    && ctx.fn_gguf_q5_k_wmma_prefill.is_some() =>
-            {
-                (
-                    ctx.upload_vram_view(gm.as_bytes()).ok().map(|view| RocmDenseView {
-                        view,
-                        kind: RocmDenseKind::GgufQ5K,
-                        gpu_rows: rows,
-                    }),
-                    false,
-                )
-            }
-            DenseWeight::Gguf(gm)
-                if gm.ggml_type == GgmlType::Q6K
-                    && gm.cols % 256 == 0
-                    && ctx.fn_gguf_q6_k_wmma_prefill.is_some() =>
-            {
-                (
-                    ctx.upload_vram_view(gm.as_bytes()).ok().map(|view| RocmDenseView {
-                        view,
-                        kind: RocmDenseKind::GgufQ6K,
-                        gpu_rows: rows,
-                    }),
-                    false,
-                )
-            }
-            _ => (None, false),
-        };
-        let Some(mut rv) = rv_opt else {
-            continue;
-        };
-        let probe_batches: &[usize] = if rows <= 8192 {
-            &[128usize, 256usize]
-        } else {
-            &[128usize]
-        };
-        let mut chosen: Option<RocmShapePlan> = None;
-        for &b in probe_batches {
-            if b * rows * 4 > p_arena.y_cap {
-                continue;
-            }
-            let x_p: Vec<f32> = (0..b * cols)
-                .map(|i| (((i * 7 + 3) % 89) as f32 - 44.0) * 0.02)
-                .collect();
-            let nblk = cols / 64;
-            let mut qx_p = if need_qx {
-                vec![QuantActBlock64::default(); b * nblk]
-            } else {
-                Vec::new()
-            };
-            if need_qx {
-                for t in 0..b {
-                    quantize_activations_even_odd_w4a8(
-                        &x_p[t * cols..(t + 1) * cols],
-                        &mut qx_p[t * nblk..(t + 1) * nblk],
-                    );
-                }
-            }
-            let mut qx_scratch = vec![QuantActBlock64::default(); b * nblk];
-            let mut y_cpu = vec![0.0f32; b * rows];
-            let mut y_gpu = vec![0.0f32; b * rows];
-
-            // Warmup CPU (1x) and GPU (3x with flush_stream) so Radeon 880M boosts out of idle sleep
-            dw.batched_gemm_f32_or_q(&x_p, &qx_p, b, &mut y_cpu, pool);
-            rv.gpu_rows = rows;
-            for _ in 0..3 {
-                let _ = if rv.kind.uses_q8_32_act() {
-                    ctx.stage_wmma_activations_q8_32(p_arena, &x_p, b, cols)
-                } else {
-                    ctx.stage_wmma_activations(p_arena, &x_p, b, cols)
-                };
-                let _ = unsafe {
-                    launch_rocm_dense_wmma_async(
-                        ctx,
-                        &rv,
-                        p_arena,
-                        0,
-                        rows as u32,
-                        cols as u32,
-                        b as u32,
-                    )
-                };
-                ctx.flush_stream();
-                let _ = ctx.synchronize();
-            }
-
-            let mut cpu_samples = [0.0f64; N_ITERS];
-            for s in &mut cpu_samples {
-                let tc = Instant::now();
-                dw.batched_gemm_f32_or_q(&x_p, &qx_p, b, &mut y_cpu, pool);
-                *s = tc.elapsed().as_secs_f64() * 1000.0;
-            }
-            cpu_samples.sort_by(|a, c| a.total_cmp(c));
-            let cpu_med = cpu_samples[N_ITERS / 2];
-
-            let mut gpu_samples = [0.0f64; N_ITERS];
-            let mut gpu_ok = true;
-            for s in &mut gpu_samples {
-                let tg = Instant::now();
-                let stage_res = if rv.kind.uses_q8_32_act() {
-                    ctx.stage_wmma_activations_q8_32(p_arena, &x_p, b, cols)
-                } else {
-                    ctx.stage_wmma_activations(p_arena, &x_p, b, cols)
-                };
-                let ok = stage_res.is_ok()
-                    && unsafe {
-                        launch_rocm_dense_wmma_async(
-                            ctx,
-                            &rv,
-                            p_arena,
-                            0,
-                            rows as u32,
-                            cols as u32,
-                            b as u32,
-                        )
-                    }
-                    .is_ok()
-                    && ctx.synchronize().is_ok()
-                    && p_arena.read_y_slot(0, &mut y_gpu).is_ok();
-                if !ok {
-                    gpu_ok = false;
-                    break;
-                }
-                *s = tg.elapsed().as_secs_f64() * 1000.0;
-            }
-            if !gpu_ok {
-                continue;
-            }
-            gpu_samples.sort_by(|a, c| a.total_cmp(c));
-            let gpu_med = gpu_samples[N_ITERS / 2];
-
-            // Build up to 3 candidate splits and empirically time concurrent execution
-            let mut cands: Vec<usize> = Vec::with_capacity(3);
-            if rows >= 512 {
-                let bal_frac = cpu_med / (cpu_med + gpu_med).max(1e-6);
-                let bal_rows = (((rows as f64 * bal_frac) as usize) / 64) * 64;
-                let bal_rows = bal_rows.clamp(64, rows.saturating_sub(64));
-                if bal_rows >= 64 && bal_rows < rows {
-                    cands.push(bal_rows);
-                }
-                let half_rows = (((rows / 2) / 64) * 64).clamp(64, rows.saturating_sub(64));
-                if half_rows >= 64 && half_rows < rows && !cands.contains(&half_rows) {
-                    cands.push(half_rows);
-                }
-            }
-            if gpu_med < cpu_med * 0.95 && !cands.contains(&rows) {
-                cands.push(rows);
-            }
-
-            let mut best_ms = f64::INFINITY;
-            let mut best_rows = 0usize;
-            for cand_rows in cands {
-                rv.gpu_rows = cand_rows;
-                let mut disp = 0u64;
-                let mut par_samples = [0.0f64; N_ITERS];
-                let mut ok = true;
-                for s in &mut par_samples {
-                    let tp = Instant::now();
-                    if !run_dense_row_split_gpu_cpu_gemm_unchecked(
-                        ctx,
-                        p_arena,
-                        &rv,
-                        dw,
-                        &x_p,
-                        cols,
-                        if need_qx { Some(&qx_p) } else { None },
-                        &mut qx_scratch,
-                        &mut y_gpu,
-                        b,
-                        pool,
-                        &mut disp,
-                    ) {
-                        ok = false;
-                        break;
-                    }
-                    *s = tp.elapsed().as_secs_f64() * 1000.0;
-                }
-                if ok {
-                    par_samples.sort_by(|a, c| a.total_cmp(c));
-                    let med = par_samples[N_ITERS / 2];
-                    if med < best_ms {
-                        best_ms = med;
-                        best_rows = cand_rows;
-                    }
-                }
-            }
-
-            if best_rows > 0 && best_ms < cpu_med * 0.90 {
-                let min_batch = if b <= 128 { 64 } else { 128 };
-                eprintln!(
-                    "[rocm-plan] {rows}x{cols} b={b}: cpu={cpu_med:.2}ms gpu={gpu_med:.2}ms best={best_ms:.2}ms gpu_rows={best_rows} min_b={min_batch}"
-                );
-                chosen = Some(RocmShapePlan {
-                    rows,
-                    cols,
-                    min_batch,
-                    gpu_rows: best_rows,
-                });
-                break;
-            } else {
-                eprintln!(
-                    "[rocm-plan] {rows}x{cols} b={b}: skip (cpu={cpu_med:.2}ms gpu={gpu_med:.2}ms best={best_ms:.2}ms)"
-                );
-            }
-        }
-        if let Some(p) = chosen {
-            plans.push(p);
-        }
-    }
-    if let Some(ref cp) = cache_path {
-        save_cached_rocm_plans(cp, &plans);
-    }
-    plans
-}
-
-fn register_bound_rocm_views(
-    ctx: &RocmDriverContext,
-    bw: &BoundModelWeights,
-    probed_plans: &[RocmShapePlan],
-) -> (Vec<LayerRocmQ4Views>, usize) {
-    let mut views = Vec::with_capacity(bw.layers.len());
-    let mut reg_count = 0usize;
-    for l in &bw.layers {
-        let mut lv = LayerRocmQ4Views::default();
-        match &l.mixer {
-            LayerMixerWeights::Gdn {
-                qkv_proj, out_proj, ..
-            } => {
-                lv.gdn_qkv = register_dense_view_if_probed(ctx, qkv_proj.as_ref(), probed_plans);
-                lv.gdn_out = register_dense_view_if_probed(ctx, out_proj.as_ref(), probed_plans);
-                reg_count +=
-                    usize::from(lv.gdn_qkv.is_some()) + usize::from(lv.gdn_out.is_some());
-            }
-            LayerMixerWeights::Qsa {
-                q_proj,
-                k_proj,
-                v_proj,
-                o_proj,
-                ..
-            } => {
-                lv.qsa_q = register_dense_view_if_probed(ctx, q_proj.as_ref(), probed_plans);
-                lv.qsa_k = register_dense_view_if_probed(ctx, k_proj.as_ref(), probed_plans);
-                lv.qsa_v = register_dense_view_if_probed(ctx, v_proj.as_ref(), probed_plans);
-                lv.qsa_o = register_dense_view_if_probed(ctx, o_proj.as_ref(), probed_plans);
-                reg_count += usize::from(lv.qsa_q.is_some())
-                    + usize::from(lv.qsa_k.is_some())
-                    + usize::from(lv.qsa_v.is_some())
-                    + usize::from(lv.qsa_o.is_some());
-            }
-        }
-        lv.shared_gu =
-            register_dense_view_if_probed(ctx, l.shared_gate_up.as_ref(), probed_plans);
-        lv.shared_dn = register_dense_view_if_probed(ctx, l.shared_down.as_ref(), probed_plans);
-        lv.attn_hc_mix_up = l
-            .attn_hc
-            .as_ref()
-            .and_then(|hc| register_dense_view_if_probed(ctx, Some(&hc.mix_up), probed_plans));
-        lv.mlp_hc_mix_up = l
-            .mlp_hc
-            .as_ref()
-            .and_then(|hc| register_dense_view_if_probed(ctx, Some(&hc.mix_up), probed_plans));
-        reg_count += usize::from(lv.shared_gu.is_some())
-            + usize::from(lv.shared_dn.is_some())
-            + usize::from(lv.attn_hc_mix_up.is_some())
-            + usize::from(lv.mlp_hc_mix_up.is_some());
-        views.push(lv);
-    }
-    (views, reg_count)
-}
-
 pub struct Qwen4BareMetalEngine {
     pub cfg: Qwen4MoeConfig,
     pub isa: CpuIsaCapabilities,
@@ -6750,6 +4393,7 @@ impl Drop for Qwen4BareMetalEngine {
         if let Some(df2) = self.dflash2.as_mut() {
             df2.detach_rocm();
         }
+        self.dflash2 = None;
         self.rocm_lm_head_view = None;
         self.rocm_layer_views.clear();
         self.rocm_prefill_arena = None;
@@ -7134,6 +4778,7 @@ impl Qwen4BareMetalEngine {
             gguf.as_ref(),
             bound.as_ref(),
             hot_moe_nf4_mmap.as_ref(),
+            hot_moe_gguf_q4_mmap.is_some(),
             precision,
         );
         let prefix_cache =
@@ -7805,7 +5450,7 @@ impl Qwen4BareMetalEngine {
                 return Some(q4);
             }
             let (mmap, off, len, info) = gguf.tensor_mmap_slice(name)?;
-            if info.dims.len() != 2 {
+            if info.dims.len() != 2 || !GgufMatrix::is_supported_dense_type(info.ggml_type) {
                 return None;
             }
             let cols = info.dims[0] as usize;
@@ -8018,6 +5663,15 @@ impl Qwen4BareMetalEngine {
             let (um, uo, _, ui) = gguf.tensor_mmap_slice(&un)?;
             let (dm, do_, _, di) = gguf.tensor_mmap_slice(&dn)?;
             if gi.dims.len() != 3 || ui.dims.len() != 3 || di.dims.len() != 3 {
+                return None;
+            }
+            let is_exp_ok = |t: GgmlType| {
+                matches!(
+                    t,
+                    GgmlType::Q4K | GgmlType::Q5K | GgmlType::Q6K | GgmlType::Q8_0 | GgmlType::Iq4Nl
+                )
+            };
+            if !is_exp_ok(gi.ggml_type) || !is_exp_ok(ui.ggml_type) || !is_exp_ok(di.ggml_type) {
                 return None;
             }
             let num_experts = (gi.dims[2] as usize)
@@ -8282,6 +5936,71 @@ impl Qwen4BareMetalEngine {
         self.pld_drafter.reset();
     }
 
+    /// 返回当前已挂载主权重在 32 GB UMA 下的稳态常驻内存估算值（GiB）
+    pub fn estimated_resident_gib(&self) -> f64 {
+        if self.bound.is_none() {
+            0.0
+        } else if self.gguf.is_some() {
+            13.50
+        } else {
+            10.05
+        }
+    }
+
+    fn rebuild_state_containers_and_prefix_cache(&mut self) {
+        let tcfg = &self.cfg.text_config;
+        let mut gdn_states = Vec::new();
+        let mut qsa_caches = Vec::new();
+        for l in 0..tcfg.num_hidden_layers {
+            match tcfg.layer_kind(l) {
+                LayerKind::GatedDeltaNet => {
+                    gdn_states.push(GdnRecurrentState::new_with_precision(
+                        tcfg.linear_num_value_heads,
+                        tcfg.linear_value_head_dim,
+                        self.precision.gdn_state_precision,
+                    ));
+                }
+                LayerKind::QwenSparseAttention => {
+                    qsa_caches.push(Int4QsaKvCache::new_with_precision(
+                        tcfg.indexer_compress_ratio,
+                        tcfg.indexer_budget,
+                        self.precision.qsa_kv_precision,
+                    ));
+                }
+            }
+        }
+        let ple_conv_len = (tcfg.hc_count.max(4) * tcfg.hidden_size)
+            * ((tcfg.ple_conv_kernel_size.saturating_sub(1)) * tcfg.ngram_size).max(9);
+        self.gdn_states = gdn_states;
+        self.qsa_caches = qsa_caches;
+        self.ple_conv_state = vec![0.0f32; ple_conv_len];
+        self.mtp_qsa_cache = Int4QsaKvCache::new_with_precision(
+            tcfg.indexer_compress_ratio,
+            tcfg.indexer_budget,
+            self.precision.qsa_kv_precision,
+        );
+        self.arena = AlignedExecutionWorkspace::new(
+            tcfg.hidden_size,
+            tcfg.moe_intermediate_size,
+            tcfg.num_experts,
+        );
+        self.mtp_expert_gu_cache = (0..tcfg.num_experts).map(|_| None).collect();
+        self.mtp_expert_dn_cache = (0..tcfg.num_experts).map(|_| None).collect();
+        self.mtp_expert_cached_order.clear();
+        self.pld_drafter.reset();
+        let radix_fp = compute_radix_model_fingerprint(
+            &self.cfg.text_config,
+            self.safetensors.as_ref(),
+            self.gguf.as_ref(),
+            self.bound.as_ref(),
+            self.hot_moe_nf4_mmap.as_ref(),
+            self.hot_moe_gguf_q4_mmap.is_some(),
+            self.precision,
+        );
+        self.prefix_cache =
+            RadixPrefixCache::new_persistent(8, resolve_radix_disk_dir(), radix_fp);
+    }
+
     /// 返回当前已挂载权重的后端标签（`"gguf"` / `"safetensors"` / `"unloaded"`）
     pub fn weight_backend_label(&self) -> &'static str {
         if self.gguf.is_some() {
@@ -8328,6 +6047,7 @@ impl Qwen4BareMetalEngine {
         if let Some(df2) = self.dflash2.as_mut() {
             df2.detach_rocm();
         }
+        self.dflash2 = None;
         self.rocm_lm_head_view = None;
         self.rocm_layer_views.clear();
         self.rocm_shape_min_batch.clear();
@@ -8385,16 +6105,10 @@ impl Qwen4BareMetalEngine {
                 .and_then(|g| SimpleTiktokenBpe::load_from_gguf(g).ok())
                 .map(Arc::new);
             self.engram = eng;
+            self.hot_moe_nf4_mmap = None;
             self.expert_tracker = ExpertWorkingSetTracker::new(num_layers);
             self.last_hot_cache_flush_routings = 0;
-            for slot in &mut self.mtp_expert_gu_cache {
-                *slot = None;
-            }
-            for slot in &mut self.mtp_expert_dn_cache {
-                *slot = None;
-            }
-            self.mtp_expert_cached_order.clear();
-            self.reset_sequence_state();
+            self.rebuild_state_containers_and_prefix_cache();
             self.ensure_rocm_prefill_probed();
             return Ok(tensor_count);
         }
@@ -8424,6 +6138,14 @@ impl Qwen4BareMetalEngine {
         let mtp_q4_mmap = bound_weights
             .as_ref()
             .and_then(|bw| Self::try_open_existing_mtp_q4_mmap(&st, bw, parsed_cfg.text_config.num_experts));
+        let hot_moe_nf4_mmap = bound_weights.as_ref().and_then(|bw| {
+            Self::try_open_or_build_hot_moe_nf4_mmap(
+                &st,
+                bw,
+                parsed_cfg.text_config.num_experts,
+                &self.pool,
+            )
+        });
         self.cfg = parsed_cfg;
         self.safetensors = Some(st);
         self.gguf = None;
@@ -8431,16 +6153,10 @@ impl Qwen4BareMetalEngine {
         self.cached_bpe = SimpleTiktokenBpe::load_from_model_dir(dir).ok().map(Arc::new);
         self.engram = eng;
         self.mtp_q4_mmap = mtp_q4_mmap;
+        self.hot_moe_nf4_mmap = hot_moe_nf4_mmap;
         self.expert_tracker = ExpertWorkingSetTracker::new(num_layers);
         self.last_hot_cache_flush_routings = 0;
-        for slot in &mut self.mtp_expert_gu_cache {
-            *slot = None;
-        }
-        for slot in &mut self.mtp_expert_dn_cache {
-            *slot = None;
-        }
-        self.mtp_expert_cached_order.clear();
-        self.reset_sequence_state();
+        self.rebuild_state_containers_and_prefix_cache();
         self.ensure_rocm_prefill_probed();
         Ok(tensor_count)
     }
@@ -8533,11 +6249,13 @@ impl Qwen4BareMetalEngine {
         if let Some(df2) = self.dflash2.as_mut() {
             df2.detach_rocm();
         }
+        self.dflash2 = None;
         self.rocm_lm_head_view = None;
         self.rocm_layer_views.clear();
         self.rocm_shape_min_batch.clear();
         self.rocm_prefill_active = false;
         self.mtp_q4_mmap = None;
+        self.hot_moe_nf4_mmap = None;
         self.hot_moe_gguf_mmap = None;
         self.hot_moe_gguf_q4_mmap = None;
         self.mmproj_gguf = None;
@@ -8555,6 +6273,7 @@ impl Qwen4BareMetalEngine {
             *slot = None;
         }
         self.mtp_expert_cached_order.clear();
+        self.prefix_cache.clear_ram();
         self.reset_sequence_state();
         let _ = trim_process_working_set();
     }
@@ -8843,6 +6562,14 @@ impl Qwen4BareMetalEngine {
             return;
         }
 
+        let mut keepalive_mmaps: Vec<Arc<ReadOnlyMmap>> = st.shard_mmaps().to_vec();
+        if let Some(ref b) = self.mtp_q4_mmap {
+            keepalive_mmaps.push(Arc::clone(&b.mmap));
+        }
+        if let Some(ref b) = self.hot_moe_nf4_mmap {
+            keepalive_mmaps.push(Arc::clone(&b.mmap));
+        }
+
         let resident_bits = self.expert_tracker.resident_bits_arc();
         let inference_active = Arc::clone(&self.bg_prefetch_inference_active);
         let stop_flag = Arc::new(AtomicBool::new(false));
@@ -8857,6 +6584,7 @@ impl Qwen4BareMetalEngine {
         let handle = std::thread::Builder::new()
             .name("triforge-moe-prefetch".to_string())
             .spawn(move || {
+                let _keepalive = keepalive_mmaps;
                 let _ = set_current_thread_below_normal_priority();
                 let max_budget_bytes = (max_gib * 1024.0 * 1024.0 * 1024.0) as usize;
                 let mut prefetched_bytes = 0usize;
@@ -8929,6 +6657,10 @@ impl Qwen4BareMetalEngine {
                         let slice = unsafe { std::slice::from_raw_parts(ptr, len) };
                         let mut off = 0usize;
                         while off < len {
+                            if (off & ((2 * 1024 * 1024) - 1)) == 0 && off > 0 && !wait_if_paused()
+                            {
+                                return false;
+                            }
                             acc ^= unsafe { std::ptr::read_volatile(&slice[off]) };
                             off += 4096;
                         }
@@ -9002,6 +6734,9 @@ impl Qwen4BareMetalEngine {
                         let mut acc = 0u8;
                         let mut p = 0usize;
                         while p < len {
+                            if (p & ((2 * 1024 * 1024) - 1)) == 0 && p > 0 && !wait_if_paused() {
+                                return false;
+                            }
                             acc ^= unsafe { std::ptr::read_volatile(&slice[p]) };
                             p += 4096;
                         }
@@ -9318,6 +7053,36 @@ impl Qwen4BareMetalEngine {
                 })
             });
 
+        let mut keepalive_mmaps: Vec<Arc<ReadOnlyMmap>> = Vec::new();
+        let mut push_uniq_mmap = |m: &Arc<ReadOnlyMmap>| {
+            let p = Arc::as_ptr(m);
+            if !keepalive_mmaps.iter().any(|x| Arc::as_ptr(x) == p) {
+                keepalive_mmaps.push(Arc::clone(m));
+            }
+        };
+        for layer in &bw.layers {
+            if let Some(gb) = layer.routed_gguf.as_ref() {
+                push_uniq_mmap(&gb.gate.mmap);
+                push_uniq_mmap(&gb.up.mmap);
+                push_uniq_mmap(&gb.down.mmap);
+            }
+        }
+        if let Some(gb) = bw
+            .mtp_head
+            .as_ref()
+            .and_then(|m| m.gguf_routed_experts.as_ref())
+        {
+            push_uniq_mmap(&gb.gate.mmap);
+            push_uniq_mmap(&gb.up.mmap);
+            push_uniq_mmap(&gb.down.mmap);
+        }
+        if let Some(ref b) = self.hot_moe_gguf_q4_mmap {
+            push_uniq_mmap(&b.mmap);
+        }
+        if let Some(ref b) = self.hot_moe_gguf_mmap {
+            push_uniq_mmap(&b.mmap);
+        }
+
         let resident_bits = self.expert_tracker.resident_bits_arc();
         let inference_active = Arc::clone(&self.bg_prefetch_inference_active);
         let stop_flag = Arc::new(AtomicBool::new(false));
@@ -9349,6 +7114,7 @@ impl Qwen4BareMetalEngine {
         let handle = std::thread::Builder::new()
             .name("triforge-moe-prefetch-gguf".to_string())
             .spawn(move || {
+                let _keepalive = keepalive_mmaps;
                 let _ = set_current_thread_below_normal_priority();
                 let max_budget_bytes = (effective_max_gib * 1024.0 * 1024.0 * 1024.0) as usize;
                 let mut prefetched_bytes = 0usize;
@@ -9389,11 +7155,14 @@ impl Qwen4BareMetalEngine {
                         true
                     };
 
-                let touch_range = |ptr: *const u8, len: usize| {
+                let touch_range = |ptr: *const u8, len: usize| -> bool {
                     let slice = unsafe { std::slice::from_raw_parts(ptr, len) };
                     let mut acc = 0u8;
                     let mut p = 0usize;
                     while p < len {
+                        if (p & ((2 * 1024 * 1024) - 1)) == 0 && p > 0 && !wait_if_paused() {
+                            return false;
+                        }
                         acc ^= unsafe { std::ptr::read_volatile(&slice[p]) };
                         p += 4096;
                     }
@@ -9401,6 +7170,7 @@ impl Qwen4BareMetalEngine {
                         acc ^= unsafe { std::ptr::read_volatile(&slice[len - 1]) };
                     }
                     std::hint::black_box(acc);
+                    true
                 };
 
                 let warm_contiguous_run = |l_idx: usize,
@@ -9425,7 +7195,9 @@ impl Qwen4BareMetalEngine {
                         return false;
                     }
                     for &(ptr, len) in &ranges {
-                        touch_range(ptr, len);
+                        if !touch_range(ptr, len) {
+                            return false;
+                        }
                     }
                     for e in e_start..e_start + e_len {
                         ExpertWorkingSetTracker::mark_warm_atomic(&resident_bits, l_idx, e);
@@ -9537,33 +7309,37 @@ impl Qwen4BareMetalEngine {
                     }
                 }
 
-                // Tier 0.5 Waves 2+: remaining hot GGUF slots
+                // Tier 0.5 Waves 2+: remaining hot GGUF slots in balanced 32-slot waves across all 40 layers
+                let all_layers_fully_covered = hot_gguf_range_info
+                    .as_ref()
+                    .map(|v| {
+                        v.len() == layer_infos.len()
+                            && v.iter()
+                                .zip(layer_infos.iter())
+                                .all(|((_, _, ids), li)| ids.len() >= li.num_experts)
+                    })
+                    .unwrap_or(false);
                 if !aborted {
                     let max_hot_k = hot_gguf_range_info
                         .as_ref()
                         .and_then(|v| v.iter().map(|(_, _, ids)| ids.len()).max())
                         .unwrap_or(0);
-                    if max_hot_k > 32 {
+                    let mut s_base = 32usize;
+                    while s_base < max_hot_k && !aborted {
+                        let s_end = (s_base + 32).min(max_hot_k);
                         aborted = !warm_hot_gguf_wave(
-                            32,
-                            max_hot_k.min(64),
+                            s_base,
+                            s_end,
                             &mut prefetched_bytes,
                             &mut bytes_since_mem_check,
                         );
-                    }
-                    if !aborted && max_hot_k > 64 {
-                        aborted = !warm_hot_gguf_wave(
-                            64,
-                            max_hot_k,
-                            &mut prefetched_bytes,
-                            &mut bytes_since_mem_check,
-                        );
+                        s_base = s_end;
                     }
                 }
 
-                // Tier 1: Zipf-ranked hot experts from moe_hot_experts_v1.bin (hot-bank experts are
-                // already marked warm and skipped, so raw Shard pages are never double-faulted).
-                if !aborted {
+                // Tier 1: Zipf-ranked hot experts from moe_hot_experts_v1.bin (skip completely when
+                // the contiguous hot bank already covers 100% of experts across every layer).
+                if !aborted && !all_layers_fully_covered {
                     if let Some(ref counts) = hot_counts {
                         let mut ranked: Vec<(usize, usize, u32)> = Vec::with_capacity(4096);
                         for (l_idx, layer_c) in counts.iter().enumerate() {
@@ -9630,7 +7406,7 @@ impl Qwen4BareMetalEngine {
                 // Tier 2: Layer-interleaved contiguous 16-expert waves across all layers (bounded by the memory budget)
                 let max_experts = layer_infos.iter().map(|li| li.num_experts).max().unwrap_or(0);
                 let mut e_base = 0usize;
-                while e_base < max_experts && !aborted {
+                while e_base < max_experts && !aborted && !all_layers_fully_covered {
                     for l_idx in 0..layer_infos.len() {
                         let e_end = (e_base + 16).min(layer_infos[l_idx].num_experts);
                         let mut e = e_base;
@@ -9849,7 +7625,11 @@ impl Qwen4BareMetalEngine {
         let mut span_moe_ms = 0.0f64;
         let mut span_ple_ms = 0.0f64;
         let batch = span_tokens.len();
-        assert!(batch > 0 && batch <= MAX_SPAN_BATCH);
+        if batch == 0 || batch > MAX_SPAN_BATCH {
+            return Err(format!(
+                "forward_span_bound batch={batch} 超出合法区间 1..={MAX_SPAN_BATCH}"
+            ));
+        }
         self.arena.ensure_batch_capacity(batch);
 
         let h_dim_cfg = self.cfg.text_config.hidden_size;
@@ -11534,7 +9314,11 @@ impl Qwen4BareMetalEngine {
                     if self.arena.expert_buckets[exp_id].is_empty() || !cold_flags[exp_id] {
                         continue;
                     }
-                    if hot_q4_ref.and_then(|b| b.slice_expert(l_idx, exp_id)).is_some() {
+                    if let Some((ptr, len)) = hot_q4_ref.and_then(|b| b.slot_raw_range(l_idx, exp_id)) {
+                        if n_cold < cold_ranges.len() {
+                            cold_ranges[n_cold] = (ptr, len);
+                            n_cold += 1;
+                        }
                         continue;
                     }
                     if let Some((ptr, len)) = hot_gguf_ref.and_then(|b| b.slot_raw_range(l_idx, exp_id)) {
@@ -12953,7 +10737,8 @@ impl Qwen4BareMetalEngine {
                                 self.pool.parallel_for_workers(|_w, _nw| {
                                     let out_base = out_addr as *mut f32;
                                     let shared_gu_base = shared_gu_addr as *mut f32;
-                                    let mut tile_buf = [0.0f32; 4 * 256];
+                                    // Sized for tiled_small_batch upper bound (batch <= 9, tile_rows <= 256).
+                                    let mut tile_buf = [0.0f32; 9 * 256];
                                     loop {
                                         let task_idx = next_gu.fetch_add(1, Ordering::Relaxed);
                                         if task_idx >= total_gu_tasks {
@@ -13102,7 +10887,10 @@ impl Qwen4BareMetalEngine {
                                     }
                                 });
 
-                                let mut shared_qx_inter = [QuantActBlock64::default(); 4 * 8];
+                                let s_inter_blks_max = shared_q4_pair
+                                    .map(|(_, s_dn)| s_dn.cols / 64)
+                                    .unwrap_or(0);
+                                let mut shared_qx_inter = vec![QuantActBlock64::default(); batch * s_inter_blks_max];
                                 let mut s_inter_blks = 0usize;
                                 if let Some((s_gu, s_dn)) = shared_q4_pair {
                                     let s_inter = s_dn.cols;
@@ -13164,7 +10952,8 @@ impl Qwen4BareMetalEngine {
                                 self.pool.parallel_for_workers(|_w, _nw| {
                                     let out_base = out_addr as *mut f32;
                                     let moe_accum_base = moe_accum_addr as *mut f32;
-                                    let mut dn_tile_buf = [0.0f32; 4 * 512];
+                                    // Sized for tiled_small_batch upper bound (batch <= 9, tile_rows <= 512).
+                                    let mut dn_tile_buf = [0.0f32; 9 * 512];
                                     loop {
                                         let task_idx = next_dn.fetch_add(1, Ordering::Relaxed);
                                         if task_idx >= total_dn_tasks {
@@ -16177,6 +13966,13 @@ impl Qwen4BareMetalEngine {
                 continue;
             }
             if let Some((ptr, len)) = self
+                .hot_moe_gguf_q4_mmap
+                .as_ref()
+                .and_then(|b| b.slot_raw_range(l_idx, exp_id))
+            {
+                evict_working_set_range(ptr, len);
+                freed += len;
+            } else if let Some((ptr, len)) = self
                 .hot_moe_gguf_mmap
                 .as_ref()
                 .and_then(|b| b.slot_raw_range(l_idx, exp_id))
@@ -16317,13 +14113,12 @@ impl Qwen4BareMetalEngine {
         }
     }
 
-    /// Prefills `prompt_ids` (with `RadixPrefixCache` reuse) into `slot`, swaps engine state
-    /// into `slot` with zero cloning, and returns the sampled first token.
-    pub fn prefill_into_slot(
+    /// Initializes `slot` from `RadixPrefixCache` for chunked prefill, returning the initial `cursor`.
+    pub fn begin_chunked_prefill_slot(
         &mut self,
         slot: &mut SequenceSlotState,
         prompt_ids: &[u32],
-    ) -> Result<u32, String> {
+    ) -> Result<usize, String> {
         if prompt_ids.is_empty() {
             return Err("prompt_ids 不能为空".into());
         }
@@ -16331,128 +14126,176 @@ impl Qwen4BareMetalEngine {
             .store(true, Ordering::Release);
         let _pause_guard = InferencePauseGuard(Arc::clone(&self.bg_prefetch_inference_active));
 
-        let vocab = self.cfg.text_config.vocab_size;
-        self.reset_sequence_state();
-        let default_trim = if self.hot_moe_gguf_q4_mmap.is_some() || self.hot_moe_gguf_mmap.is_some() { 1.0 } else { 0.65 };
+        let default_trim =
+            if self.hot_moe_gguf_q4_mmap.is_some() || self.hot_moe_gguf_mmap.is_some() {
+                1.0
+            } else {
+                0.65
+            };
         self.maybe_trim_cold_working_set(resolve_trim_avail_gib(default_trim));
+
+        for g in &mut slot.gdn_states {
+            g.reset();
+        }
+        slot.ple_conv_state.fill(0.0);
+        for q in &mut slot.qsa_caches {
+            q.reset();
+        }
 
         let mut cursor = 0usize;
         if let Some((matched_len, snap)) = self.prefix_cache.find_longest_match(prompt_ids) {
-            if self.precision.gdn_state_precision == GdnStatePrecision::Fp32 {
-                for (g, (s, cs)) in self
-                    .gdn_states
-                    .iter_mut()
-                    .zip(snap.gdn_f32_snapshots.iter().zip(snap.gdn_conv_snapshots.iter()))
-                {
-                    g.restore_f32(s);
-                    if cs.len() == g.conv_state.len() {
-                        g.conv_state.copy_from_slice(cs);
+            let valid_qsa = snap.qsa_kv_snapshots.len() == slot.qsa_caches.len()
+                && snap
+                    .qsa_kv_snapshots
+                    .iter()
+                    .all(|q| q.seq_len() == matched_len);
+            if valid_qsa {
+                if self.precision.gdn_state_precision == GdnStatePrecision::Fp32 {
+                    for (g, (s, cs)) in slot
+                        .gdn_states
+                        .iter_mut()
+                        .zip(snap.gdn_f32_snapshots.iter().zip(snap.gdn_conv_snapshots.iter()))
+                    {
+                        g.restore_f32(s);
+                        if cs.len() == g.conv_state.len() {
+                            g.conv_state.copy_from_slice(cs);
+                        }
+                    }
+                } else {
+                    for (g, (s, cs)) in slot
+                        .gdn_states
+                        .iter_mut()
+                        .zip(snap.gdn_fp16_snapshots.iter().zip(snap.gdn_conv_snapshots.iter()))
+                    {
+                        g.restore(s);
+                        if cs.len() == g.conv_state.len() {
+                            g.conv_state.copy_from_slice(cs);
+                        }
                     }
                 }
-            } else {
-                for (g, (s, cs)) in self
-                    .gdn_states
-                    .iter_mut()
-                    .zip(snap.gdn_fp16_snapshots.iter().zip(snap.gdn_conv_snapshots.iter()))
-                {
-                    g.restore(s);
-                    if cs.len() == g.conv_state.len() {
-                        g.conv_state.copy_from_slice(cs);
-                    }
+                if snap.ple_conv_snapshot.len() == slot.ple_conv_state.len() {
+                    slot.ple_conv_state.copy_from_slice(&snap.ple_conv_snapshot);
                 }
+                slot.qsa_caches = snap.qsa_kv_snapshots.clone();
+                cursor = matched_len;
             }
-            if snap.ple_conv_snapshot.len() == self.ple_conv_state.len() {
-                self.ple_conv_state.copy_from_slice(&snap.ple_conv_snapshot);
-            }
-            self.qsa_caches = snap.qsa_kv_snapshots.clone();
-            cursor = matched_len;
         }
-        let prefix_saved = cursor;
-
         slot.history.clear();
         slot.history.extend_from_slice(&prompt_ids[..cursor]);
-        let mut logits_buf = vec![0.0f32; vocab];
-        let final_aligned_pos = ((prompt_ids.len().saturating_sub(1)) / 16) * 16;
-
-        let t_prefill = Instant::now();
-        while cursor < prompt_ids.len() {
-            let mut span_end = (cursor + MAX_SPAN_BATCH).min(prompt_ids.len());
-            if cursor < final_aligned_pos && span_end > final_aligned_pos {
-                span_end = final_aligned_pos;
-            }
-            let is_last_span = span_end == prompt_ids.len();
-            let span = &prompt_ids[cursor..span_end];
-            slot.history.extend_from_slice(span);
-
-            self.forward_span_bound_internal(
-                span,
-                cursor,
-                &slot.history,
-                false,
-                if is_last_span {
-                    &mut logits_buf[..vocab]
-                } else {
-                    &mut []
-                },
-                false,
-                None,
-                None,
-                None,
-                None,
-                None,
-            )?;
-
-            if span_end >= 16
-                && span_end % 16 == 0
-                && span_end < prompt_ids.len()
-                && span_end == final_aligned_pos
-            {
-                let allow_snap = query_memory_telemetry()
-                    .map(|m| (m.available_ram_bytes as f64) / (1024.0 * 1024.0 * 1024.0) >= 1.25)
-                    .unwrap_or(false);
-                if allow_snap {
-                    let (gdn_fp16_snapshots, gdn_f32_snapshots) =
-                        if self.precision.gdn_state_precision == GdnStatePrecision::Fp32 {
-                            (
-                                Vec::new(),
-                                self.gdn_states.iter().map(|g| g.snapshot_f32()).collect(),
-                            )
-                        } else {
-                            (
-                                self.gdn_states.iter().map(|g| g.snapshot()).collect(),
-                                Vec::new(),
-                            )
-                        };
-                    let snap = PrefixSnapshot {
-                        prefix_tokens: prompt_ids[..span_end].to_vec(),
-                        gdn_fp16_snapshots,
-                        gdn_f32_snapshots,
-                        gdn_conv_snapshots: self
-                            .gdn_states
-                            .iter()
-                            .map(|g| g.conv_state.clone())
-                            .collect(),
-                        ple_conv_snapshot: self.ple_conv_state.clone(),
-                        qsa_kv_snapshots: self.qsa_caches.clone(),
-                        mtp_qsa_snapshot: None,
-                        mtp_last_hc_snapshot: Vec::new(),
-                        dflash2_kv_snapshot: None,
-                    };
-                    self.prefix_cache.insert_snapshot(snap);
-                }
-            }
-            cursor = span_end;
-        }
-        slot.prefill_ms = t_prefill.elapsed().as_secs_f64() * 1000.0;
         slot.prompt_tokens = prompt_ids.len();
-        slot.prefix_saved = prefix_saved;
+        slot.prefix_saved = cursor;
+        slot.prefill_ms = 0.0;
+        Ok(cursor)
+    }
 
-        let first_tok =
-            self.sample_next_token(&logits_buf[..vocab], slot.sampling, &mut slot.rng_state);
+    /// Advances `slot` by at most `max_chunk_tokens` of `prompt_ids[cursor..]`.
+    /// When `new_cursor == prompt_ids.len()`, samples and records `first_tok` and returns `Some(first_tok)`.
+    pub fn step_chunked_prefill_slot(
+        &mut self,
+        slot: &mut SequenceSlotState,
+        prompt_ids: &[u32],
+        cursor: usize,
+        max_chunk_tokens: usize,
+    ) -> Result<(usize, Option<u32>), String> {
+        if cursor >= prompt_ids.len() {
+            return Err("chunked prefill cursor >= prompt_ids.len()".into());
+        }
+        self.bg_prefetch_inference_active
+            .store(true, Ordering::Release);
+        let _pause_guard = InferencePauseGuard(Arc::clone(&self.bg_prefetch_inference_active));
+
+        let vocab = self.cfg.text_config.vocab_size;
+        let step_cap = max_chunk_tokens.clamp(16, MAX_SPAN_BATCH);
+        let final_aligned_pos = ((prompt_ids.len().saturating_sub(1)) / 16) * 16;
+        let mut span_end = (cursor + step_cap).min(prompt_ids.len());
+        if cursor < final_aligned_pos && span_end > final_aligned_pos {
+            span_end = final_aligned_pos;
+        }
+        let is_last_span = span_end == prompt_ids.len();
+        let span = &prompt_ids[cursor..span_end];
+        slot.history.extend_from_slice(span);
+        let mut logits_buf = if is_last_span {
+            vec![0.0f32; vocab]
+        } else {
+            Vec::new()
+        };
+
+        let t0 = Instant::now();
         std::mem::swap(&mut self.gdn_states, &mut slot.gdn_states);
         std::mem::swap(&mut self.ple_conv_state, &mut slot.ple_conv_state);
         std::mem::swap(&mut self.qsa_caches, &mut slot.qsa_caches);
 
+        let fwd_res = self.forward_span_bound_internal(
+            span,
+            cursor,
+            &slot.history,
+            false,
+            if is_last_span {
+                &mut logits_buf[..vocab]
+            } else {
+                &mut []
+            },
+            false,
+            None,
+            None,
+            None,
+            None,
+            None,
+        );
+
+        if fwd_res.is_ok()
+            && span_end >= 16
+            && span_end % 16 == 0
+            && span_end < prompt_ids.len()
+            && span_end == final_aligned_pos
+        {
+            let allow_snap = query_memory_telemetry()
+                .map(|m| (m.available_ram_bytes as f64) / (1024.0 * 1024.0 * 1024.0) >= 1.25)
+                .unwrap_or(false);
+            if allow_snap {
+                let (gdn_fp16_snapshots, gdn_f32_snapshots) =
+                    if self.precision.gdn_state_precision == GdnStatePrecision::Fp32 {
+                        (
+                            Vec::new(),
+                            self.gdn_states.iter().map(|g| g.snapshot_f32()).collect(),
+                        )
+                    } else {
+                        (
+                            self.gdn_states.iter().map(|g| g.snapshot()).collect(),
+                            Vec::new(),
+                        )
+                    };
+                let snap = PrefixSnapshot {
+                    prefix_tokens: prompt_ids[..span_end].to_vec(),
+                    gdn_fp16_snapshots,
+                    gdn_f32_snapshots,
+                    gdn_conv_snapshots: self
+                        .gdn_states
+                        .iter()
+                        .map(|g| g.conv_state.clone())
+                        .collect(),
+                    ple_conv_snapshot: self.ple_conv_state.clone(),
+                    qsa_kv_snapshots: self.qsa_caches.clone(),
+                    mtp_qsa_snapshot: None,
+                    mtp_last_hc_snapshot: Vec::new(),
+                    dflash2_kv_snapshot: None,
+                };
+                self.prefix_cache.insert_snapshot(snap);
+            }
+        }
+
+        std::mem::swap(&mut self.gdn_states, &mut slot.gdn_states);
+        std::mem::swap(&mut self.ple_conv_state, &mut slot.ple_conv_state);
+        std::mem::swap(&mut self.qsa_caches, &mut slot.qsa_caches);
+        fwd_res?;
+
+        slot.prefill_ms += t0.elapsed().as_secs_f64() * 1000.0;
+        if !is_last_span {
+            return Ok((span_end, None));
+        }
+
+        let first_tok =
+            self.sample_next_token(&logits_buf[..vocab], slot.sampling, &mut slot.rng_state);
         if is_qwen4_stop_token(first_tok) || slot.max_new_tokens == 0 {
             slot.finished = true;
         } else {
@@ -16466,7 +14309,66 @@ impl Qwen4BareMetalEngine {
                 slot.finished = true;
             }
         }
-        Ok(first_tok)
+        Ok((span_end, Some(first_tok)))
+    }
+
+    /// Advances `slot`'s KV/GDN/PLE states across `n_injected` forced tokens (e.g. `</think>\n`
+    /// appended after a freshly sampled token) so `slot.qsa_caches[i].seq_len() == slot.history.len() - 1`
+    /// remains strictly invariant before the next `step_multi_slot_decode`.
+    pub fn advance_slot_forced_tokens(
+        &mut self,
+        slot: &mut SequenceSlotState,
+        n_injected: usize,
+    ) -> Result<(), String> {
+        if n_injected == 0 || slot.history.len() < n_injected + 1 {
+            return Ok(());
+        }
+        self.bg_prefetch_inference_active
+            .store(true, Ordering::Release);
+        let _pause_guard = InferencePauseGuard(Arc::clone(&self.bg_prefetch_inference_active));
+
+        let base_pos = slot.history.len() - 1 - n_injected;
+        let end_pos = base_pos + n_injected;
+        std::mem::swap(&mut self.gdn_states, &mut slot.gdn_states);
+        std::mem::swap(&mut self.ple_conv_state, &mut slot.ple_conv_state);
+        std::mem::swap(&mut self.qsa_caches, &mut slot.qsa_caches);
+
+        let res = self.forward_span_bound_internal(
+            &slot.history[base_pos..end_pos],
+            base_pos,
+            &slot.history[..end_pos],
+            false,
+            &mut [],
+            false,
+            None,
+            None,
+            None,
+            None,
+            None,
+        );
+
+        std::mem::swap(&mut self.gdn_states, &mut slot.gdn_states);
+        std::mem::swap(&mut self.ple_conv_state, &mut slot.ple_conv_state);
+        std::mem::swap(&mut self.qsa_caches, &mut slot.qsa_caches);
+        res
+    }
+
+    /// Prefills `prompt_ids` (with `RadixPrefixCache` reuse) into `slot`, swaps engine state
+    /// into `slot` with zero cloning, and returns the sampled first token.
+    pub fn prefill_into_slot(
+        &mut self,
+        slot: &mut SequenceSlotState,
+        prompt_ids: &[u32],
+    ) -> Result<u32, String> {
+        let mut cursor = self.begin_chunked_prefill_slot(slot, prompt_ids)?;
+        loop {
+            let (next_cursor, first_opt) =
+                self.step_chunked_prefill_slot(slot, prompt_ids, cursor, MAX_SPAN_BATCH)?;
+            cursor = next_cursor;
+            if let Some(first_tok) = first_opt {
+                return Ok(first_tok);
+            }
+        }
     }
 
     /// Executes ONE batched decode step across `slots.len()` independent concurrent requests,
@@ -16776,11 +14678,12 @@ impl Qwen4BareMetalEngine {
         let (mtp_max_k, mtp_adaptive, mtp_margin_k2, mtp_margin_k3, mtp_margin_k4) =
             resolve_mtp_adaptive_config();
         let df2_info: Option<(Vec<usize>, usize, usize)> = self.dflash2.as_ref().and_then(|d| {
-            let has_q4_lm = matches!(
-                self.bound.as_ref().and_then(|b| b.lm_head.as_ref()),
-                Some(DenseWeight::Q4(_))
-            );
-            if has_q4_lm {
+            let has_supported_lm = match self.bound.as_ref().and_then(|b| b.lm_head.as_ref()) {
+                Some(w) if w.is_q4() => true,
+                Some(DenseWeight::Gguf(m)) if m.ggml_type == GgmlType::Q8_0 => true,
+                _ => false,
+            };
+            if has_supported_lm {
                 Some((
                     d.cfg.target_layer_ids.clone(),
                     d.concat_dim(),
@@ -16813,45 +14716,54 @@ impl Qwen4BareMetalEngine {
         let mut prev_prefill_hc: Option<Vec<f32>> = None;
         let mut restored_df2_kv: Option<crate::dflash2::DFlash2KvSnapshot> = None;
         if let Some((matched_len, snap)) = self.prefix_cache.find_longest_match(prompt_ids) {
-            if self.precision.gdn_state_precision == GdnStatePrecision::Fp32 {
-                for (g, (s, cs)) in self
-                    .gdn_states
-                    .iter_mut()
-                    .zip(snap.gdn_f32_snapshots.iter().zip(snap.gdn_conv_snapshots.iter()))
-                {
-                    g.restore_f32(s);
-                    if cs.len() == g.conv_state.len() {
-                        g.conv_state.copy_from_slice(cs);
+            let valid_qsa = snap.qsa_kv_snapshots.len() == self.qsa_caches.len()
+                && snap
+                    .qsa_kv_snapshots
+                    .iter()
+                    .all(|q| q.seq_len() == matched_len);
+            if valid_qsa {
+                if self.precision.gdn_state_precision == GdnStatePrecision::Fp32 {
+                    for (g, (s, cs)) in self
+                        .gdn_states
+                        .iter_mut()
+                        .zip(snap.gdn_f32_snapshots.iter().zip(snap.gdn_conv_snapshots.iter()))
+                    {
+                        g.restore_f32(s);
+                        if cs.len() == g.conv_state.len() {
+                            g.conv_state.copy_from_slice(cs);
+                        }
+                    }
+                } else {
+                    for (g, (s, cs)) in self
+                        .gdn_states
+                        .iter_mut()
+                        .zip(snap.gdn_fp16_snapshots.iter().zip(snap.gdn_conv_snapshots.iter()))
+                    {
+                        g.restore(s);
+                        if cs.len() == g.conv_state.len() {
+                            g.conv_state.copy_from_slice(cs);
+                        }
                     }
                 }
-            } else {
-                for (g, (s, cs)) in self
-                    .gdn_states
-                    .iter_mut()
-                    .zip(snap.gdn_fp16_snapshots.iter().zip(snap.gdn_conv_snapshots.iter()))
-                {
-                    g.restore(s);
-                    if cs.len() == g.conv_state.len() {
-                        g.conv_state.copy_from_slice(cs);
+                if snap.ple_conv_snapshot.len() == self.ple_conv_state.len() {
+                    self.ple_conv_state.copy_from_slice(&snap.ple_conv_snapshot);
+                }
+                self.qsa_caches = snap.qsa_kv_snapshots.clone();
+                if let Some(ref mtp_snap) = snap.mtp_qsa_snapshot {
+                    if mtp_snap.seq_len() + 1 == matched_len {
+                        self.mtp_qsa_cache = mtp_snap.clone();
+                        if snap.mtp_last_hc_snapshot.len() == hc_width {
+                            prev_prefill_hc = Some(snap.mtp_last_hc_snapshot.clone());
+                        }
                     }
                 }
-            }
-            if snap.ple_conv_snapshot.len() == self.ple_conv_state.len() {
-                self.ple_conv_state.copy_from_slice(&snap.ple_conv_snapshot);
-            }
-            self.qsa_caches = snap.qsa_kv_snapshots.clone();
-            if let Some(ref mtp_snap) = snap.mtp_qsa_snapshot {
-                self.mtp_qsa_cache = mtp_snap.clone();
-                if snap.mtp_last_hc_snapshot.len() == hc_width {
-                    prev_prefill_hc = Some(snap.mtp_last_hc_snapshot.clone());
+                if let Some(ref df2_snap) = snap.dflash2_kv_snapshot {
+                    if df2_snap.seq_len == matched_len {
+                        restored_df2_kv = Some(df2_snap.clone());
+                    }
                 }
+                cursor = matched_len;
             }
-            if let Some(ref df2_snap) = snap.dflash2_kv_snapshot {
-                if df2_snap.seq_len == matched_len {
-                    restored_df2_kv = Some(df2_snap.clone());
-                }
-            }
-            cursor = matched_len;
         }
         let prefix_saved = cursor;
         if cursor > 0 {
@@ -16875,7 +14787,7 @@ impl Qwen4BareMetalEngine {
             .unwrap_or(0.28);
         let df2_debug = std::env::var("TRIFORGE_DFLASH2_DEBUG").ok().as_deref() == Some("1")
             || std::env::var("TRIFORGE_PROFILE_PREFILL").ok().as_deref() == Some("1");
-        if use_dflash2 && cursor == 0 {
+        if use_dflash2 && restored_df2_kv.is_none() {
             if let Some(df2) = self.dflash2.as_mut() {
                 df2.reset();
             }
@@ -17086,7 +14998,18 @@ impl Qwen4BareMetalEngine {
         let mut decode_prof = DecodePhaseAccum::default();
         let trim_step = 256usize;
         let mut next_trim_at = trim_step;
-        let mut rng = 0x517C_C1B7_2722_0A95u64;
+        static STREAM_RNG_SEQ: std::sync::atomic::AtomicU64 =
+            std::sync::atomic::AtomicU64::new(1);
+        let mut rng = if sampling.temperature <= 1e-5 {
+            0x517C_C1B7_2722_0A95u64
+        } else {
+            let nanos = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos() as u64)
+                .unwrap_or(0);
+            let seq = STREAM_RNG_SEQ.fetch_add(1, Ordering::Relaxed);
+            (0x517C_C1B7_2722_0A95u64 ^ nanos.rotate_left(17) ^ seq.wrapping_mul(0x9E37_79B9_7F4A_7C15)).max(1)
+        };
         let mut generated = Vec::with_capacity(max_new_tokens);
         let mut total_accepted_drafts = 0usize;
 
@@ -17301,6 +15224,7 @@ impl Qwen4BareMetalEngine {
                             let want_hc = use_mtp_draft && mtp_synced;
                             span_hc_buf.clear();
                             fused_sampled_buf.clear();
+                            df2_cap.clear();
                             if use_fused_q4_lm {
                                 self.forward_span_bound_internal(
                                     &force_span,
@@ -17324,7 +15248,13 @@ impl Qwen4BareMetalEngine {
                                     }),
                                     Some(&mut decode_prof),
                                     None,
-                                    None,
+                                    if use_dflash2 {
+                                        df2_info
+                                            .as_ref()
+                                            .map(|(ids, _, _)| (ids.as_slice(), &mut df2_cap))
+                                    } else {
+                                        None
+                                    },
                                 )?;
                             } else {
                                 self.forward_span_bound_internal(
@@ -17342,8 +15272,25 @@ impl Qwen4BareMetalEngine {
                                     None,
                                     Some(&mut decode_prof),
                                     None,
-                                    None,
+                                    if use_dflash2 {
+                                        df2_info
+                                            .as_ref()
+                                            .map(|(ids, _, _)| (ids.as_slice(), &mut df2_cap))
+                                    } else {
+                                        None
+                                    },
                                 )?;
+                            }
+                            if use_dflash2 && !df2_cap.is_empty() {
+                                if let Some(df2) = self.dflash2.as_mut() {
+                                    df2.ingest_target_hidden_with_rocm(
+                                        &df2_cap,
+                                        base_pos,
+                                        force_span.len(),
+                                        &self.pool,
+                                        self.rocm.as_ref(),
+                                    );
+                                }
                             }
                             if !on_tokens(inject) {
                                 break;
@@ -18312,7 +16259,7 @@ impl Qwen4BareMetalEngine {
 
         let decode_ms = t_decode.elapsed().as_secs_f64() * 1000.0;
         let p_toks = prompt_ids.len();
-        let g_toks = generated.len().max(1);
+        let g_toks = generated.len();
         if df2_debug && df2_turns > 0 {
             eprintln!(
                 "[DFLASH2] pt={} ct={} turns={} prop={} acc={} avg_acc={:.2} df2_ms={:.1} d_tps={:.2}",
@@ -18731,6 +16678,7 @@ fn compute_radix_model_fingerprint(
     gguf: Option<&MultiShardGguf>,
     bw: Option<&BoundModelWeights>,
     hot_moe: Option<&HotMoeNf4BankMmap>,
+    has_gguf_q4_hot: bool,
     precision: EnginePrecisionConfig,
 ) -> u64 {
     let mut h = 0xcbf2_9ce4_8422_2325u64;
@@ -18748,6 +16696,7 @@ fn compute_radix_model_fingerprint(
     let hot_bits = hot_moe.map(|m| if m.is_q3 { 3u64 } else { 4u64 }).unwrap_or(0u64);
     mix(hot_bits);
     mix(hot_moe.map(|m| m.hot_k as u64).unwrap_or(0u64));
+    mix(u64::from(has_gguf_q4_hot));
     if let (Some(st), Some(bw)) = (st, bw) {
         mix(1);
         if let Some(emb) = st.tensor_bytes(&bw.embed_tokens_key) {

@@ -273,10 +273,10 @@ impl Int4QsaKvCache {
         let cr = compress_ratio.max(1);
         let (k_packed_i4, k_scales32, v_packed_i4, v_scales32, k_bf16, v_bf16) = match precision {
             QsaKvPrecision::Int4 => (
-                Vec::with_capacity(4096 * 256),
-                Vec::with_capacity(4096 * 16),
-                Vec::with_capacity(4096 * 256),
-                Vec::with_capacity(4096 * 16),
+                Vec::with_capacity(256 * 256),
+                Vec::with_capacity(256 * 16),
+                Vec::with_capacity(256 * 256),
+                Vec::with_capacity(256 * 16),
                 Vec::new(),
                 Vec::new(),
             ),
@@ -285,8 +285,8 @@ impl Int4QsaKvCache {
                 Vec::new(),
                 Vec::new(),
                 Vec::new(),
-                Vec::with_capacity(1024 * 512),
-                Vec::with_capacity(1024 * 512),
+                Vec::with_capacity(256 * 512),
+                Vec::with_capacity(256 * 512),
             ),
         };
         Self {
@@ -297,8 +297,8 @@ impl Int4QsaKvCache {
             v_scales32,
             k_bf16,
             v_bf16,
-            raw_indexer_k: Vec::with_capacity(4096 * 128),
-            block_summaries: Vec::with_capacity(1024 * 128),
+            raw_indexer_k: Vec::with_capacity(128 * 128),
+            block_summaries: Vec::with_capacity(64 * 128),
             compress_ratio: cr,
             block_budget: (token_budget / cr).max(1),
         }
@@ -328,6 +328,7 @@ impl Int4QsaKvCache {
         if keep_tokens >= cur {
             return;
         }
+        let base_tok = cur.saturating_sub(self.raw_indexer_k.len() / 128);
         match self.precision {
             QsaKvPrecision::Int4 => {
                 self.k_packed_i4.truncate(keep_tokens * 256);
@@ -340,7 +341,11 @@ impl Int4QsaKvCache {
                 self.v_bf16.truncate(keep_tokens * 512);
             }
         }
-        self.raw_indexer_k.truncate(keep_tokens * 128);
+        if keep_tokens <= base_tok {
+            self.raw_indexer_k.clear();
+        } else {
+            self.raw_indexer_k.truncate((keep_tokens - base_tok) * 128);
+        }
         let keep_complete_blks = keep_tokens / self.compress_ratio;
         self.block_summaries.truncate(keep_complete_blks * 128);
     }
@@ -475,6 +480,26 @@ impl Int4QsaKvCache {
         let seq_len = self.seq_len();
         if seq_len % self.compress_ratio == 0 {
             self.push_block_summary(seq_len - self.compress_ratio, k_layernorm, rms_eps, rotary_dim);
+            self.maybe_compact_raw_indexer_k();
+        }
+    }
+
+    #[inline]
+    fn maybe_compact_raw_indexer_k(&mut self) {
+        // Retain at least 64 completed-block tokens so mid-block speculative rollback (`truncate` /
+        // `commit_alt_slot0` up to 64 tokens) always finds raw vectors, while bounding long-context
+        // `raw_indexer_k` at <= 64 KiB/layer instead of 65.5 MiB/layer @ 128K.
+        let buffered_toks = self.raw_indexer_k.len() / 128;
+        if buffered_toks <= 128 {
+            return;
+        }
+        let seq = self.seq_len();
+        let complete_toks = (seq / self.compress_ratio) * self.compress_ratio;
+        let retain_from = complete_toks.saturating_sub(64);
+        let cur_base = seq.saturating_sub(buffered_toks);
+        if retain_from > cur_base {
+            let drop_elems = (retain_from - cur_base) * 128;
+            self.raw_indexer_k.drain(..drop_elems);
         }
     }
 
@@ -486,9 +511,11 @@ impl Int4QsaKvCache {
         rms_eps: f32,
         rotary_dim: usize,
     ) {
+        let base_tok = self.seq_len().saturating_sub(self.raw_indexer_k.len() / 128);
+        let rel_start = group_start.saturating_sub(base_tok);
         let mut mean_k = [0.0f32; 128];
         let inv_cr = 1.0f32 / (self.compress_ratio as f32);
-        for t in group_start..group_start + self.compress_ratio {
+        for t in rel_start..rel_start + self.compress_ratio {
             let src = &self.raw_indexer_k[t * 128..(t + 1) * 128];
             for d in 0..128 {
                 mean_k[d] += src[d];
@@ -619,6 +646,7 @@ impl Int4QsaKvCache {
             for blk in old_blks..new_blks {
                 self.push_block_summary(blk * self.compress_ratio, k_layernorm, rms_eps, rotary_dim);
             }
+            self.maybe_compact_raw_indexer_k();
         }
     }
 
@@ -855,7 +883,13 @@ impl Int4QsaKvCache {
                 self.v_bf16.copy_within(src_tok * 512..(src_tok + 1) * 512, dst_tok * 512);
             }
         }
-        self.raw_indexer_k.copy_within(src_tok * 128..(src_tok + 1) * 128, dst_tok * 128);
+        let base_tok = self.seq_len().saturating_sub(self.raw_indexer_k.len() / 128);
+        if dst_tok >= base_tok {
+            let rel_src = src_tok - base_tok;
+            let rel_dst = dst_tok - base_tok;
+            self.raw_indexer_k
+                .copy_within(rel_src * 128..(rel_src + 1) * 128, rel_dst * 128);
+        }
         let new_len = prev_seq_len + 2;
         self.truncate(new_len);
         let cr = self.compress_ratio;
@@ -926,8 +960,10 @@ impl Int4QsaKvCache {
         let num_threads = pool.num_threads().max(1);
 
         // Speculative verify / small batch (`B < 16`): parallelize over `(qi, kvh)` instead of
-        // clamping `t_chunk >= 4` (which starved 9/10 cores at B=2..9).
-        if batch < 16 && num_threads >= 4 {
+        // clamping `t_chunk >= 4` (which starved 9/10 cores at B=2..9). Also mandatory whenever
+        // `alt_slot0_idx` is active so low-thread machines (`threads < 4`) never enter the
+        // non-branching 4-query union prefill loop below.
+        if (batch < 16 && num_threads >= 4) || alt_slot0_idx.is_some() {
             let total_pairs = batch * 2;
             pool.parallel_for_dynamic(total_pairs, 1, |p_start, p_end| {
                 let mut kv_buf = [0.0f32; 256];
@@ -1613,22 +1649,36 @@ impl Int4QsaKvCache {
             out_blocks[..budget].sort_unstable();
             (budget, tail_start)
         } else {
-            let mut scored = vec![(0usize, 0.0f32); num_complete];
-            score_indexer_blocks(
-                &self.block_summaries[..num_complete * 128],
-                indexer_q,
-                multi_head,
-                inv_sqrt_d,
-                use_avx512,
-                &mut scored,
-            );
-            scored.select_nth_unstable_by(budget, |a, b| {
-                b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal)
-            });
-            for i in 0..budget {
-                out_blocks[i] = scored[i].0;
+            thread_local! {
+                static TLS_INDEXER_SCORES: std::cell::RefCell<Vec<(usize, f32)>> =
+                    const { std::cell::RefCell::new(Vec::new()) };
             }
-            out_blocks[..budget].sort_unstable();
+            TLS_INDEXER_SCORES.with(|cell| {
+                let mut scored = cell.borrow_mut();
+                if scored.len() < num_complete {
+                    scored.resize(num_complete, (0usize, 0.0f32));
+                }
+                let slice = &mut scored[..num_complete];
+                score_indexer_blocks(
+                    &self.block_summaries[..num_complete * 128],
+                    indexer_q,
+                    multi_head,
+                    inv_sqrt_d,
+                    use_avx512,
+                    slice,
+                );
+                slice.select_nth_unstable_by(budget, |a, b| {
+                    b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal)
+                });
+                for i in 0..budget {
+                    out_blocks[i] = slice[i].0;
+                }
+                out_blocks[..budget].sort_unstable();
+                if scored.capacity() > 131_072 && num_complete <= 16_384 {
+                    scored.truncate(16_384);
+                    scored.shrink_to_fit();
+                }
+            });
             (budget, tail_start)
         }
     }
@@ -2445,17 +2495,66 @@ pub struct PrefixSnapshot {
     pub dflash2_kv_snapshot: Option<crate::dflash2::DFlash2KvSnapshot>,
 }
 
+impl PrefixSnapshot {
+    pub fn estimated_resident_bytes(&self) -> usize {
+        let mut total = self.prefix_tokens.len() * 4
+            + self.ple_conv_snapshot.len() * 4
+            + self.mtp_last_hc_snapshot.len() * 4;
+        for v in &self.gdn_fp16_snapshots {
+            total = total.saturating_add(v.len() * 2);
+        }
+        for v in &self.gdn_f32_snapshots {
+            total = total.saturating_add(v.len() * 4);
+        }
+        for v in &self.gdn_conv_snapshots {
+            total = total.saturating_add(v.len() * 4);
+        }
+        for q in &self.qsa_kv_snapshots {
+            total = total.saturating_add(q.resident_bytes());
+        }
+        if let Some(ref mq) = self.mtp_qsa_snapshot {
+            total = total.saturating_add(mq.resident_bytes());
+        }
+        if let Some(ref df) = self.dflash2_kv_snapshot {
+            total = total.saturating_add(df.resident_bytes());
+        }
+        total.max(64)
+    }
+}
+
+pub(crate) fn unique_temp_path(path: &Path) -> PathBuf {
+    static TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let pid = std::process::id();
+    let fname = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("cache.bin");
+    path.with_file_name(format!("{fname}.{pid}.{seq}.tmp"))
+}
+
 const RADIX_ALIGN: usize = 16;
 const RADIX_DISK_MAGIC_V1: &[u8; 8] = b"TFRDX001";
 const RADIX_DISK_MAGIC: &[u8; 8] = b"TFRDX002";
 const RADIX_MIN_DISK_LEN: usize = 128;
 const RADIX_DEFAULT_MAX_DISK_FILES: usize = 16;
+const RADIX_DEFAULT_MAX_RAM_BYTES: usize = 1536 * 1024 * 1024;
+
+fn resolve_default_radix_max_bytes() -> usize {
+    std::env::var("TRIFORGE_RADIX_MEM_MB")
+        .ok()
+        .and_then(|s| s.trim().parse::<usize>().ok())
+        .map(|mb| mb.clamp(64, 16_384) * 1024 * 1024)
+        .unwrap_or(RADIX_DEFAULT_MAX_RAM_BYTES)
+}
 
 pub struct RadixPrefixCache {
     entries: HashMap<u64, PrefixSnapshot>,
     last_used: HashMap<u64, u64>,
     access_tick: u64,
     max_entries: usize,
+    max_bytes: usize,
+    current_bytes: usize,
     disk_dir: Option<PathBuf>,
     fingerprint: u64,
     max_disk_files: usize,
@@ -2511,6 +2610,8 @@ impl RadixPrefixCache {
             last_used: HashMap::new(),
             access_tick: 0,
             max_entries: max_entries.max(2),
+            max_bytes: resolve_default_radix_max_bytes(),
+            current_bytes: 0,
             disk_dir,
             fingerprint,
             max_disk_files: RADIX_DEFAULT_MAX_DISK_FILES,
@@ -2525,6 +2626,21 @@ impl RadixPrefixCache {
     pub fn with_max_disk_files(mut self, max_files: usize) -> Self {
         self.max_disk_files = max_files.max(1);
         self
+    }
+
+    pub fn with_max_bytes(mut self, max_bytes: usize) -> Self {
+        self.max_bytes = max_bytes.max(1024);
+        self
+    }
+
+    pub fn resident_ram_bytes(&self) -> usize {
+        self.current_bytes
+    }
+
+    pub fn clear_ram(&mut self) {
+        self.entries.clear();
+        self.last_used.clear();
+        self.current_bytes = 0;
     }
 
     pub fn hash_prefix(tokens: &[u32]) -> u64 {
@@ -2577,18 +2693,66 @@ impl RadixPrefixCache {
         None
     }
 
+    fn merge_existing_auxiliary(&self, key: u64, mut snap: PrefixSnapshot) -> PrefixSnapshot {
+        if let Some(prev) = self.entries.get(&key) {
+            if prev.prefix_tokens == snap.prefix_tokens {
+                if snap.mtp_qsa_snapshot.is_none() && prev.mtp_qsa_snapshot.is_some() {
+                    snap.mtp_qsa_snapshot = prev.mtp_qsa_snapshot.clone();
+                    if snap.mtp_last_hc_snapshot.is_empty() {
+                        snap.mtp_last_hc_snapshot = prev.mtp_last_hc_snapshot.clone();
+                    }
+                }
+                if snap.dflash2_kv_snapshot.is_none() && prev.dflash2_kv_snapshot.is_some() {
+                    snap.dflash2_kv_snapshot = prev.dflash2_kv_snapshot.clone();
+                }
+            }
+        }
+        snap
+    }
+
+    fn evict_one_lru(&mut self) -> bool {
+        let victim = self
+            .last_used
+            .iter()
+            .min_by_key(|&(_, tick)| *tick)
+            .map(|(&k, _)| k)
+            .or_else(|| self.entries.keys().next().copied());
+        if let Some(k) = victim {
+            if let Some(old) = self.entries.remove(&k) {
+                self.current_bytes = self
+                    .current_bytes
+                    .saturating_sub(old.estimated_resident_bytes());
+            }
+            self.last_used.remove(&k);
+            true
+        } else {
+            false
+        }
+    }
+
     fn insert_ram_only(&mut self, key: u64, snap: PrefixSnapshot) {
-        if !self.entries.contains_key(&key) && self.entries.len() >= self.max_entries {
-            if let Some((&lru_key, _)) = self.last_used.iter().min_by_key(|&(_, tick)| *tick) {
-                self.entries.remove(&lru_key);
-                self.last_used.remove(&lru_key);
-            } else if let Some(&first_k) = self.entries.keys().next() {
-                self.entries.remove(&first_k);
-                self.last_used.remove(&first_k);
+        let snap = self.merge_existing_auxiliary(key, snap);
+        if let Some(old) = self.entries.remove(&key) {
+            self.current_bytes = self
+                .current_bytes
+                .saturating_sub(old.estimated_resident_bytes());
+            self.last_used.remove(&key);
+        }
+        let new_bytes = snap.estimated_resident_bytes();
+        if new_bytes > self.max_bytes {
+            return;
+        }
+        while (self.entries.len() >= self.max_entries
+            || self.current_bytes.saturating_add(new_bytes) > self.max_bytes)
+            && !self.entries.is_empty()
+        {
+            if !self.evict_one_lru() {
+                break;
             }
         }
         self.access_tick += 1;
         self.last_used.insert(key, self.access_tick);
+        self.current_bytes = self.current_bytes.saturating_add(new_bytes);
         self.entries.insert(key, snap);
     }
 
@@ -2597,6 +2761,7 @@ impl RadixPrefixCache {
             return;
         }
         let key = Self::hash_prefix(&snap.prefix_tokens);
+        let snap = self.merge_existing_auxiliary(key, snap);
         if let Some(ref dir) = self.disk_dir {
             if snap.prefix_tokens.len() >= RADIX_MIN_DISK_LEN {
                 let path = dir.join(format!("radix_{:016x}_{key:016x}.bin", self.fingerprint));
@@ -2622,54 +2787,92 @@ impl RadixPrefixCache {
     }
 }
 
-fn write_u32_vec(buf: &mut Vec<u8>, v: &[u32]) {
-    buf.extend_from_slice(&(v.len() as u32).to_le_bytes());
-    for &x in v {
-        buf.extend_from_slice(&x.to_le_bytes());
+struct FnvHashingWriter<W: std::io::Write> {
+    inner: W,
+    hash: u64,
+}
+
+impl<W: std::io::Write> FnvHashingWriter<W> {
+    fn new(inner: W) -> Self {
+        Self {
+            inner,
+            hash: 0xcbf2_9ce4_8422_2325,
+        }
+    }
+
+    fn finish_with_footer(mut self) -> std::io::Result<()> {
+        let crc = self.hash.to_le_bytes();
+        self.inner.write_all(&crc)?;
+        self.inner.flush()
     }
 }
 
-fn write_u16_vec(buf: &mut Vec<u8>, v: &[u16]) {
-    buf.extend_from_slice(&(v.len() as u32).to_le_bytes());
-    for &x in v {
-        buf.extend_from_slice(&x.to_le_bytes());
+impl<W: std::io::Write> std::io::Write for FnvHashingWriter<W> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        let n = self.inner.write(buf)?;
+        for &b in &buf[..n] {
+            self.hash ^= b as u64;
+            self.hash = self.hash.wrapping_mul(0x0100_0000_01b3);
+        }
+        Ok(n)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.inner.flush()
     }
 }
 
-fn write_f32_vec(buf: &mut Vec<u8>, v: &[f32]) {
-    buf.extend_from_slice(&(v.len() as u32).to_le_bytes());
+fn stream_u32_vec<W: std::io::Write>(w: &mut W, v: &[u32]) -> std::io::Result<()> {
+    w.write_all(&(v.len() as u32).to_le_bytes())?;
     for &x in v {
-        buf.extend_from_slice(&x.to_le_bytes());
+        w.write_all(&x.to_le_bytes())?;
     }
+    Ok(())
 }
 
-fn write_u8_vec(buf: &mut Vec<u8>, v: &[u8]) {
-    buf.extend_from_slice(&(v.len() as u32).to_le_bytes());
-    buf.extend_from_slice(v);
+fn stream_u16_vec<W: std::io::Write>(w: &mut W, v: &[u16]) -> std::io::Result<()> {
+    w.write_all(&(v.len() as u32).to_le_bytes())?;
+    for &x in v {
+        w.write_all(&x.to_le_bytes())?;
+    }
+    Ok(())
 }
 
-fn write_qsa_cache_v2(buf: &mut Vec<u8>, c: &Int4QsaKvCache) {
+fn stream_f32_vec<W: std::io::Write>(w: &mut W, v: &[f32]) -> std::io::Result<()> {
+    w.write_all(&(v.len() as u32).to_le_bytes())?;
+    for &x in v {
+        w.write_all(&x.to_le_bytes())?;
+    }
+    Ok(())
+}
+
+fn stream_u8_vec<W: std::io::Write>(w: &mut W, v: &[u8]) -> std::io::Result<()> {
+    w.write_all(&(v.len() as u32).to_le_bytes())?;
+    w.write_all(v)
+}
+
+fn stream_qsa_cache_v2<W: std::io::Write>(w: &mut W, c: &Int4QsaKvCache) -> std::io::Result<()> {
     let tag = match c.precision {
         QsaKvPrecision::Int4 => 0u8,
         QsaKvPrecision::Bf16 => 1u8,
     };
-    buf.push(tag);
-    buf.extend_from_slice(&(c.compress_ratio as u32).to_le_bytes());
-    buf.extend_from_slice(&(c.block_budget as u32).to_le_bytes());
+    w.write_all(&[tag])?;
+    w.write_all(&(c.compress_ratio as u32).to_le_bytes())?;
+    w.write_all(&(c.block_budget as u32).to_le_bytes())?;
     match c.precision {
         QsaKvPrecision::Int4 => {
-            write_u8_vec(buf, &c.k_packed_i4);
-            write_f32_vec(buf, &c.k_scales32);
-            write_u8_vec(buf, &c.v_packed_i4);
-            write_f32_vec(buf, &c.v_scales32);
+            stream_u8_vec(w, &c.k_packed_i4)?;
+            stream_f32_vec(w, &c.k_scales32)?;
+            stream_u8_vec(w, &c.v_packed_i4)?;
+            stream_f32_vec(w, &c.v_scales32)?;
         }
         QsaKvPrecision::Bf16 => {
-            write_u16_vec(buf, &c.k_bf16);
-            write_u16_vec(buf, &c.v_bf16);
+            stream_u16_vec(w, &c.k_bf16)?;
+            stream_u16_vec(w, &c.v_bf16)?;
         }
     }
-    write_f32_vec(buf, &c.raw_indexer_k);
-    write_f32_vec(buf, &c.block_summaries);
+    stream_f32_vec(w, &c.raw_indexer_k)?;
+    stream_f32_vec(w, &c.block_summaries)
 }
 
 fn read_u32(bytes: &[u8], off: &mut usize) -> Option<u32> {
@@ -2733,6 +2936,50 @@ fn read_f32_vec(bytes: &[u8], off: &mut usize) -> Option<Vec<f32>> {
     Some(out)
 }
 
+fn validate_qsa_cache_invariants(q: &Int4QsaKvCache) -> bool {
+    if q.compress_ratio == 0 || q.block_budget == 0 {
+        return false;
+    }
+    let seq = match q.precision {
+        QsaKvPrecision::Int4 => {
+            if q.k_scales32.len() % 16 != 0 {
+                return false;
+            }
+            let s = q.k_scales32.len() / 16;
+            if q.v_scales32.len() != s * 16
+                || q.k_packed_i4.len() != s * 256
+                || q.v_packed_i4.len() != s * 256
+                || !q.k_bf16.is_empty()
+                || !q.v_bf16.is_empty()
+            {
+                return false;
+            }
+            s
+        }
+        QsaKvPrecision::Bf16 => {
+            if q.k_bf16.len() % 512 != 0 {
+                return false;
+            }
+            let s = q.k_bf16.len() / 512;
+            if q.v_bf16.len() != s * 512
+                || !q.k_packed_i4.is_empty()
+                || !q.v_packed_i4.is_empty()
+                || !q.k_scales32.is_empty()
+                || !q.v_scales32.is_empty()
+            {
+                return false;
+            }
+            s
+        }
+    };
+    let complete_blocks = seq / q.compress_ratio;
+    let rem_tokens = seq % q.compress_ratio;
+    let raw_toks = q.raw_indexer_k.len() / 128;
+    let valid_raw_len =
+        q.raw_indexer_k.len() % 128 == 0 && raw_toks >= rem_tokens && raw_toks <= seq;
+    valid_raw_len && q.block_summaries.len() == complete_blocks * 128
+}
+
 fn read_qsa_cache_v1(bytes: &[u8], off: &mut usize) -> Option<Int4QsaKvCache> {
     let compress_ratio = read_u32(bytes, off)? as usize;
     let block_budget = read_u32(bytes, off)? as usize;
@@ -2742,7 +2989,7 @@ fn read_qsa_cache_v1(bytes: &[u8], off: &mut usize) -> Option<Int4QsaKvCache> {
     let v_scales32 = read_f32_vec(bytes, off)?;
     let raw_indexer_k = read_f32_vec(bytes, off)?;
     let block_summaries = read_f32_vec(bytes, off)?;
-    Some(Int4QsaKvCache {
+    let q = Int4QsaKvCache {
         precision: QsaKvPrecision::Int4,
         k_packed_i4,
         k_scales32,
@@ -2754,7 +3001,8 @@ fn read_qsa_cache_v1(bytes: &[u8], off: &mut usize) -> Option<Int4QsaKvCache> {
         block_summaries,
         compress_ratio,
         block_budget,
-    })
+    };
+    validate_qsa_cache_invariants(&q).then_some(q)
 }
 
 fn read_qsa_cache_v2(bytes: &[u8], off: &mut usize) -> Option<Int4QsaKvCache> {
@@ -2787,7 +3035,7 @@ fn read_qsa_cache_v2(bytes: &[u8], off: &mut usize) -> Option<Int4QsaKvCache> {
     };
     let raw_indexer_k = read_f32_vec(bytes, off)?;
     let block_summaries = read_f32_vec(bytes, off)?;
-    Some(Int4QsaKvCache {
+    let q = Int4QsaKvCache {
         precision,
         k_packed_i4,
         k_scales32,
@@ -2799,7 +3047,8 @@ fn read_qsa_cache_v2(bytes: &[u8], off: &mut usize) -> Option<Int4QsaKvCache> {
         block_summaries,
         compress_ratio,
         block_budget,
-    })
+    };
+    validate_qsa_cache_invariants(&q).then_some(q)
 }
 
 fn save_prefix_snapshot_disk(
@@ -2808,59 +3057,69 @@ fn save_prefix_snapshot_disk(
     key: u64,
     snap: &PrefixSnapshot,
 ) -> std::io::Result<()> {
+    use std::io::Write;
     if let Some(parent) = path.parent() {
         if !parent.as_os_str().is_empty() {
             std::fs::create_dir_all(parent)?;
         }
     }
-    let mut buf = Vec::with_capacity(64 * 1024);
-    buf.extend_from_slice(RADIX_DISK_MAGIC);
-    buf.extend_from_slice(&fingerprint.to_le_bytes());
-    buf.extend_from_slice(&key.to_le_bytes());
-    write_u32_vec(&mut buf, &snap.prefix_tokens);
-    let gdn_is_f32 = !snap.gdn_f32_snapshots.is_empty();
-    buf.push(u8::from(gdn_is_f32));
-    if gdn_is_f32 {
-        buf.extend_from_slice(&(snap.gdn_f32_snapshots.len() as u32).to_le_bytes());
-        for (st, cv) in snap
-            .gdn_f32_snapshots
-            .iter()
-            .zip(snap.gdn_conv_snapshots.iter())
-        {
-            write_f32_vec(&mut buf, st);
-            write_f32_vec(&mut buf, cv);
+    let tmp_path = unique_temp_path(path);
+    let write_res = (|| -> std::io::Result<()> {
+        let file = std::fs::File::create(&tmp_path)?;
+        let buf_writer = std::io::BufWriter::with_capacity(256 * 1024, file);
+        let mut w = FnvHashingWriter::new(buf_writer);
+        w.write_all(RADIX_DISK_MAGIC)?;
+        w.write_all(&fingerprint.to_le_bytes())?;
+        w.write_all(&key.to_le_bytes())?;
+        stream_u32_vec(&mut w, &snap.prefix_tokens)?;
+        let gdn_is_f32 = !snap.gdn_f32_snapshots.is_empty();
+        w.write_all(&[u8::from(gdn_is_f32)])?;
+        if gdn_is_f32 {
+            w.write_all(&(snap.gdn_f32_snapshots.len() as u32).to_le_bytes())?;
+            for (st, cv) in snap
+                .gdn_f32_snapshots
+                .iter()
+                .zip(snap.gdn_conv_snapshots.iter())
+            {
+                stream_f32_vec(&mut w, st)?;
+                stream_f32_vec(&mut w, cv)?;
+            }
+        } else {
+            w.write_all(&(snap.gdn_fp16_snapshots.len() as u32).to_le_bytes())?;
+            for (st, cv) in snap
+                .gdn_fp16_snapshots
+                .iter()
+                .zip(snap.gdn_conv_snapshots.iter())
+            {
+                stream_u16_vec(&mut w, st)?;
+                stream_f32_vec(&mut w, cv)?;
+            }
         }
-    } else {
-        buf.extend_from_slice(&(snap.gdn_fp16_snapshots.len() as u32).to_le_bytes());
-        for (st, cv) in snap
-            .gdn_fp16_snapshots
-            .iter()
-            .zip(snap.gdn_conv_snapshots.iter())
-        {
-            write_u16_vec(&mut buf, st);
-            write_f32_vec(&mut buf, cv);
+        stream_f32_vec(&mut w, &snap.ple_conv_snapshot)?;
+        w.write_all(&(snap.qsa_kv_snapshots.len() as u32).to_le_bytes())?;
+        for q in &snap.qsa_kv_snapshots {
+            stream_qsa_cache_v2(&mut w, q)?;
         }
+        if let Some(ref mtp_q) = snap.mtp_qsa_snapshot {
+            w.write_all(&[1u8])?;
+            stream_qsa_cache_v2(&mut w, mtp_q)?;
+        } else {
+            w.write_all(&[0u8])?;
+        }
+        stream_f32_vec(&mut w, &snap.mtp_last_hc_snapshot)?;
+        w.finish_with_footer()
+    })();
+    if let Err(e) = write_res {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(e);
     }
-    write_f32_vec(&mut buf, &snap.ple_conv_snapshot);
-    buf.extend_from_slice(&(snap.qsa_kv_snapshots.len() as u32).to_le_bytes());
-    for q in &snap.qsa_kv_snapshots {
-        write_qsa_cache_v2(&mut buf, q);
-    }
-    if let Some(ref mtp_q) = snap.mtp_qsa_snapshot {
-        buf.push(1);
-        write_qsa_cache_v2(&mut buf, mtp_q);
-    } else {
-        buf.push(0);
-    }
-    write_f32_vec(&mut buf, &snap.mtp_last_hc_snapshot);
 
-    let tmp_path = path.with_extension("bin.tmp");
-    std::fs::write(&tmp_path, &buf)?;
     if std::fs::rename(&tmp_path, path).is_err() {
         let _ = std::fs::remove_file(path);
         if std::fs::rename(&tmp_path, path).is_err() {
-            std::fs::copy(&tmp_path, path)?;
+            let copy_res = std::fs::copy(&tmp_path, path);
             let _ = std::fs::remove_file(&tmp_path);
+            copy_res?;
         }
     }
     Ok(())
@@ -2872,6 +3131,12 @@ fn load_prefix_snapshot_disk(
     expected_key: u64,
     expected_tokens: &[u32],
 ) -> Option<PrefixSnapshot> {
+    const MAX_PREFIX_SNAPSHOT_BYTES: u64 = 4 * 1024 * 1024 * 1024;
+    const MAX_SNAPSHOT_LAYERS: usize = 256;
+    let meta = std::fs::metadata(path).ok()?;
+    if meta.len() < 24 || meta.len() > MAX_PREFIX_SNAPSHOT_BYTES {
+        return None;
+    }
     let bytes = std::fs::read(path).ok()?;
     if bytes.len() < 24 {
         return None;
@@ -2898,6 +3163,9 @@ fn load_prefix_snapshot_disk(
         let gdn_mode = *bytes.get(off)?;
         off += 1;
         let n_gdn = read_u32(&bytes, &mut off)? as usize;
+        if n_gdn > MAX_SNAPSHOT_LAYERS {
+            return None;
+        }
         if gdn_mode == 1 {
             gdn_f32_snapshots.reserve(n_gdn);
             gdn_conv_snapshots.reserve(n_gdn);
@@ -2917,6 +3185,9 @@ fn load_prefix_snapshot_disk(
         }
     } else {
         let n_gdn = read_u32(&bytes, &mut off)? as usize;
+        if n_gdn > MAX_SNAPSHOT_LAYERS {
+            return None;
+        }
         gdn_fp16_snapshots.reserve(n_gdn);
         gdn_conv_snapshots.reserve(n_gdn);
         for _ in 0..n_gdn {
@@ -2926,6 +3197,9 @@ fn load_prefix_snapshot_disk(
     }
     let ple_conv_snapshot = read_f32_vec(&bytes, &mut off)?;
     let n_qsa = read_u32(&bytes, &mut off)? as usize;
+    if n_qsa > MAX_SNAPSHOT_LAYERS {
+        return None;
+    }
     let mut qsa_kv_snapshots = Vec::with_capacity(n_qsa);
     for _ in 0..n_qsa {
         let q = if is_v2 {
@@ -2933,20 +3207,41 @@ fn load_prefix_snapshot_disk(
         } else {
             read_qsa_cache_v1(&bytes, &mut off)?
         };
+        if q.seq_len() > expected_tokens.len() {
+            return None;
+        }
         qsa_kv_snapshots.push(q);
     }
     let has_mtp = *bytes.get(off)?;
     off += 1;
     let mtp_qsa_snapshot = if has_mtp != 0 {
-        Some(if is_v2 {
+        let mq = if is_v2 {
             read_qsa_cache_v2(&bytes, &mut off)?
         } else {
             read_qsa_cache_v1(&bytes, &mut off)?
-        })
+        };
+        if mq.seq_len() > expected_tokens.len() {
+            return None;
+        }
+        Some(mq)
     } else {
         None
     };
     let mtp_last_hc_snapshot = read_f32_vec(&bytes, &mut off)?;
+    // Accept either exact EOF (legacy TFRDX002) or an 8-byte trailing FNV1a64 integrity footer.
+    if off + 8 == bytes.len() {
+        let expected_crc = u64::from_le_bytes(bytes[off..off + 8].try_into().ok()?);
+        let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+        for &b in &bytes[..off] {
+            h ^= b as u64;
+            h = h.wrapping_mul(0x0100_0000_01b3);
+        }
+        if h != expected_crc {
+            return None;
+        }
+    } else if off != bytes.len() {
+        return None;
+    }
     Some(PrefixSnapshot {
         prefix_tokens,
         gdn_fp16_snapshots,
@@ -3159,7 +3454,7 @@ impl ExpertWorkingSetTracker {
             }
         }
 
-        let tmp_path = path.with_extension("bin.tmp");
+        let tmp_path = unique_temp_path(path);
         std::fs::write(&tmp_path, &buf)?;
         if std::fs::rename(&tmp_path, path).is_err() {
             let _ = std::fs::remove_file(path);
@@ -3611,6 +3906,23 @@ mod tests {
             snap.mtp_qsa_snapshot.as_ref().unwrap().precision,
             QsaKvPrecision::Bf16
         );
+
+        // Corrupted snapshot invariants (compress_ratio == 0 or trailing garbage) must return None
+        let bad_q = Int4QsaKvCache {
+            precision: QsaKvPrecision::Int4,
+            k_packed_i4: vec![0; 256],
+            k_scales32: vec![1.0; 16],
+            v_packed_i4: vec![0; 256],
+            v_scales32: vec![1.0; 16],
+            k_bf16: Vec::new(),
+            v_bf16: Vec::new(),
+            raw_indexer_k: vec![0.0; 128],
+            block_summaries: Vec::new(),
+            compress_ratio: 0,
+            block_budget: 128,
+        };
+        assert!(!validate_qsa_cache_invariants(&bad_q));
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -4057,5 +4369,162 @@ mod tests {
                 assert_eq!(c_tree.block_summaries, c_ref.block_summaries);
             }
         }
+    }
+
+    #[test]
+    fn test_p3_alt_slot0_batch8_and_low_threads_parity() {
+        let kn: Vec<f32> = (0..128).map(|i| 0.1 + (i % 5) as f32 * 0.05).collect();
+        for n_threads in [1usize, 2usize, 4usize] {
+            let pool = Zen5SpinPool::new(n_threads, false);
+            let prev_len = 6usize;
+            let batch = 8usize;
+            let alt_idx = 7usize;
+            let total_tree = prev_len + batch;
+            let k_all: Vec<f32> = (0..total_tree * 512)
+                .map(|i| (((i * 19 + 3) % 97) as f32 - 48.0) * 0.02)
+                .collect();
+            let v_all: Vec<f32> = (0..total_tree * 512)
+                .map(|i| (((i * 23 + 7) % 89) as f32 - 44.0) * 0.02)
+                .collect();
+            let ik_all: Vec<f32> = (0..total_tree * 128)
+                .map(|i| (((i * 13 + 5) % 79) as f32 - 39.0) * 0.03)
+                .collect();
+            let q_tree: Vec<f32> = (0..batch * 4096)
+                .map(|i| (((i * 29 + 11) % 101) as f32 - 50.0) * 0.015)
+                .collect();
+            let iq_tree: Vec<f32> = (0..batch * 512)
+                .map(|i| (((i * 17 + 1) % 73) as f32 - 36.0) * 0.02)
+                .collect();
+
+            let mut c_tree = Int4QsaKvCache::new_with_precision(4, 2048, QsaKvPrecision::Bf16);
+            c_tree.append_kv_batch_exact(&k_all, &v_all, &ik_all, Some(&kn), 1e-6, 64, &pool);
+            let mut out_tree = vec![0.0f32; batch * 4096];
+            c_tree.attend_span_causal_with_alt(
+                prev_len,
+                &q_tree,
+                &iq_tree,
+                512,
+                None,
+                Some(alt_idx),
+                &mut out_tree,
+                &pool,
+            );
+            c_tree.commit_alt_slot0(prev_len, alt_idx, Some(&kn), 1e-6, 64);
+
+            let mut k_ref = Vec::with_capacity((prev_len + 2) * 512);
+            let mut v_ref = Vec::with_capacity((prev_len + 2) * 512);
+            let mut ik_ref = Vec::with_capacity((prev_len + 2) * 128);
+            k_ref.extend_from_slice(&k_all[..(prev_len + 1) * 512]);
+            k_ref.extend_from_slice(&k_all[(prev_len + alt_idx) * 512..(prev_len + alt_idx + 1) * 512]);
+            v_ref.extend_from_slice(&v_all[..(prev_len + 1) * 512]);
+            v_ref.extend_from_slice(&v_all[(prev_len + alt_idx) * 512..(prev_len + alt_idx + 1) * 512]);
+            ik_ref.extend_from_slice(&ik_all[..(prev_len + 1) * 128]);
+            ik_ref.extend_from_slice(&ik_all[(prev_len + alt_idx) * 128..(prev_len + alt_idx + 1) * 128]);
+
+            let mut q_ref = Vec::with_capacity(2 * 4096);
+            let mut iq_ref = Vec::with_capacity(2 * 512);
+            q_ref.extend_from_slice(&q_tree[..4096]);
+            q_ref.extend_from_slice(&q_tree[alt_idx * 4096..(alt_idx + 1) * 4096]);
+            iq_ref.extend_from_slice(&iq_tree[..512]);
+            iq_ref.extend_from_slice(&iq_tree[alt_idx * 512..(alt_idx + 1) * 512]);
+
+            let mut c_ref = Int4QsaKvCache::new_with_precision(4, 2048, QsaKvPrecision::Bf16);
+            c_ref.append_kv_batch_exact(&k_ref, &v_ref, &ik_ref, Some(&kn), 1e-6, 64, &pool);
+            let mut out_ref = vec![0.0f32; 2 * 4096];
+            c_ref.attend_span_causal(prev_len, &q_ref, &iq_ref, 512, None, &mut out_ref, &pool);
+
+            for i in 0..4096 {
+                assert_eq!(
+                    out_tree[alt_idx * 4096 + i].to_bits(),
+                    out_ref[4096 + i].to_bits(),
+                    "alt_slot0 mismatch at threads={n_threads}, elem={i}"
+                );
+            }
+            assert_eq!(c_tree.block_summaries, c_ref.block_summaries);
+        }
+    }
+
+    #[test]
+    fn test_raw_indexer_k_rolling_compaction_and_midblock_rollback() {
+        let kn: Vec<f32> = (0..128).map(|i| 0.05 + (i % 7) as f32 * 0.02).collect();
+        let kv_dummy = vec![0.02f32; 512];
+        let mut cache = Int4QsaKvCache::new(4, 512);
+        for t in 0..300usize {
+            let ik: Vec<f32> = (0..128).map(|d| ((t * 17 + d) % 53) as f32 * 0.03).collect();
+            cache.append_kv_token_exact(&kv_dummy, &kv_dummy, &ik, Some(&kn), 1e-6, 64);
+        }
+        assert_eq!(cache.seq_len(), 300);
+        assert!(cache.raw_indexer_k.len() <= 128 * 128);
+        assert_eq!(cache.block_summaries.len(), 75 * 128);
+        assert!(validate_qsa_cache_invariants(&cache));
+
+        // Mid-block speculative rollback (300 -> 294, leaving tokens 292..294 uncommitted in block 73)
+        let saved_summaries = cache.block_summaries.clone();
+        cache.truncate(294);
+        assert_eq!(cache.seq_len(), 294);
+        assert_eq!(cache.block_summaries.len(), 73 * 128);
+        for t in 294..300usize {
+            let ik: Vec<f32> = (0..128).map(|d| ((t * 17 + d) % 53) as f32 * 0.03).collect();
+            cache.append_kv_token_exact(&kv_dummy, &kv_dummy, &ik, Some(&kn), 1e-6, 64);
+        }
+        assert_eq!(cache.block_summaries, saved_summaries);
+    }
+
+    #[test]
+    fn test_radix_prefix_cache_byte_budget_and_non_clobbering_merge() {
+        let mut q = Int4QsaKvCache::new(4, 128);
+        for _ in 0..16 {
+            q.append_kv_token(&vec![0.2; 512], &vec![0.1; 512], &vec![0.05; 128]);
+        }
+        let mut mtp_q = Int4QsaKvCache::new(4, 128);
+        for _ in 0..15 {
+            mtp_q.append_kv_token(&vec![0.3; 512], &vec![0.1; 512], &vec![0.05; 128]);
+        }
+        let p1: Vec<u32> = (1..=16).collect();
+        let snap_full = PrefixSnapshot {
+            prefix_tokens: p1.clone(),
+            gdn_fp16_snapshots: vec![vec![0x3c00u16; 32]],
+            gdn_f32_snapshots: Vec::new(),
+            gdn_conv_snapshots: vec![vec![0.5; 16]],
+            ple_conv_snapshot: vec![1.0; 16],
+            qsa_kv_snapshots: vec![q.clone()],
+            mtp_qsa_snapshot: Some(mtp_q),
+            mtp_last_hc_snapshot: vec![0.75; 16],
+            dflash2_kv_snapshot: None,
+        };
+        let one_bytes = snap_full.estimated_resident_bytes();
+        // Budget allows only 1 snapshot in RAM even though max_entries = 8
+        let mut cache = RadixPrefixCache::new(8).with_max_bytes(one_bytes + 64);
+        cache.insert_snapshot(snap_full);
+
+        // Continuous-batching insert without MTP snapshot must NOT clobber existing MTP snapshot
+        let snap_cb_no_mtp = PrefixSnapshot {
+            prefix_tokens: p1.clone(),
+            gdn_fp16_snapshots: vec![vec![0x3c00u16; 32]],
+            gdn_f32_snapshots: Vec::new(),
+            gdn_conv_snapshots: vec![vec![0.5; 16]],
+            ple_conv_snapshot: vec![1.0; 16],
+            qsa_kv_snapshots: vec![q.clone()],
+            mtp_qsa_snapshot: None,
+            mtp_last_hc_snapshot: Vec::new(),
+            dflash2_kv_snapshot: None,
+        };
+        cache.insert_snapshot(snap_cb_no_mtp);
+        let mut query1 = p1.clone();
+        query1.push(99);
+        let (_, hit1) = cache.find_longest_match(&query1).expect("p1 hit");
+        assert!(hit1.mtp_qsa_snapshot.is_some());
+        assert_eq!(hit1.mtp_last_hc_snapshot.len(), 16);
+
+        // Inserting p2 under tight byte budget evicts p1
+        let p2: Vec<u32> = (101..=116).collect();
+        let mut snap2 = hit1.clone();
+        snap2.prefix_tokens = p2.clone();
+        cache.insert_snapshot(snap2);
+        assert!(cache.resident_ram_bytes() <= one_bytes + 64);
+        assert!(cache.find_longest_match(&query1).is_none());
+        let mut query2 = p2;
+        query2.push(99);
+        assert!(cache.find_longest_match(&query2).is_some());
     }
 }

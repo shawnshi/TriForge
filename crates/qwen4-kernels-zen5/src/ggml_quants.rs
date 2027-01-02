@@ -46,28 +46,16 @@ const KVALUES_IQ4NL_U8_64: Align64U8 = Align64U8([
 
 #[inline(always)]
 fn has_avx512_fma() -> bool {
-    #[cfg(target_arch = "x86_64")]
-    {
-        std::is_x86_feature_detected!("avx512f")
-            && std::is_x86_feature_detected!("avx512dq")
-            && std::is_x86_feature_detected!("fma")
-    }
-    #[cfg(not(target_arch = "x86_64"))]
-    {
-        false
-    }
+    crate::has_avx512_fma_dq()
 }
 
 #[inline(always)]
 fn has_avx512_vnni_vl() -> bool {
     #[cfg(target_arch = "x86_64")]
     {
-        std::is_x86_feature_detected!("avx512f")
-            && std::is_x86_feature_detected!("avx512dq")
+        crate::has_avx512_vnni_dq()
             && std::is_x86_feature_detected!("avx512bw")
             && std::is_x86_feature_detected!("avx512vl")
-            && std::is_x86_feature_detected!("avx512vnni")
-            && std::is_x86_feature_detected!("fma")
             && std::is_x86_feature_detected!("f16c")
     }
     #[cfg(not(target_arch = "x86_64"))]
@@ -483,7 +471,7 @@ pub fn dequant_row_f16_to_f32(raw_bytes: &[u8], out: &mut [f32]) {
     assert_eq!(raw_bytes.len(), out.len() * 2);
     #[cfg(target_arch = "x86_64")]
     {
-        if out.len() >= 16 && std::is_x86_feature_detected!("avx512f") {
+        if out.len() >= 16 && crate::has_avx512_dq() {
             unsafe {
                 dequant_row_f16_to_f32_avx512(raw_bytes, out);
             }
@@ -521,7 +509,7 @@ pub fn dequant_row_q8_0_to_f32(raw_bytes: &[u8], out: &mut [f32]) {
     assert_eq!(raw_bytes.len(), nblk * GGML_Q8_0_BYTES);
     #[cfg(target_arch = "x86_64")]
     {
-        if nblk > 0 && std::is_x86_feature_detected!("avx512f") {
+        if nblk > 0 && crate::has_avx512_dq() {
             unsafe {
                 dequant_row_q8_0_to_f32_avx512(raw_bytes, out, nblk);
             }
@@ -581,7 +569,7 @@ pub fn dequant_row_iq4_nl_to_f32(raw_bytes: &[u8], out: &mut [f32]) {
     #[cfg(target_arch = "x86_64")]
     {
         if nblk > 0
-            && std::is_x86_feature_detected!("avx512f")
+            && crate::has_avx512_dq()
             && std::is_x86_feature_detected!("ssse3")
         {
             unsafe {
@@ -868,7 +856,6 @@ pub fn ggml_q4_k_batched_gemm(
     let act_addr = act_batch.as_ptr() as usize;
     let act_len = act_batch.len();
     let y_addr = y_batch.as_mut_ptr() as usize;
-    let y_len = y_batch.len();
     let use_avx = has_avx512_vnni_vl();
 
     let chunk_mult = if rows <= 1024 { 4 } else { 8 };
@@ -878,15 +865,25 @@ pub fn ggml_q4_k_batched_gemm(
     pool.parallel_for_dynamic(rows, chunk_rows, move |r_start, r_end| {
         let raw = unsafe { std::slice::from_raw_parts(raw_addr as *const u8, raw_len) };
         let act = unsafe { std::slice::from_raw_parts(act_addr as *const QuantActBlockK256, act_len) };
-        let y = unsafe { std::slice::from_raw_parts_mut(y_addr as *mut f32, y_len) };
-        if use_avx {
-            #[cfg(target_arch = "x86_64")]
-            unsafe {
-                ggml_q4_k_rows_avx512_vnni(raw, r_start, r_end, rows, nblk, act, batch_size, y);
-                return;
-            }
-        }
-        ggml_q4_k_rows_scalar(raw, r_start, r_end, rows, nblk, act, batch_size, y);
+        dispatch_disjoint_strided_rows(
+            raw,
+            row_bytes,
+            rows,
+            r_start,
+            r_end,
+            batch_size,
+            y_addr,
+            |sub_raw, n_r, y_tile| {
+                if use_avx {
+                    #[cfg(target_arch = "x86_64")]
+                    unsafe {
+                        ggml_q4_k_rows_avx512_vnni(sub_raw, 0, n_r, n_r, nblk, act, batch_size, y_tile);
+                        return;
+                    }
+                }
+                ggml_q4_k_rows_scalar(sub_raw, 0, n_r, n_r, nblk, act, batch_size, y_tile);
+            },
+        );
     });
 }
 
@@ -1408,7 +1405,6 @@ pub fn ggml_q5_k_batched_gemm(
     let act_addr = act_batch.as_ptr() as usize;
     let act_len = act_batch.len();
     let y_addr = y_batch.as_mut_ptr() as usize;
-    let y_len = y_batch.len();
     let use_avx = has_avx512_vnni_vl();
 
     let chunk_mult = if rows <= 1024 { 4 } else { 8 };
@@ -1418,15 +1414,25 @@ pub fn ggml_q5_k_batched_gemm(
     pool.parallel_for_dynamic(rows, chunk_rows, move |r_start, r_end| {
         let raw = unsafe { std::slice::from_raw_parts(raw_addr as *const u8, raw_len) };
         let act = unsafe { std::slice::from_raw_parts(act_addr as *const QuantActBlockK256, act_len) };
-        let y = unsafe { std::slice::from_raw_parts_mut(y_addr as *mut f32, y_len) };
-        if use_avx {
-            #[cfg(target_arch = "x86_64")]
-            unsafe {
-                ggml_q5_k_rows_avx512_vnni(raw, r_start, r_end, rows, nblk, act, batch_size, y);
-                return;
-            }
-        }
-        ggml_q5_k_rows_scalar(raw, r_start, r_end, rows, nblk, act, batch_size, y);
+        dispatch_disjoint_strided_rows(
+            raw,
+            row_bytes,
+            rows,
+            r_start,
+            r_end,
+            batch_size,
+            y_addr,
+            |sub_raw, n_r, y_tile| {
+                if use_avx {
+                    #[cfg(target_arch = "x86_64")]
+                    unsafe {
+                        ggml_q5_k_rows_avx512_vnni(sub_raw, 0, n_r, n_r, nblk, act, batch_size, y_tile);
+                        return;
+                    }
+                }
+                ggml_q5_k_rows_scalar(sub_raw, 0, n_r, n_r, nblk, act, batch_size, y_tile);
+            },
+        );
     });
 }
 
@@ -1967,7 +1973,6 @@ pub fn ggml_q6_k_batched_gemm(
     let act_addr = act_batch.as_ptr() as usize;
     let act_len = act_batch.len();
     let y_addr = y_batch.as_mut_ptr() as usize;
-    let y_len = y_batch.len();
     let use_avx = has_avx512_vnni_vl();
 
     let chunk_mult = if rows <= 1024 { 4 } else { 8 };
@@ -1977,15 +1982,25 @@ pub fn ggml_q6_k_batched_gemm(
     pool.parallel_for_dynamic(rows, chunk_rows, move |r_start, r_end| {
         let raw = unsafe { std::slice::from_raw_parts(raw_addr as *const u8, raw_len) };
         let act = unsafe { std::slice::from_raw_parts(act_addr as *const QuantActBlockK256, act_len) };
-        let y = unsafe { std::slice::from_raw_parts_mut(y_addr as *mut f32, y_len) };
-        if use_avx {
-            #[cfg(target_arch = "x86_64")]
-            unsafe {
-                ggml_q6_k_rows_avx512_vnni(raw, r_start, r_end, rows, nblk, act, batch_size, y);
-                return;
-            }
-        }
-        ggml_q6_k_rows_scalar(raw, r_start, r_end, rows, nblk, act, batch_size, y);
+        dispatch_disjoint_strided_rows(
+            raw,
+            row_bytes,
+            rows,
+            r_start,
+            r_end,
+            batch_size,
+            y_addr,
+            |sub_raw, n_r, y_tile| {
+                if use_avx {
+                    #[cfg(target_arch = "x86_64")]
+                    unsafe {
+                        ggml_q6_k_rows_avx512_vnni(sub_raw, 0, n_r, n_r, nblk, act, batch_size, y_tile);
+                        return;
+                    }
+                }
+                ggml_q6_k_rows_scalar(sub_raw, 0, n_r, n_r, nblk, act, batch_size, y_tile);
+            },
+        );
     });
 }
 
@@ -2482,27 +2497,27 @@ pub fn ggml_q8_0_batched_gemm_st(
                 let need_ad = batch_size * n_pairs * 2;
                 let need_nb = n_groups * n_pairs * 2;
                 thread_local! {
-                    static Q8_PRE_ST: std::cell::RefCell<(
-                        Vec<std::arch::x86_64::__m512>,
-                        Vec<std::arch::x86_64::__m128>,
-                    )> = const { std::cell::RefCell::new((Vec::new(), Vec::new())) };
+                    static Q8_PRE_ST: std::cell::RefCell<(Vec<Align64Bytes>, Vec<Align16Bytes>)> =
+                        const { std::cell::RefCell::new((Vec::new(), Vec::new())) };
                 }
                 Q8_PRE_ST.with(|c| {
                     let mut bufs = c.borrow_mut();
                     let (ref mut ad_buf, ref mut nb_buf) = *bufs;
                     if ad_buf.len() < need_ad {
-                        ad_buf.resize(need_ad, std::arch::x86_64::_mm512_setzero_ps());
+                        ad_buf.resize(need_ad, Align64Bytes([0u8; 64]));
                     }
                     if nb_buf.len() < need_nb {
-                        nb_buf.resize(need_nb, std::arch::x86_64::_mm_setzero_ps());
+                        nb_buf.resize(need_nb, Align16Bytes([0u8; 16]));
                     }
-                    q8_0_prepack_act_pairs(
-                        act_batch,
-                        batch_size,
-                        nblk,
-                        &mut ad_buf[..need_ad],
-                        &mut nb_buf[..need_nb],
+                    let ad_m512 = std::slice::from_raw_parts_mut(
+                        ad_buf.as_mut_ptr() as *mut std::arch::x86_64::__m512,
+                        need_ad,
                     );
+                    let nb_m128 = std::slice::from_raw_parts_mut(
+                        nb_buf.as_mut_ptr() as *mut std::arch::x86_64::__m128,
+                        need_nb,
+                    );
+                    q8_0_prepack_act_pairs(act_batch, batch_size, nblk, ad_m512, nb_m128);
                     ggml_q8_0_rows_avx512_vnni(
                         raw_bytes,
                         0,
@@ -2512,8 +2527,9 @@ pub fn ggml_q8_0_batched_gemm_st(
                         act_batch,
                         batch_size,
                         y_batch,
-                        Some((ad_buf.as_ptr(), nb_buf.as_ptr())),
+                        Some((ad_m512.as_ptr(), nb_m128.as_ptr())),
                     );
+                    trim_q8_pre_tls(ad_buf, nb_buf);
                 });
             } else {
                 ggml_q8_0_rows_avx512_vnni(
@@ -2563,7 +2579,6 @@ pub fn ggml_q8_0_batched_gemm(
     let act_addr = act_batch.as_ptr() as usize;
     let act_len = act_batch.len();
     let y_addr = y_batch.as_mut_ptr() as usize;
-    let y_len = y_batch.len();
     let use_avx = has_avx512_vnni_vl();
 
     let weight_bytes = rows * row_bytes;
@@ -2587,57 +2602,70 @@ pub fn ggml_q8_0_batched_gemm(
             let need_ad = batch_size * n_pairs * 2;
             let need_nb = n_groups * n_pairs * 2;
             thread_local! {
-                static Q8_PRE_TOP: std::cell::RefCell<(
-                    Vec<std::arch::x86_64::__m512>,
-                    Vec<std::arch::x86_64::__m128>,
-                )> = const { std::cell::RefCell::new((Vec::new(), Vec::new())) };
+                static Q8_PRE_TOP: std::cell::RefCell<(Vec<Align64Bytes>, Vec<Align16Bytes>)> =
+                    const { std::cell::RefCell::new((Vec::new(), Vec::new())) };
             }
             Q8_PRE_TOP.with(|c| {
                 {
                     let mut bufs = c.borrow_mut();
                     let (ref mut ad_buf, ref mut nb_buf) = *bufs;
                     if ad_buf.len() < need_ad {
-                        ad_buf.resize(need_ad, unsafe { std::arch::x86_64::_mm512_setzero_ps() });
+                        ad_buf.resize(need_ad, Align64Bytes([0u8; 64]));
                     }
                     if nb_buf.len() < need_nb {
-                        nb_buf.resize(need_nb, unsafe { std::arch::x86_64::_mm_setzero_ps() });
+                        nb_buf.resize(need_nb, Align16Bytes([0u8; 16]));
                     }
                     unsafe {
-                        q8_0_prepack_act_pairs(
-                            act_batch,
-                            batch_size,
-                            nblk,
-                            &mut ad_buf[..need_ad],
-                            &mut nb_buf[..need_nb],
+                        let ad_m512 = std::slice::from_raw_parts_mut(
+                            ad_buf.as_mut_ptr() as *mut std::arch::x86_64::__m512,
+                            need_ad,
                         );
+                        let nb_m128 = std::slice::from_raw_parts_mut(
+                            nb_buf.as_mut_ptr() as *mut std::arch::x86_64::__m128,
+                            need_nb,
+                        );
+                        q8_0_prepack_act_pairs(act_batch, batch_size, nblk, ad_m512, nb_m128);
                     }
                 }
-                let pre_borrow = c.borrow();
-                let pre_ad_addr = pre_borrow.0.as_ptr() as usize;
-                let pre_nb_addr = pre_borrow.1.as_ptr() as usize;
-                pool.parallel_for_dynamic(rows, chunk_rows, move |r_start, r_end| {
-                    let raw = unsafe { std::slice::from_raw_parts(raw_addr as *const u8, raw_len) };
-                    let act = unsafe {
-                        std::slice::from_raw_parts(act_addr as *const QuantActBlockQ8_32, act_len)
-                    };
-                    let y = unsafe { std::slice::from_raw_parts_mut(y_addr as *mut f32, y_len) };
-                    unsafe {
-                        ggml_q8_0_rows_avx512_vnni(
+                {
+                    let pre_borrow = c.borrow();
+                    let pre_ad_addr = pre_borrow.0.as_ptr() as usize;
+                    let pre_nb_addr = pre_borrow.1.as_ptr() as usize;
+                    pool.parallel_for_dynamic(rows, chunk_rows, move |r_start, r_end| {
+                        let raw = unsafe { std::slice::from_raw_parts(raw_addr as *const u8, raw_len) };
+                        let act = unsafe {
+                            std::slice::from_raw_parts(act_addr as *const QuantActBlockQ8_32, act_len)
+                        };
+                        dispatch_disjoint_strided_rows(
                             raw,
+                            row_bytes,
+                            rows,
                             r_start,
                             r_end,
-                            rows,
-                            nblk,
-                            act,
                             batch_size,
-                            y,
-                            Some((
-                                pre_ad_addr as *const std::arch::x86_64::__m512,
-                                pre_nb_addr as *const std::arch::x86_64::__m128,
-                            )),
+                            y_addr,
+                            |sub_raw, n_r, y_tile| unsafe {
+                                ggml_q8_0_rows_avx512_vnni(
+                                    sub_raw,
+                                    0,
+                                    n_r,
+                                    n_r,
+                                    nblk,
+                                    act,
+                                    batch_size,
+                                    y_tile,
+                                    Some((
+                                        pre_ad_addr as *const std::arch::x86_64::__m512,
+                                        pre_nb_addr as *const std::arch::x86_64::__m128,
+                                    )),
+                                );
+                            },
                         );
-                    }
-                });
+                    });
+                }
+                let mut bufs = c.borrow_mut();
+                let (ref mut ad_buf, ref mut nb_buf) = *bufs;
+                trim_q8_pre_tls(ad_buf, nb_buf);
             });
             return;
         }
@@ -2646,15 +2674,25 @@ pub fn ggml_q8_0_batched_gemm(
     pool.parallel_for_dynamic(rows, chunk_rows, move |r_start, r_end| {
         let raw = unsafe { std::slice::from_raw_parts(raw_addr as *const u8, raw_len) };
         let act = unsafe { std::slice::from_raw_parts(act_addr as *const QuantActBlockQ8_32, act_len) };
-        let y = unsafe { std::slice::from_raw_parts_mut(y_addr as *mut f32, y_len) };
-        if use_avx {
-            #[cfg(target_arch = "x86_64")]
-            unsafe {
-                ggml_q8_0_rows_avx512_vnni(raw, r_start, r_end, rows, nblk, act, batch_size, y, None);
-                return;
-            }
-        }
-        ggml_q8_0_rows_scalar(raw, r_start, r_end, rows, nblk, act, batch_size, y);
+        dispatch_disjoint_strided_rows(
+            raw,
+            row_bytes,
+            rows,
+            r_start,
+            r_end,
+            batch_size,
+            y_addr,
+            |sub_raw, n_r, y_tile| {
+                if use_avx {
+                    #[cfg(target_arch = "x86_64")]
+                    unsafe {
+                        ggml_q8_0_rows_avx512_vnni(sub_raw, 0, n_r, n_r, nblk, act, batch_size, y_tile, None);
+                        return;
+                    }
+                }
+                ggml_q8_0_rows_scalar(sub_raw, 0, n_r, n_r, nblk, act, batch_size, y_tile);
+            },
+        );
     });
 }
 
@@ -3543,7 +3581,6 @@ pub fn ggml_iq4_nl_batched_gemm(
     let act_addr = act_batch.as_ptr() as usize;
     let act_len = act_batch.len();
     let y_addr = y_batch.as_mut_ptr() as usize;
-    let y_len = y_batch.len();
     let use_avx = has_avx512_vnni_vl();
 
     let chunk_mult = if rows <= 1024 { 4 } else { 8 };
@@ -3553,15 +3590,25 @@ pub fn ggml_iq4_nl_batched_gemm(
     pool.parallel_for_dynamic(rows, chunk_rows, move |r_start, r_end| {
         let raw = unsafe { std::slice::from_raw_parts(raw_addr as *const u8, raw_len) };
         let act = unsafe { std::slice::from_raw_parts(act_addr as *const QuantActBlockQ8_32, act_len) };
-        let y = unsafe { std::slice::from_raw_parts_mut(y_addr as *mut f32, y_len) };
-        if use_avx {
-            #[cfg(target_arch = "x86_64")]
-            unsafe {
-                ggml_iq4_nl_rows_avx512_vnni(raw, r_start, r_end, rows, nblk, act, batch_size, y);
-                return;
-            }
-        }
-        ggml_iq4_nl_rows_scalar(raw, r_start, r_end, rows, nblk, act, batch_size, y);
+        dispatch_disjoint_strided_rows(
+            raw,
+            row_bytes,
+            rows,
+            r_start,
+            r_end,
+            batch_size,
+            y_addr,
+            |sub_raw, n_r, y_tile| {
+                if use_avx {
+                    #[cfg(target_arch = "x86_64")]
+                    unsafe {
+                        ggml_iq4_nl_rows_avx512_vnni(sub_raw, 0, n_r, n_r, nblk, act, batch_size, y_tile);
+                        return;
+                    }
+                }
+                ggml_iq4_nl_rows_scalar(sub_raw, 0, n_r, n_r, nblk, act, batch_size, y_tile);
+            },
+        );
     });
 }
 
@@ -4040,9 +4087,9 @@ pub fn ggml_f32_batched_gemm(
     let x_addr = x_f32_batch.as_ptr() as usize;
     let x_len = x_f32_batch.len();
     let y_addr = y_batch.as_mut_ptr() as usize;
-    let y_len = y_batch.len();
     let num_tiles = (rows + 3) / 4;
     let use_avx = has_avx512_fma();
+    let row_bytes = cols * 4;
 
     let chunk_mult = if rows <= 1024 { 4 } else { 8 };
     let target_chunks = pool.num_threads().max(1) * chunk_mult;
@@ -4053,15 +4100,25 @@ pub fn ggml_f32_batched_gemm(
         let r_end = (t_end * 4).min(rows);
         let raw = unsafe { std::slice::from_raw_parts(raw_addr as *const u8, raw_len) };
         let x = unsafe { std::slice::from_raw_parts(x_addr as *const f32, x_len) };
-        let y = unsafe { std::slice::from_raw_parts_mut(y_addr as *mut f32, y_len) };
-        if use_avx {
-            #[cfg(target_arch = "x86_64")]
-            unsafe {
-                ggml_f32_rows_avx512(raw, r_start, r_end, rows, cols, x, batch_size, y);
-                return;
-            }
-        }
-        ggml_f32_rows_scalar(raw, r_start, r_end, rows, cols, x, batch_size, y);
+        dispatch_disjoint_strided_rows(
+            raw,
+            row_bytes,
+            rows,
+            r_start,
+            r_end,
+            batch_size,
+            y_addr,
+            |sub_raw, n_r, y_tile| {
+                if use_avx {
+                    #[cfg(target_arch = "x86_64")]
+                    unsafe {
+                        ggml_f32_rows_avx512(sub_raw, 0, n_r, n_r, cols, x, batch_size, y_tile);
+                        return;
+                    }
+                }
+                ggml_f32_rows_scalar(sub_raw, 0, n_r, n_r, cols, x, batch_size, y_tile);
+            },
+        );
     });
 }
 
@@ -4742,6 +4799,84 @@ mod tests {
     }
 }
 
+#[repr(C, align(64))]
+#[derive(Clone, Copy)]
+struct Align64Bytes([u8; 64]);
+
+#[repr(C, align(16))]
+#[derive(Clone, Copy)]
+struct Align16Bytes([u8; 16]);
+
+#[inline]
+fn trim_q8_pre_tls(ad_buf: &mut Vec<Align64Bytes>, nb_buf: &mut Vec<Align16Bytes>) {
+    const MAX_RETAINED_AD: usize = 32_768; // 2 MiB max retained per thread
+    const MAX_RETAINED_NB: usize = 16_384;
+    if ad_buf.capacity() > MAX_RETAINED_AD {
+        ad_buf.truncate(MAX_RETAINED_AD);
+        ad_buf.shrink_to_fit();
+    }
+    if nb_buf.capacity() > MAX_RETAINED_NB {
+        nb_buf.truncate(MAX_RETAINED_NB);
+        nb_buf.shrink_to_fit();
+    }
+}
+
+/// Dispatches row range `[r_start..r_end]` into disjoint output memory without ever creating
+/// overlapping `&mut [f32]` slices across worker threads (eliminates Rust/LLVM `noalias` UB).
+#[inline]
+fn dispatch_disjoint_strided_rows<F>(
+    raw: &[u8],
+    row_bytes: usize,
+    total_rows: usize,
+    r_start: usize,
+    r_end: usize,
+    batch_size: usize,
+    y_base_addr: usize,
+    mut compute_sub: F,
+) where
+    F: FnMut(&[u8], usize, &mut [f32]),
+{
+    let sub_rows = r_end.saturating_sub(r_start);
+    if sub_rows == 0 || batch_size == 0 {
+        return;
+    }
+    let y_base = y_base_addr as *mut f32;
+    if batch_size == 1 {
+        let sub_raw = &raw[r_start * row_bytes..r_end * row_bytes];
+        let disjoint_y = unsafe { std::slice::from_raw_parts_mut(y_base.add(r_start), sub_rows) };
+        compute_sub(sub_raw, sub_rows, disjoint_y);
+        return;
+    }
+    const TILE_ROWS: usize = 128;
+    std::thread_local! {
+        static STRIDED_Y_TLS: std::cell::RefCell<Vec<f32>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+    STRIDED_Y_TLS.with(|cell| {
+        let mut tls_buf = cell.borrow_mut();
+        let need = batch_size * TILE_ROWS.min(sub_rows);
+        if tls_buf.len() < need {
+            tls_buf.resize(need, 0.0f32);
+        }
+        let mut r0 = r_start;
+        while r0 < r_end {
+            let n_r = (r_end - r0).min(TILE_ROWS);
+            let sub_raw = &raw[r0 * row_bytes..(r0 + n_r) * row_bytes];
+            let tile_sl = &mut tls_buf[..batch_size * n_r];
+            compute_sub(sub_raw, n_r, tile_sl);
+            unsafe {
+                for t in 0..batch_size {
+                    std::ptr::copy_nonoverlapping(
+                        tile_sl.as_ptr().add(t * n_r),
+                        y_base.add(t * total_rows + r0),
+                        n_r,
+                    );
+                }
+            }
+            r0 += n_r;
+        }
+    });
+}
+
 // ---------------------------------------------------------------------------
 // Row-range ST entrypoints (for B=1 heterogeneous tile splitting) & Q8_0 Top-K
 // ---------------------------------------------------------------------------
@@ -4887,10 +5022,14 @@ pub fn ggml_q8_0_lm_head_topk_par_per_slot(
     assert!(raw_bytes.len() >= rows * row_bytes);
     let k = top_k.min(64).min(rows);
     let num_threads = pool.num_threads().max(1);
-    debug_assert!(act_batch.len() >= batch_size * nblk);
-    debug_assert!(scratch_worker_topk.len() >= num_threads * batch_size * k);
-    debug_assert!(out_topk.len() >= batch_size * k);
-    debug_assert!(out_counts.len() >= batch_size);
+    assert!(act_batch.len() >= batch_size * nblk);
+    assert!(scratch_worker_topk.len() >= num_threads * batch_size * k);
+    assert!(out_topk.len() >= batch_size * k);
+    assert!(out_counts.len() >= batch_size);
+    assert!(
+        per_slot_penalties.len() <= 1 || per_slot_penalties.len() >= batch_size,
+        "per_slot_penalties must be empty, len 1, or >= batch_size"
+    );
 
     const MAX_BATCH_STACK: usize = 16;
     if batch_size > MAX_BATCH_STACK {
@@ -4942,8 +5081,70 @@ pub fn ggml_q8_0_lm_head_topk_par_per_slot(
     let scratch_addr = scratch_worker_topk.as_mut_ptr() as usize;
 
     pool.ensure_caller_pinned();
+    let run_workers = |pre_top_opt: Option<(usize, usize)>| {
+        let _ = pre_top_opt;
+        pool.parallel_for_workers(|worker_idx, _nt| {
+            let raw = unsafe { std::slice::from_raw_parts(raw_addr as *const u8, raw_len) };
+            let act = unsafe {
+                std::slice::from_raw_parts(act_addr as *const QuantActBlockQ8_32, act_len)
+            };
+            let mut trackers = [LocalTopK::new(k); MAX_BATCH_STACK];
+            let mut tile_y = [0.0f32; MAX_BATCH_STACK * 64];
+            loop {
+                let r_start = cursor.fetch_add(chunk_rows, std::sync::atomic::Ordering::Relaxed);
+                if r_start >= rows {
+                    break;
+                }
+                let r_end = (r_start + chunk_rows).min(rows);
+                let mut r0 = r_start;
+                while r0 < r_end {
+                    let n_r = (r_end - r0).min(64);
+                    let sub_raw = &raw[r0 * row_bytes..(r0 + n_r) * row_bytes];
+                    let y_sl = &mut tile_y[..batch_size * n_r];
+                    if use_avx {
+                        #[cfg(target_arch = "x86_64")]
+                        unsafe {
+                            let pre_p = pre_top_opt.map(|(ad, nb)| {
+                                (
+                                    ad as *const std::arch::x86_64::__m512,
+                                    nb as *const std::arch::x86_64::__m128,
+                                )
+                            });
+                            ggml_q8_0_rows_avx512_vnni(
+                                sub_raw, 0, n_r, n_r, nblk, act, batch_size, y_sl, pre_p,
+                            );
+                        }
+                    } else {
+                        ggml_q8_0_rows_scalar(sub_raw, 0, n_r, n_r, nblk, act, batch_size, y_sl);
+                    }
+                    for t in 0..batch_size {
+                        let row_off = t * n_r;
+                        let tr = &mut trackers[t];
+                        for ri in 0..n_r {
+                            let raw_v = y_sl[row_off + ri];
+                            if tr.len < tr.k || raw_v >= tr.min_val {
+                                let gid = row_offset + r0 + ri;
+                                let v = raw_v - eval_per_slot_penalty(per_slot_penalties, gid, t);
+                                tr.push(gid, v);
+                            }
+                        }
+                    }
+                    r0 += n_r;
+                }
+            }
+            let base = (worker_idx * batch_size) * k;
+            unsafe {
+                let dst_base = (scratch_addr as *mut (usize, f32)).add(base);
+                for t in 0..batch_size {
+                    let dst = std::slice::from_raw_parts_mut(dst_base.add(t * k), k);
+                    trackers[t].write_into(dst);
+                }
+            }
+        });
+    };
+
     #[cfg(target_arch = "x86_64")]
-    let pre_top_opt: Option<(usize, usize)> = {
+    {
         let use_pre = use_avx && batch_size >= 2 && nblk % 2 == 0 && nblk >= 2;
         if use_pre {
             let n_pairs = nblk / 2;
@@ -4951,89 +5152,50 @@ pub fn ggml_q8_0_lm_head_topk_par_per_slot(
             let need_ad = batch_size * n_pairs * 2;
             let need_nb = n_groups * n_pairs * 2;
             thread_local! {
-                static Q8_PRE_TOPK: std::cell::RefCell<(
-                    Vec<std::arch::x86_64::__m512>,
-                    Vec<std::arch::x86_64::__m128>,
-                )> = const { std::cell::RefCell::new((Vec::new(), Vec::new())) };
+                static Q8_PRE_TOPK: std::cell::RefCell<(Vec<Align64Bytes>, Vec<Align16Bytes>)> =
+                    const { std::cell::RefCell::new((Vec::new(), Vec::new())) };
             }
-            Some(Q8_PRE_TOPK.with(|c| {
+            Q8_PRE_TOPK.with(|c| {
+                {
+                    let mut bufs = c.borrow_mut();
+                    let (ref mut ad_buf, ref mut nb_buf) = *bufs;
+                    if ad_buf.len() < need_ad {
+                        ad_buf.resize(need_ad, Align64Bytes([0u8; 64]));
+                    }
+                    if nb_buf.len() < need_nb {
+                        nb_buf.resize(need_nb, Align16Bytes([0u8; 16]));
+                    }
+                    unsafe {
+                        let ad_m512 = std::slice::from_raw_parts_mut(
+                            ad_buf.as_mut_ptr() as *mut std::arch::x86_64::__m512,
+                            need_ad,
+                        );
+                        let nb_m128 = std::slice::from_raw_parts_mut(
+                            nb_buf.as_mut_ptr() as *mut std::arch::x86_64::__m128,
+                            need_nb,
+                        );
+                        q8_0_prepack_act_pairs(act_batch, batch_size, nblk, ad_m512, nb_m128);
+                    }
+                }
+                {
+                    let pre_borrow = c.borrow();
+                    run_workers(Some((
+                        pre_borrow.0.as_ptr() as usize,
+                        pre_borrow.1.as_ptr() as usize,
+                    )));
+                }
                 let mut bufs = c.borrow_mut();
                 let (ref mut ad_buf, ref mut nb_buf) = *bufs;
-                if ad_buf.len() < need_ad {
-                    ad_buf.resize(need_ad, unsafe { std::arch::x86_64::_mm512_setzero_ps() });
-                }
-                if nb_buf.len() < need_nb {
-                    nb_buf.resize(need_nb, unsafe { std::arch::x86_64::_mm_setzero_ps() });
-                }
-                unsafe {
-                    q8_0_prepack_act_pairs(
-                        act_batch,
-                        batch_size,
-                        nblk,
-                        &mut ad_buf[..need_ad],
-                        &mut nb_buf[..need_nb],
-                    );
-                }
-                (ad_buf.as_ptr() as usize, nb_buf.as_ptr() as usize)
-            }))
+                trim_q8_pre_tls(ad_buf, nb_buf);
+            });
         } else {
-            None
+            run_workers(None);
         }
-    };
+    }
     #[cfg(not(target_arch = "x86_64"))]
-    let pre_top_opt: Option<(usize, usize)> = None;
-    let _ = pre_top_opt;
-
-    pool.parallel_for_workers(|worker_idx, _nt| {
-        let raw = unsafe { std::slice::from_raw_parts(raw_addr as *const u8, raw_len) };
-        let act = unsafe { std::slice::from_raw_parts(act_addr as *const QuantActBlockQ8_32, act_len) };
-        let mut trackers = [LocalTopK::new(k); MAX_BATCH_STACK];
-        let mut tile_y = [0.0f32; MAX_BATCH_STACK * 64];
-        loop {
-            let r_start = cursor.fetch_add(chunk_rows, std::sync::atomic::Ordering::Relaxed);
-            if r_start >= rows {
-                break;
-            }
-            let r_end = (r_start + chunk_rows).min(rows);
-            let mut r0 = r_start;
-            while r0 < r_end {
-                let n_r = (r_end - r0).min(64);
-                let sub_raw = &raw[r0 * row_bytes..(r0 + n_r) * row_bytes];
-                let y_sl = &mut tile_y[..batch_size * n_r];
-                if use_avx {
-                    #[cfg(target_arch = "x86_64")]
-                    unsafe {
-                        let pre_p = pre_top_opt.map(|(ad, nb)| {
-                            (
-                                ad as *const std::arch::x86_64::__m512,
-                                nb as *const std::arch::x86_64::__m128,
-                            )
-                        });
-                        ggml_q8_0_rows_avx512_vnni(sub_raw, 0, n_r, n_r, nblk, act, batch_size, y_sl, pre_p);
-                    }
-                } else {
-                    ggml_q8_0_rows_scalar(sub_raw, 0, n_r, n_r, nblk, act, batch_size, y_sl);
-                }
-                for t in 0..batch_size {
-                    let row_off = t * n_r;
-                    for ri in 0..n_r {
-                        let gid = row_offset + r0 + ri;
-                        let v = y_sl[row_off + ri] - eval_per_slot_penalty(per_slot_penalties, gid, t);
-                        trackers[t].push(gid, v);
-                    }
-                }
-                r0 += n_r;
-            }
-        }
-        let base = (worker_idx * batch_size) * k;
-        unsafe {
-            let dst_base = (scratch_addr as *mut (usize, f32)).add(base);
-            for t in 0..batch_size {
-                let dst = std::slice::from_raw_parts_mut(dst_base.add(t * k), k);
-                trackers[t].write_into(dst);
-            }
-        }
-    });
+    {
+        run_workers(None);
+    }
 
     for t in 0..batch_size {
         let mut merged = LocalTopK::new(k);

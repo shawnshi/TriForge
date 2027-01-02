@@ -72,9 +72,97 @@ pub struct CpuIsaCapabilities {
     pub avx2_fma: bool,
     pub avx512f: bool,
     pub avx512bw: bool,
+    pub avx512dq: bool,
     pub avx512vbmi: bool,
     pub avx512vnni: bool,
     pub avx512bf16: bool,
+}
+
+#[inline(always)]
+pub(crate) fn has_avx512_dq() -> bool {
+    #[cfg(target_arch = "x86_64")]
+    {
+        std::is_x86_feature_detected!("avx512f") && std::is_x86_feature_detected!("avx512dq")
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        false
+    }
+}
+
+#[inline(always)]
+pub(crate) fn has_avx512_fma_dq() -> bool {
+    #[cfg(target_arch = "x86_64")]
+    {
+        std::is_x86_feature_detected!("avx512f")
+            && std::is_x86_feature_detected!("avx512dq")
+            && std::is_x86_feature_detected!("fma")
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        false
+    }
+}
+
+#[inline(always)]
+pub(crate) fn has_avx512_bw_fma_dq() -> bool {
+    #[cfg(target_arch = "x86_64")]
+    {
+        std::is_x86_feature_detected!("avx512f")
+            && std::is_x86_feature_detected!("avx512bw")
+            && std::is_x86_feature_detected!("avx512dq")
+            && std::is_x86_feature_detected!("avx512vl")
+            && std::is_x86_feature_detected!("fma")
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        false
+    }
+}
+
+#[inline(always)]
+pub(crate) fn has_avx512_vbmi_dq() -> bool {
+    #[cfg(target_arch = "x86_64")]
+    {
+        std::is_x86_feature_detected!("avx512f")
+            && std::is_x86_feature_detected!("avx512bw")
+            && std::is_x86_feature_detected!("avx512vl")
+            && std::is_x86_feature_detected!("avx512vbmi")
+            && std::is_x86_feature_detected!("avx512dq")
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        false
+    }
+}
+
+#[inline(always)]
+pub(crate) fn has_avx512_vbmi_vnni_dq() -> bool {
+    #[cfg(target_arch = "x86_64")]
+    {
+        has_avx512_vbmi_dq()
+            && std::is_x86_feature_detected!("avx512vnni")
+            && std::is_x86_feature_detected!("fma")
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        false
+    }
+}
+
+#[inline(always)]
+pub(crate) fn has_avx512_vnni_dq() -> bool {
+    #[cfg(target_arch = "x86_64")]
+    {
+        std::is_x86_feature_detected!("avx512f")
+            && std::is_x86_feature_detected!("avx512vnni")
+            && std::is_x86_feature_detected!("avx512dq")
+            && std::is_x86_feature_detected!("fma")
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        false
+    }
 }
 
 impl CpuIsaCapabilities {
@@ -85,6 +173,7 @@ impl CpuIsaCapabilities {
                 avx2_fma: std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("fma"),
                 avx512f: std::is_x86_feature_detected!("avx512f"),
                 avx512bw: std::is_x86_feature_detected!("avx512bw"),
+                avx512dq: std::is_x86_feature_detected!("avx512dq"),
                 avx512vbmi: std::is_x86_feature_detected!("avx512vbmi"),
                 avx512vnni: std::is_x86_feature_detected!("avx512vnni"),
                 avx512bf16: std::is_x86_feature_detected!("avx512bf16"),
@@ -96,6 +185,7 @@ impl CpuIsaCapabilities {
                 avx2_fma: false,
                 avx512f: false,
                 avx512bw: false,
+                avx512dq: false,
                 avx512vbmi: false,
                 avx512vnni: false,
                 avx512bf16: false,

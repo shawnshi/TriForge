@@ -69,7 +69,11 @@ unsafe impl Sync for Aligned4KBuffer {}
 
 impl Aligned4KBuffer {
     pub fn new(size_bytes: usize) -> io::Result<Self> {
-        let aligned_len = (size_bytes.max(4096) + 4095) & !4095;
+        let padded = size_bytes
+            .max(4096)
+            .checked_add(4095)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "4K buffer size overflow"))?;
+        let aligned_len = padded & !4095;
         let layout = std::alloc::Layout::from_size_align(aligned_len, 4096)
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
         // SAFETY: aligned_len >= 4096, non-zero.
@@ -86,7 +90,42 @@ impl Aligned4KBuffer {
 
     #[inline]
     pub fn as_slice(&self) -> &[u8] {
+        if self.ptr.is_null() {
+            return &[];
+        }
         unsafe { std::slice::from_raw_parts(self.ptr, self.len) }
+    }
+
+    #[inline]
+    pub fn as_mut_slice(&mut self) -> &mut [u8] {
+        if self.ptr.is_null() {
+            return &mut [];
+        }
+        unsafe { std::slice::from_raw_parts_mut(self.ptr, self.len) }
+    }
+
+    /// Replace this buffer with a newly allocated buffer while leaking the old allocation
+    /// into the process-wide DMA quarantine if kernel NVMe IRPs did not drain within timeout.
+    pub fn quarantine_and_reallocate(&mut self) -> io::Result<()> {
+        let req_len = self.len.max(4096);
+        match Self::new(req_len) {
+            Ok(fresh) => {
+                let old = std::mem::replace(self, fresh);
+                quarantine_leaked_dma_buffer(old);
+                Ok(())
+            }
+            Err(e) => {
+                // Even under OOM, never deallocate DMA memory that kernel NVMe IRPs may still own.
+                let empty = Self {
+                    ptr: std::ptr::null_mut(),
+                    len: 0,
+                    layout: std::alloc::Layout::from_size_align(4096, 4096).unwrap(),
+                };
+                let old = std::mem::replace(self, empty);
+                quarantine_leaked_dma_buffer(old);
+                Err(e)
+            }
+        }
     }
 
     #[inline]
@@ -113,10 +152,20 @@ impl Drop for Aligned4KBuffer {
     }
 }
 
+fn quarantine_leaked_dma_buffer(buf: Aligned4KBuffer) {
+    static DMA_BUF_QUARANTINE: std::sync::Mutex<Vec<usize>> = std::sync::Mutex::new(Vec::new());
+    let addr = buf.ptr as usize;
+    std::mem::forget(buf);
+    if let Ok(mut g) = DMA_BUF_QUARANTINE.lock() {
+        g.push(addr);
+    }
+}
+
 // =============================================================================
 // Windows x86_64 原生 kernel32.dll 实现
 // =============================================================================
 #[cfg(target_os = "windows")]
+#[allow(clippy::upper_case_acronyms)]
 mod imp {
     use super::*;
     use std::os::windows::ffi::OsStrExt;
@@ -349,9 +398,9 @@ mod imp {
             let mut vt_enabled = false;
             if stdout_tty {
                 let _ = SetConsoleOutputCP(65001);
-                if (mode_out & ENABLE_VIRTUAL_TERMINAL_PROCESSING) != 0 {
-                    vt_enabled = true;
-                } else if SetConsoleMode(h_out, mode_out | ENABLE_VIRTUAL_TERMINAL_PROCESSING) != 0 {
+                if (mode_out & ENABLE_VIRTUAL_TERMINAL_PROCESSING) != 0
+                    || SetConsoleMode(h_out, mode_out | ENABLE_VIRTUAL_TERMINAL_PROCESSING) != 0
+                {
                     vt_enabled = true;
                 }
             }
@@ -608,10 +657,17 @@ mod imp {
                     return Err(io::Error::last_os_error());
                 }
                 let mut fsize: i64 = 0;
-                if GetFileSizeEx(fh, &mut fsize) == 0 || fsize <= 0 {
+                if GetFileSizeEx(fh, &mut fsize) == 0 {
                     let err = io::Error::last_os_error();
                     CloseHandle(fh);
                     return Err(err);
+                }
+                if fsize <= 0 {
+                    CloseHandle(fh);
+                    return Err(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        "cannot mmap empty file",
+                    ));
                 }
                 let mh = CreateFileMappingW(fh, ptr::null_mut(), PAGE_READONLY, 0, 0, ptr::null());
                 if mh.is_null() {
@@ -680,42 +736,85 @@ mod imp {
     unsafe impl Send for DirectNvmeIocpReader {}
     unsafe impl Sync for DirectNvmeIocpReader {}
 
-    /// 已投递到 IOCP 队列但尚未收割的异步读批次（堆固定 OVERLAPPED 块 + Drop 自动撤销排空，确保无 UAF）
-    pub struct PendingIocpBatch {
-        _overlapped: Box<[OVERLAPPED]>,
-        pending: u32,
-        iocp: HANDLE,
-        files: Vec<HANDLE>,
+    fn quarantine_leaked_overlapped(ov: Box<[OVERLAPPED]>) {
+        static OV_QUARANTINE: std::sync::Mutex<Vec<usize>> = std::sync::Mutex::new(Vec::new());
+        let raw = Box::into_raw(ov) as *mut OVERLAPPED as usize;
+        if let Ok(mut g) = OV_QUARANTINE.lock() {
+            g.push(raw);
+        }
     }
 
-    impl Drop for PendingIocpBatch {
+    unsafe fn cancel_and_drain_exact(
+        iocp: HANDLE,
+        ov_slice: &mut [OVERLAPPED],
+        slot_files: &[HANDLE],
+        submitted_slots: usize,
+        remaining: u32,
+    ) -> bool {
+        if remaining == 0 || iocp.is_null() {
+            return true;
+        }
+        let base_ptr = ov_slice.as_ptr() as usize;
+        let end_ptr = base_ptr + submitted_slots * std::mem::size_of::<OVERLAPPED>();
+        for slot in 0..submitted_slots {
+            let fh = slot_files[slot];
+            if !fh.is_null() && fh != INVALID_HANDLE_VALUE {
+                let _ = CancelIoEx(fh, &mut ov_slice[slot] as *mut OVERLAPPED);
+            }
+        }
+        let mut entry = OVERLAPPED_ENTRY {
+            lp_completion_key: 0,
+            lp_overlapped: ptr::null_mut(),
+            internal: 0,
+            dw_number_of_bytes_transferred: 0,
+        };
+        let mut drained = 0u32;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(2500);
+        while drained < remaining && std::time::Instant::now() < deadline {
+            let mut got = 0u32;
+            let ok = GetQueuedCompletionStatusEx(iocp, &mut entry, 1, &mut got, 250, 0);
+            if ok == 0 || got == 0 {
+                continue;
+            }
+            let ov_addr = entry.lp_overlapped as usize;
+            if ov_addr >= base_ptr && ov_addr < end_ptr {
+                drained += 1;
+            }
+        }
+        drained >= remaining
+    }
+
+    /// 已投递到 IOCP 队列但尚未收割的异步读批次（绑定 reader 与 DMA 目标缓冲生命周期，超时未排空则隔离防 UAF）
+    pub struct PendingIocpBatch<'a> {
+        _overlapped: Box<[OVERLAPPED]>,
+        slot_files: Vec<HANDLE>,
+        submitted_slots: usize,
+        pending: u32,
+        iocp: HANDLE,
+        scratch: Option<&'a mut Aligned4KBuffer>,
+        _reader: std::marker::PhantomData<&'a DirectNvmeIocpReader>,
+    }
+
+    impl<'a> Drop for PendingIocpBatch<'a> {
         fn drop(&mut self) {
             if self.pending > 0 && !self.iocp.is_null() {
-                unsafe {
-                    for &fh in &self.files {
-                        let _ = CancelIoEx(fh, ptr::null_mut());
-                    }
-                    let mut entry = OVERLAPPED_ENTRY {
-                        lp_completion_key: 0,
-                        lp_overlapped: ptr::null_mut(),
-                        internal: 0,
-                        dw_number_of_bytes_transferred: 0,
-                    };
-                    let mut drained = 0u32;
-                    while drained < self.pending {
-                        let mut got = 0u32;
-                        let ok = GetQueuedCompletionStatusEx(
-                            self.iocp,
-                            &mut entry,
-                            1,
-                            &mut got,
-                            2000,
-                            0,
-                        );
-                        if ok == 0 || got == 0 {
-                            break;
-                        }
-                        drained += got;
+                let fully_drained = unsafe {
+                    cancel_and_drain_exact(
+                        self.iocp,
+                        &mut self._overlapped,
+                        &self.slot_files,
+                        self.submitted_slots,
+                        self.pending,
+                    )
+                };
+                if !fully_drained {
+                    let leaked_ov = std::mem::replace(
+                        &mut self._overlapped,
+                        Vec::new().into_boxed_slice(),
+                    );
+                    quarantine_leaked_overlapped(leaked_ov);
+                    if let Some(buf) = self.scratch.take() {
+                        let _ = buf.quarantine_and_reallocate();
                     }
                 }
                 self.pending = 0;
@@ -724,10 +823,12 @@ mod imp {
     }
 
     /// 可复用的零堆分配 IOCP 散列读工作区（`overlapped` 与 `entries` 仅在扩容时分配一次，
-    /// 提交期间严禁重新分配 `overlapped`）。
+    /// 提交期间严禁重新分配 `overlapped`；若取消排空超时则自动隔离旧块并换新）。
     pub struct IocpScatterWorkspace {
         overlapped: Vec<OVERLAPPED>,
+        slot_files: Vec<HANDLE>,
         entries: Vec<OVERLAPPED_ENTRY>,
+        submitted_slots: usize,
     }
 
     unsafe impl Send for IocpScatterWorkspace {}
@@ -745,6 +846,7 @@ mod imp {
                     h_event: ptr::null_mut(),
                 })
                 .collect();
+            let slot_files = vec![ptr::null_mut(); cap];
             let entries = (0..cap)
                 .map(|_| OVERLAPPED_ENTRY {
                     lp_completion_key: 0,
@@ -755,7 +857,9 @@ mod imp {
                 .collect();
             Self {
                 overlapped,
+                slot_files,
                 entries,
+                submitted_slots: 0,
             }
         }
     }
@@ -814,31 +918,45 @@ mod imp {
         }
 
         /// 异步阶段 1：向 NVMe IOCP 并发投递全部 4K 对齐散列读并立即返回（供 Layer-0 提前预取，与计算流水重叠）
-        pub fn submit_scatter_read_4k_sectors(
-            &self,
+        pub fn submit_scatter_read_4k_sectors<'a>(
+            &'a self,
             requests: &[(usize, u64)],
-            scratch: &mut Aligned4KBuffer,
-        ) -> io::Result<PendingIocpBatch> {
+            scratch: &'a mut Aligned4KBuffer,
+        ) -> io::Result<PendingIocpBatch<'a>> {
             if requests.is_empty() {
                 return Ok(PendingIocpBatch {
                     _overlapped: Vec::new().into_boxed_slice(),
+                    slot_files: Vec::new(),
+                    submitted_slots: 0,
                     pending: 0,
                     iocp: ptr::null_mut(),
-                    files: Vec::new(),
+                    scratch: None,
+                    _reader: std::marker::PhantomData,
                 });
             }
-            for &(shard_idx, _) in requests {
+            let needed = requests.len().checked_mul(4096).ok_or_else(|| {
+                io::Error::new(io::ErrorKind::InvalidInput, "IOCP request byte size overflow")
+            })?;
+            if scratch.len() < needed {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("Aligned4KBuffer too small ({} < {needed})", scratch.len()),
+                ));
+            }
+            for &(shard_idx, aligned_offset) in requests {
                 if shard_idx >= self.files.len() {
                     return Err(io::Error::new(
                         io::ErrorKind::InvalidInput,
                         format!("shard_idx {shard_idx} out of range ({})", self.files.len()),
                     ));
                 }
+                if (aligned_offset & 4095) != 0 {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        format!("NVMe offset 0x{aligned_offset:X} is not 4KiB aligned"),
+                    ));
+                }
             }
-            assert!(
-                scratch.len() >= requests.len() * 4096,
-                "Aligned4KBuffer too small for batch"
-            );
             let mut overlapped: Box<[OVERLAPPED]> = (0..requests.len())
                 .map(|_| OVERLAPPED {
                     internal: 0,
@@ -849,31 +967,39 @@ mod imp {
                 })
                 .collect::<Vec<_>>()
                 .into_boxed_slice();
+            let mut slot_files = vec![ptr::null_mut(); requests.len()];
 
             let mut pending = 0u32;
+            let mut submitted_slots = 0usize;
+            let dst_base = scratch.as_mut_ptr();
             unsafe {
                 for (slot, &(shard_idx, aligned_offset)) in requests.iter().enumerate() {
-                    debug_assert_eq!(aligned_offset & 4095, 0, "NVMe offset must be 4KiB aligned");
                     let ov = &mut overlapped[slot];
                     ov.offset = (aligned_offset & 0xffff_ffff) as u32;
                     ov.offset_high = (aligned_offset >> 32) as u32;
-                    let dst = scratch.as_mut_ptr().add(slot * 4096) as *mut c_void;
-                    let ok = ReadFile(self.files[shard_idx], dst, 4096, ptr::null_mut(), ov);
+                    let dst = dst_base.add(slot * 4096) as *mut c_void;
+                    let fh = self.files[shard_idx];
+                    let ok = ReadFile(fh, dst, 4096, ptr::null_mut(), ov);
                     if ok != 0 {
-                        // 即刻完成同样会投递完成包至 IOCP
+                        slot_files[slot] = fh;
+                        submitted_slots = slot + 1;
                         pending += 1;
                     } else {
                         let err = GetLastError();
                         if err == ERROR_IO_PENDING {
+                            slot_files[slot] = fh;
+                            submitted_slots = slot + 1;
                             pending += 1;
                         } else {
-                            // 若中途失败，先取消并排空已投递的 I/O 防止 OVERLAPPED 释放引发悬垂写
                             if pending > 0 {
-                                let _ = self.harvest_scatter_read(PendingIocpBatch {
+                                drop(PendingIocpBatch {
                                     _overlapped: overlapped,
+                                    slot_files,
+                                    submitted_slots,
                                     pending,
                                     iocp: self.iocp,
-                                    files: self.files.clone(),
+                                    scratch: Some(scratch),
+                                    _reader: std::marker::PhantomData,
                                 });
                             }
                             return Err(io::Error::from_raw_os_error(err as i32));
@@ -883,9 +1009,12 @@ mod imp {
             }
             Ok(PendingIocpBatch {
                 _overlapped: overlapped,
+                slot_files,
+                submitted_slots,
                 pending,
                 iocp: self.iocp,
-                files: self.files.clone(),
+                scratch: Some(scratch),
+                _reader: std::marker::PhantomData,
             })
         }
 
@@ -897,21 +1026,32 @@ mod imp {
             ws: &mut IocpScatterWorkspace,
         ) -> io::Result<u32> {
             if requests.is_empty() {
+                ws.submitted_slots = 0;
                 return Ok(0);
             }
-            for &(shard_idx, _) in requests {
+            let needed = requests.len().checked_mul(4096).ok_or_else(|| {
+                io::Error::new(io::ErrorKind::InvalidInput, "IOCP request byte size overflow")
+            })?;
+            if scratch.len() < needed {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("Aligned4KBuffer too small ({} < {needed})", scratch.len()),
+                ));
+            }
+            for &(shard_idx, aligned_offset) in requests {
                 if shard_idx >= self.files.len() {
                     return Err(io::Error::new(
                         io::ErrorKind::InvalidInput,
                         format!("shard_idx {shard_idx} out of range ({})", self.files.len()),
                     ));
                 }
+                if (aligned_offset & 4095) != 0 {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        format!("NVMe offset 0x{aligned_offset:X} is not 4KiB aligned"),
+                    ));
+                }
             }
-            assert!(
-                scratch.len() >= requests.len() * 4096,
-                "Aligned4KBuffer too small for batch"
-            );
-            // 在投递任何 ReadFile 前确保容量充足，防止提交期间 Vec 重分配导致 OVERLAPPED 悬垂
             if ws.overlapped.len() < requests.len() {
                 ws.overlapped.resize_with(requests.len(), || OVERLAPPED {
                     internal: 0,
@@ -920,6 +1060,9 @@ mod imp {
                     offset_high: 0,
                     h_event: ptr::null_mut(),
                 });
+            }
+            if ws.slot_files.len() < requests.len() {
+                ws.slot_files.resize(requests.len(), ptr::null_mut());
             }
             if ws.entries.len() < requests.len() {
                 ws.entries.resize_with(requests.len(), || OVERLAPPED_ENTRY {
@@ -931,9 +1074,10 @@ mod imp {
             }
 
             let mut pending = 0u32;
+            ws.submitted_slots = 0;
             unsafe {
                 for (slot, &(shard_idx, aligned_offset)) in requests.iter().enumerate() {
-                    debug_assert_eq!(aligned_offset & 4095, 0, "NVMe offset must be 4KiB aligned");
+                    ws.slot_files[slot] = ptr::null_mut();
                     let ov = &mut ws.overlapped[slot];
                     ov.internal = 0;
                     ov.internal_high = 0;
@@ -941,16 +1085,21 @@ mod imp {
                     ov.offset_high = (aligned_offset >> 32) as u32;
                     ov.h_event = ptr::null_mut();
                     let dst = scratch.as_mut_ptr().add(slot * 4096) as *mut c_void;
-                    let ok = ReadFile(self.files[shard_idx], dst, 4096, ptr::null_mut(), ov);
+                    let fh = self.files[shard_idx];
+                    let ok = ReadFile(fh, dst, 4096, ptr::null_mut(), ov);
                     if ok != 0 {
+                        ws.slot_files[slot] = fh;
+                        ws.submitted_slots = slot + 1;
                         pending += 1;
                     } else {
                         let err = GetLastError();
                         if err == ERROR_IO_PENDING {
+                            ws.slot_files[slot] = fh;
+                            ws.submitted_slots = slot + 1;
                             pending += 1;
                         } else {
                             if pending > 0 {
-                                let _ = self.harvest_scatter_read_with_ws(pending, ws);
+                                self.cancel_and_quarantine_ws(pending, ws, Some(scratch));
                             }
                             return Err(io::Error::from_raw_os_error(err as i32));
                         }
@@ -960,38 +1109,74 @@ mod imp {
             Ok(pending)
         }
 
-        fn cancel_and_drain(&self, remaining: u32, entries: &mut [OVERLAPPED_ENTRY]) {
-            unsafe {
-                for &fh in &self.files {
-                    let _ = CancelIoEx(fh, ptr::null_mut());
-                }
-                let mut drained = 0u32;
-                while drained < remaining {
-                    let mut got = 0u32;
-                    let want = (remaining - drained).min(entries.len().max(1) as u32);
-                    let ok = GetQueuedCompletionStatusEx(
-                        self.iocp,
-                        entries.as_mut_ptr(),
-                        want,
-                        &mut got,
-                        2000,
-                        0,
-                    );
-                    if ok == 0 || got == 0 {
-                        break;
-                    }
-                    drained += got;
+        fn cancel_and_quarantine_ws(
+            &self,
+            remaining: u32,
+            ws: &mut IocpScatterWorkspace,
+            scratch: Option<&mut Aligned4KBuffer>,
+        ) {
+            let cap = ws.overlapped.len().max(1);
+            let fully_drained = unsafe {
+                cancel_and_drain_exact(
+                    self.iocp,
+                    &mut ws.overlapped,
+                    &ws.slot_files,
+                    ws.submitted_slots,
+                    remaining,
+                )
+            };
+            ws.submitted_slots = 0;
+            if !fully_drained {
+                let old_ov = std::mem::replace(
+                    &mut ws.overlapped,
+                    (0..cap)
+                        .map(|_| OVERLAPPED {
+                            internal: 0,
+                            internal_high: 0,
+                            offset: 0,
+                            offset_high: 0,
+                            h_event: ptr::null_mut(),
+                        })
+                        .collect(),
+                );
+                quarantine_leaked_overlapped(old_ov.into_boxed_slice());
+                if let Some(buf) = scratch {
+                    let _ = buf.quarantine_and_reallocate();
                 }
             }
         }
 
-        /// 零堆分配异步阶段 2：复用 `IocpScatterWorkspace` 收割并逐包校验 `NTSTATUS` 与传输字节数
+        /// 显式取消并排空/隔离尚未收割的异步批次（用于调用方中途提前退出或 `Drop` 安全兜底）
+        pub fn abort_scatter_read_with_ws(
+            &self,
+            pending: u32,
+            ws: &mut IocpScatterWorkspace,
+            scratch: Option<&mut Aligned4KBuffer>,
+        ) {
+            if pending > 0 {
+                self.cancel_and_quarantine_ws(pending, ws, scratch);
+            } else {
+                ws.submitted_slots = 0;
+            }
+        }
+
+        /// 零堆分配异步阶段 2：复用 `IocpScatterWorkspace` 收割并逐包校验 `NTSTATUS`、归属与短读清零
         pub fn harvest_scatter_read_with_ws(
             &self,
             pending: u32,
             ws: &mut IocpScatterWorkspace,
         ) -> io::Result<()> {
+            self.harvest_scatter_read_with_ws_into(pending, ws, None)
+        }
+
+        pub fn harvest_scatter_read_with_ws_into(
+            &self,
+            pending: u32,
+            ws: &mut IocpScatterWorkspace,
+            mut scratch: Option<&mut Aligned4KBuffer>,
+        ) -> io::Result<()> {
             if pending == 0 {
+                ws.submitted_slots = 0;
                 return Ok(());
             }
             if ws.entries.len() < pending as usize {
@@ -1003,6 +1188,9 @@ mod imp {
                 });
             }
 
+            let ov_stride = std::mem::size_of::<OVERLAPPED>();
+            let base_ptr = ws.overlapped.as_ptr() as usize;
+            let end_ptr = base_ptr + ws.submitted_slots * ov_stride;
             let mut harvested = 0u32;
             let mut first_err: Option<io::Error> = None;
             unsafe {
@@ -1018,31 +1206,43 @@ mod imp {
                     );
                     if ok == 0 {
                         let err = io::Error::last_os_error();
-                        self.cancel_and_drain(pending - harvested, &mut ws.entries);
+                        self.cancel_and_quarantine_ws(pending - harvested, ws, scratch);
                         return Err(err);
                     }
                     for e in &ws.entries[..got as usize] {
-                        let status = e.internal;
-                        let bytes = e.dw_number_of_bytes_transferred;
-                        if status == 0 && bytes > 0 {
+                        let ov_addr = e.lp_overlapped as usize;
+                        if ov_addr < base_ptr || ov_addr >= end_ptr {
                             continue;
                         }
-                        if status == STATUS_END_OF_FILE && bytes > 0 {
-                            // 分片末尾不足 4KiB 的尾扇区允许部分读取
+                        harvested += 1;
+                        let slot = (ov_addr - base_ptr) / ov_stride;
+                        let status32 = e.internal as u32;
+                        let bytes = e.dw_number_of_bytes_transferred as usize;
+                        if status32 == 0 && bytes == 4096 {
+                            continue;
+                        }
+                        if (status32 == 0 || status32 == STATUS_END_OF_FILE as u32)
+                            && bytes > 0
+                            && bytes < 4096
+                        {
+                            if let Some(buf) = scratch.as_deref_mut() {
+                                let start = slot * 4096 + bytes;
+                                let end = (slot + 1) * 4096;
+                                if end <= buf.len() {
+                                    buf.as_mut_slice()[start..end].fill(0);
+                                }
+                            }
                             continue;
                         }
                         if first_err.is_none() {
-                            first_err = Some(io::Error::new(
-                                io::ErrorKind::Other,
-                                format!(
-                                    "IOCP async NVMe read failed: NTSTATUS=0x{status:08X}, bytes={bytes}"
-                                ),
-                            ));
+                            first_err = Some(io::Error::other(format!(
+                                "IOCP async NVMe read failed: NTSTATUS=0x{status32:08X}, bytes={bytes}"
+                            )));
                         }
                     }
-                    harvested += got;
                 }
             }
+            ws.submitted_slots = 0;
             if let Some(e) = first_err {
                 return Err(e);
             }
@@ -1050,7 +1250,7 @@ mod imp {
         }
 
         /// 异步阶段 2：在数据消费点（如 Layer-2 之前）收割并逐包校验 `NTSTATUS` 与传输字节数
-        pub fn harvest_scatter_read(&self, mut batch: PendingIocpBatch) -> io::Result<()> {
+        pub fn harvest_scatter_read(&self, mut batch: PendingIocpBatch<'_>) -> io::Result<()> {
             let pending = batch.pending;
             if pending == 0 {
                 return Ok(());
@@ -1064,6 +1264,9 @@ mod imp {
                 })
                 .collect();
 
+            let ov_stride = std::mem::size_of::<OVERLAPPED>();
+            let base_ptr = batch._overlapped.as_ptr() as usize;
+            let end_ptr = base_ptr + batch.submitted_slots * ov_stride;
             let mut harvested = 0u32;
             let mut first_err: Option<io::Error> = None;
             unsafe {
@@ -1079,26 +1282,41 @@ mod imp {
                     );
                     if ok == 0 {
                         let err = io::Error::last_os_error();
-                        self.cancel_and_drain(pending - harvested, &mut entries);
-                        batch.pending = 0;
+                        batch.pending = pending - harvested;
+                        drop(batch);
                         return Err(err);
                     }
                     for e in &entries[..got as usize] {
-                        let status = e.internal;
-                        let bytes = e.dw_number_of_bytes_transferred;
-                        if (status == 0 || status == STATUS_END_OF_FILE) && bytes > 0 {
+                        let ov_addr = e.lp_overlapped as usize;
+                        if ov_addr < base_ptr || ov_addr >= end_ptr {
+                            continue;
+                        }
+                        harvested += 1;
+                        let slot = (ov_addr - base_ptr) / ov_stride;
+                        let status32 = e.internal as u32;
+                        let bytes = e.dw_number_of_bytes_transferred as usize;
+                        if status32 == 0 && bytes == 4096 {
+                            continue;
+                        }
+                        if (status32 == 0 || status32 == STATUS_END_OF_FILE as u32)
+                            && bytes > 0
+                            && bytes < 4096
+                        {
+                            if let Some(buf) = batch.scratch.as_deref_mut() {
+                                let start = slot * 4096 + bytes;
+                                let end = (slot + 1) * 4096;
+                                if end <= buf.len() {
+                                    buf.as_mut_slice()[start..end].fill(0);
+                                }
+                            }
                             continue;
                         }
                         if first_err.is_none() {
-                            first_err = Some(io::Error::new(
-                                io::ErrorKind::Other,
-                                format!(
-                                    "IOCP async NVMe read failed: NTSTATUS=0x{status:08X}, bytes={bytes}"
-                                ),
-                            ));
+                            first_err = Some(io::Error::other(format!(
+                                "IOCP async NVMe read failed: NTSTATUS=0x{status32:08X}, bytes={bytes}"
+                            )));
                         }
                     }
-                    harvested += got;
                 }
             }
             batch.pending = 0;
@@ -1239,7 +1457,7 @@ mod imp {
         paths: Vec<std::path::PathBuf>,
     }
 
-    pub struct PendingIocpBatch;
+    pub struct PendingIocpBatch<'a>(std::marker::PhantomData<&'a ()>);
 
     pub struct IocpScatterWorkspace;
 
@@ -1256,16 +1474,16 @@ mod imp {
             })
         }
 
-        pub fn submit_scatter_read_4k_sectors(
-            &self,
+        pub fn submit_scatter_read_4k_sectors<'a>(
+            &'a self,
             requests: &[(usize, u64)],
-            scratch: &mut Aligned4KBuffer,
-        ) -> io::Result<PendingIocpBatch> {
+            scratch: &'a mut Aligned4KBuffer,
+        ) -> io::Result<PendingIocpBatch<'a>> {
             self.scatter_read_4k_sectors(requests, scratch)?;
-            Ok(PendingIocpBatch)
+            Ok(PendingIocpBatch(std::marker::PhantomData))
         }
 
-        pub fn harvest_scatter_read(&self, _batch: PendingIocpBatch) -> io::Result<()> {
+        pub fn harvest_scatter_read(&self, _batch: PendingIocpBatch<'_>) -> io::Result<()> {
             Ok(())
         }
 
@@ -1287,12 +1505,52 @@ mod imp {
             Ok(())
         }
 
+        pub fn abort_scatter_read_with_ws(
+            &self,
+            _pending: u32,
+            _ws: &mut IocpScatterWorkspace,
+            _scratch: Option<&mut Aligned4KBuffer>,
+        ) {
+        }
+
+        pub fn harvest_scatter_read_with_ws_into(
+            &self,
+            _pending: u32,
+            _ws: &mut IocpScatterWorkspace,
+            _scratch: Option<&mut Aligned4KBuffer>,
+        ) -> io::Result<()> {
+            Ok(())
+        }
+
         pub fn scatter_read_4k_sectors(
             &self,
             requests: &[(usize, u64)],
             scratch: &mut Aligned4KBuffer,
         ) -> io::Result<()> {
-            let buf = unsafe { std::slice::from_raw_parts_mut(scratch.as_mut_ptr(), scratch.len()) };
+            let needed = requests.len().checked_mul(4096).ok_or_else(|| {
+                io::Error::new(io::ErrorKind::InvalidInput, "IOCP request byte size overflow")
+            })?;
+            if scratch.len() < needed {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "Aligned4KBuffer too small for batch",
+                ));
+            }
+            for &(shard_idx, aligned_offset) in requests {
+                if shard_idx >= self.paths.len() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "shard_idx out of range",
+                    ));
+                }
+                if (aligned_offset & 4095) != 0 {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "NVMe offset must be 4KiB aligned",
+                    ));
+                }
+            }
+            let buf = scratch.as_mut_slice();
             for (slot, &(shard_idx, aligned_offset)) in requests.iter().enumerate() {
                 let mut f = File::open(&self.paths[shard_idx])?;
                 f.seek(SeekFrom::Start(aligned_offset))?;
@@ -1314,6 +1572,9 @@ pub use imp::{
     DirectNvmeIocpReader, IocpScatterWorkspace, PendingIocpBatch, ReadOnlyMmap,
 };
 
+#[cfg(target_os = "windows")]
+pub use imp::{to_wide_null, FreeLibrary, GetProcAddress, LoadLibraryW, HMODULE};
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1334,11 +1595,11 @@ mod tests {
         std::fs::write(&tmp, vec![0x42u8; 4096]).unwrap();
         let reader = DirectNvmeIocpReader::open_shards(&[tmp.as_path()]).unwrap();
         let mut buf = Aligned4KBuffer::new(4096).unwrap();
-        let err = reader.submit_scatter_read_4k_sectors(&[(5, 0)], &mut buf);
-        assert!(err.is_err());
+        assert!(reader.submit_scatter_read_4k_sectors(&[(5, 0)], &mut buf).is_err());
+        assert!(reader.submit_scatter_read_4k_sectors(&[(0, 128)], &mut buf).is_err());
         let mut ws = IocpScatterWorkspace::new(4);
-        let err2 = reader.submit_scatter_read_4k_sectors_with_ws(&[(5, 0)], &mut buf, &mut ws);
-        assert!(err2.is_err());
+        assert!(reader.submit_scatter_read_4k_sectors_with_ws(&[(5, 0)], &mut buf, &mut ws).is_err());
+        assert!(reader.submit_scatter_read_4k_sectors_with_ws(&[(0, 64)], &mut buf, &mut ws).is_err());
         let _ = std::fs::remove_file(&tmp);
     }
 
@@ -1351,6 +1612,3 @@ mod tests {
         assert_eq!(buf[8191], 0xA5);
     }
 }
-
-#[cfg(target_os = "windows")]
-pub use imp::{FreeLibrary, GetProcAddress, LoadLibraryW, to_wide_null, HMODULE};

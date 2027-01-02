@@ -77,9 +77,7 @@ pub fn gdn_recurrent_step_layout_zen5(
     debug_assert!(norm_weight.map(|w| w.len() >= dim).unwrap_or(true));
 
     #[cfg(target_arch = "x86_64")]
-    let use_avx512 = std::is_x86_feature_detected!("avx512f")
-        && std::is_x86_feature_detected!("avx512bw")
-        && std::is_x86_feature_detected!("fma");
+    let use_avx512 = crate::has_avx512_bw_fma_dq();
     #[cfg(target_arch = "x86_64")]
     let use_avx512_bf16 = use_avx512 && std::is_x86_feature_detected!("avx512bf16");
     #[cfg(not(target_arch = "x86_64"))]
@@ -194,6 +192,7 @@ pub fn gdn_advance_state_only_layout_zen5(
     debug_assert!(beta_batch.len() >= batch * v_heads);
 
     let state_addr = state_bf16.as_mut_ptr() as usize;
+    let use_avx512 = crate::has_avx512_bw_fma_dq();
     let next_head = AtomicUsize::new(0);
     pool.parallel_for_workers(|_, _| {
         let s_base = state_addr as *mut u16;
@@ -209,22 +208,41 @@ pub fn gdn_advance_state_only_layout_zen5(
             for idx in 0..HEAD_ELEMS {
                 s_f32[idx] = f32::from_bits((s_mat[idx] as u32) << 16);
             }
-            for t in 0..batch {
-                let k_h = &k_batch[t * k_stride + qkh * DIM..t * k_stride + (qkh + 1) * DIM];
-                let v_h = &v_batch[t * v_stride + vh * DIM..t * v_stride + (vh + 1) * DIM];
-                let a = alpha_batch[t * v_heads + vh];
-                let b = beta_batch[t * v_heads + vh];
-                for i in 0..DIM {
-                    let row = &mut s_f32[i * DIM..(i + 1) * DIM];
-                    let mut sk = 0.0f32;
-                    for j in 0..DIM {
-                        row[j] *= a;
-                        sk = row[j].mul_add(k_h[j], sk);
-                    }
-                    let d = b * (v_h[i] - sk);
-                    delta[i] = d;
-                    for j in 0..DIM {
-                        row[j] = d.mul_add(k_h[j], row[j]);
+            if use_avx512 {
+                #[cfg(target_arch = "x86_64")]
+                unsafe {
+                    gdn_advance_state_only_head_avx512(
+                        &mut s_f32,
+                        k_batch,
+                        v_batch,
+                        alpha_batch,
+                        beta_batch,
+                        k_stride,
+                        v_stride,
+                        qkh,
+                        vh,
+                        v_heads,
+                        batch,
+                    );
+                }
+            } else {
+                for t in 0..batch {
+                    let k_h = &k_batch[t * k_stride + qkh * DIM..t * k_stride + (qkh + 1) * DIM];
+                    let v_h = &v_batch[t * v_stride + vh * DIM..t * v_stride + (vh + 1) * DIM];
+                    let a = alpha_batch[t * v_heads + vh];
+                    let b = beta_batch[t * v_heads + vh];
+                    for i in 0..DIM {
+                        let row = &mut s_f32[i * DIM..(i + 1) * DIM];
+                        let mut sk = 0.0f32;
+                        for j in 0..DIM {
+                            row[j] *= a;
+                            sk = row[j].mul_add(k_h[j], sk);
+                        }
+                        let d = b * (v_h[i] - sk);
+                        delta[i] = d;
+                        for j in 0..DIM {
+                            row[j] = d.mul_add(k_h[j], row[j]);
+                        }
                     }
                 }
             }
@@ -233,6 +251,73 @@ pub fn gdn_advance_state_only_layout_zen5(
             }
         }
     });
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,avx512bw,fma,avx512dq")]
+#[allow(clippy::too_many_arguments)]
+unsafe fn gdn_advance_state_only_head_avx512(
+    s_f32: &mut [f32],
+    k_batch: &[f32],
+    v_batch: &[f32],
+    alpha_batch: &[f32],
+    beta_batch: &[f32],
+    k_stride: usize,
+    v_stride: usize,
+    qkh: usize,
+    vh: usize,
+    v_heads: usize,
+    batch: usize,
+) {
+    use std::arch::x86_64::*;
+    const DIM: usize = 128;
+    let s_ptr = s_f32.as_mut_ptr();
+    for t in 0..batch {
+        let kp = k_batch.as_ptr().add(t * k_stride + qkh * DIM);
+        let vp = v_batch.as_ptr().add(t * v_stride + vh * DIM);
+        let a_v = _mm512_set1_ps(alpha_batch[t * v_heads + vh]);
+        let b = beta_batch[t * v_heads + vh];
+        let k0 = _mm512_loadu_ps(kp);
+        let k1 = _mm512_loadu_ps(kp.add(16));
+        let k2 = _mm512_loadu_ps(kp.add(32));
+        let k3 = _mm512_loadu_ps(kp.add(48));
+        let k4 = _mm512_loadu_ps(kp.add(64));
+        let k5 = _mm512_loadu_ps(kp.add(80));
+        let k6 = _mm512_loadu_ps(kp.add(96));
+        let k7 = _mm512_loadu_ps(kp.add(112));
+        for i in 0..DIM {
+            let rp = s_ptr.add(i * DIM);
+            let r0 = _mm512_mul_ps(_mm512_loadu_ps(rp), a_v);
+            let r1 = _mm512_mul_ps(_mm512_loadu_ps(rp.add(16)), a_v);
+            let r2 = _mm512_mul_ps(_mm512_loadu_ps(rp.add(32)), a_v);
+            let r3 = _mm512_mul_ps(_mm512_loadu_ps(rp.add(48)), a_v);
+            let r4 = _mm512_mul_ps(_mm512_loadu_ps(rp.add(64)), a_v);
+            let r5 = _mm512_mul_ps(_mm512_loadu_ps(rp.add(80)), a_v);
+            let r6 = _mm512_mul_ps(_mm512_loadu_ps(rp.add(96)), a_v);
+            let r7 = _mm512_mul_ps(_mm512_loadu_ps(rp.add(112)), a_v);
+            let mut acc0 = _mm512_mul_ps(r0, k0);
+            let mut acc1 = _mm512_mul_ps(r1, k1);
+            let mut acc2 = _mm512_mul_ps(r2, k2);
+            let mut acc3 = _mm512_mul_ps(r3, k3);
+            acc0 = _mm512_fmadd_ps(r4, k4, acc0);
+            acc1 = _mm512_fmadd_ps(r5, k5, acc1);
+            acc2 = _mm512_fmadd_ps(r6, k6, acc2);
+            acc3 = _mm512_fmadd_ps(r7, k7, acc3);
+            let sk = _mm512_reduce_add_ps(_mm512_add_ps(
+                _mm512_add_ps(acc0, acc1),
+                _mm512_add_ps(acc2, acc3),
+            ));
+            let d_v = _mm512_set1_ps(b * (*vp.add(i) - sk));
+            _mm512_storeu_ps(rp, _mm512_fmadd_ps(d_v, k0, r0));
+            _mm512_storeu_ps(rp.add(16), _mm512_fmadd_ps(d_v, k1, r1));
+            _mm512_storeu_ps(rp.add(32), _mm512_fmadd_ps(d_v, k2, r2));
+            _mm512_storeu_ps(rp.add(48), _mm512_fmadd_ps(d_v, k3, r3));
+            _mm512_storeu_ps(rp.add(64), _mm512_fmadd_ps(d_v, k4, r4));
+            _mm512_storeu_ps(rp.add(80), _mm512_fmadd_ps(d_v, k5, r5));
+            _mm512_storeu_ps(rp.add(96), _mm512_fmadd_ps(d_v, k6, r6));
+            _mm512_storeu_ps(rp.add(112), _mm512_fmadd_ps(d_v, k7, r7));
+        }
+    }
 }
 
 /// FP32 state variant of `gdn_advance_state_only_layout_zen5`.
@@ -263,6 +348,7 @@ pub fn gdn_advance_state_only_f32_layout_zen5(
     debug_assert!(beta_batch.len() >= batch * v_heads);
 
     let state_addr = state_f32.as_mut_ptr() as usize;
+    let use_avx512 = crate::has_avx512_bw_fma_dq();
     let next_head = AtomicUsize::new(0);
     pool.parallel_for_workers(|_, _| {
         let s_base = state_addr as *mut f32;
@@ -273,21 +359,40 @@ pub fn gdn_advance_state_only_f32_layout_zen5(
             }
             let qkh = map_vh_to_qkh(vh, q_heads, v_heads, v_head_modulo);
             let s_mat = unsafe { std::slice::from_raw_parts_mut(s_base.add(vh * HEAD_ELEMS), HEAD_ELEMS) };
-            for t in 0..batch {
-                let k_h = &k_batch[t * k_stride + qkh * DIM..t * k_stride + (qkh + 1) * DIM];
-                let v_h = &v_batch[t * v_stride + vh * DIM..t * v_stride + (vh + 1) * DIM];
-                let a = alpha_batch[t * v_heads + vh];
-                let b = beta_batch[t * v_heads + vh];
-                for i in 0..DIM {
-                    let row = &mut s_mat[i * DIM..(i + 1) * DIM];
-                    let mut sk = 0.0f32;
-                    for j in 0..DIM {
-                        row[j] *= a;
-                        sk = row[j].mul_add(k_h[j], sk);
-                    }
-                    let d = b * (v_h[i] - sk);
-                    for j in 0..DIM {
-                        row[j] = d.mul_add(k_h[j], row[j]);
+            if use_avx512 {
+                #[cfg(target_arch = "x86_64")]
+                unsafe {
+                    gdn_advance_state_only_head_avx512(
+                        s_mat,
+                        k_batch,
+                        v_batch,
+                        alpha_batch,
+                        beta_batch,
+                        k_stride,
+                        v_stride,
+                        qkh,
+                        vh,
+                        v_heads,
+                        batch,
+                    );
+                }
+            } else {
+                for t in 0..batch {
+                    let k_h = &k_batch[t * k_stride + qkh * DIM..t * k_stride + (qkh + 1) * DIM];
+                    let v_h = &v_batch[t * v_stride + vh * DIM..t * v_stride + (vh + 1) * DIM];
+                    let a = alpha_batch[t * v_heads + vh];
+                    let b = beta_batch[t * v_heads + vh];
+                    for i in 0..DIM {
+                        let row = &mut s_mat[i * DIM..(i + 1) * DIM];
+                        let mut sk = 0.0f32;
+                        for j in 0..DIM {
+                            row[j] *= a;
+                            sk = row[j].mul_add(k_h[j], sk);
+                        }
+                        let d = b * (v_h[i] - sk);
+                        for j in 0..DIM {
+                            row[j] = d.mul_add(k_h[j], row[j]);
+                        }
                     }
                 }
             }
@@ -377,7 +482,7 @@ unsafe fn gdn_advance_head_bf16_avx512_bf16(
 
 /// Bit-exact BF16 state-only advance matching `gdn_head_step_avx512`.
 #[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx512f,avx512bw,fma,avx512dq")]
+#[target_feature(enable = "avx512f,avx512bw,fma,avx512dq,avx512vl")]
 unsafe fn gdn_advance_head_bf16_avx512(
     s_mat: &mut [u16],
     k_h: &[f32],
@@ -581,9 +686,7 @@ pub unsafe fn gdn_restore_and_replay_layers_bf16_zen5(
         return;
     }
     #[cfg(target_arch = "x86_64")]
-    let use_avx512 = std::is_x86_feature_detected!("avx512f")
-        && std::is_x86_feature_detected!("avx512bw")
-        && std::is_x86_feature_detected!("fma");
+    let use_avx512 = crate::has_avx512_bw_fma_dq();
     #[cfg(target_arch = "x86_64")]
     let use_avx512_bf16 = use_avx512 && std::is_x86_feature_detected!("avx512bf16");
     #[cfg(not(target_arch = "x86_64"))]
@@ -697,9 +800,7 @@ pub unsafe fn gdn_restore_and_replay_layers_f32_zen5(
         return;
     }
     #[cfg(target_arch = "x86_64")]
-    let use_avx512 = std::is_x86_feature_detected!("avx512f")
-        && std::is_x86_feature_detected!("avx512bw")
-        && std::is_x86_feature_detected!("fma");
+    let use_avx512 = crate::has_avx512_bw_fma_dq();
     #[cfg(not(target_arch = "x86_64"))]
     let use_avx512 = false;
 
@@ -860,9 +961,7 @@ pub fn gdn_recurrent_step_multi_slot_layout_zen5(
     };
 
     #[cfg(target_arch = "x86_64")]
-    let use_avx512 = std::is_x86_feature_detected!("avx512f")
-        && std::is_x86_feature_detected!("avx512bw")
-        && std::is_x86_feature_detected!("fma");
+    let use_avx512 = crate::has_avx512_bw_fma_dq();
     #[cfg(target_arch = "x86_64")]
     let use_avx512_bf16 = use_avx512 && std::is_x86_feature_detected!("avx512bf16");
     #[cfg(not(target_arch = "x86_64"))]
@@ -1174,9 +1273,7 @@ pub fn gdn_recurrent_step_batch_layout_with_base_and_alt_zen5(
     }
 
     #[cfg(target_arch = "x86_64")]
-    let use_avx512 = std::is_x86_feature_detected!("avx512f")
-        && std::is_x86_feature_detected!("avx512bw")
-        && std::is_x86_feature_detected!("fma");
+    let use_avx512 = crate::has_avx512_bw_fma_dq();
     #[cfg(target_arch = "x86_64")]
     let use_avx512_bf16 = use_avx512 && std::is_x86_feature_detected!("avx512bf16");
     #[cfg(not(target_arch = "x86_64"))]
@@ -1362,9 +1459,7 @@ pub fn gdn_chunkwise_prefill_layout_zen5(
     debug_assert!(norm_weight.map(|w| w.len() >= dim).unwrap_or(true));
 
     #[cfg(target_arch = "x86_64")]
-    let use_avx512 = std::is_x86_feature_detected!("avx512f")
-        && std::is_x86_feature_detected!("avx512bw")
-        && std::is_x86_feature_detected!("fma");
+    let use_avx512 = crate::has_avx512_bw_fma_dq();
     #[cfg(target_arch = "x86_64")]
     let use_avx512_bf16 = use_avx512 && std::is_x86_feature_detected!("avx512bf16");
     #[cfg(not(target_arch = "x86_64"))]
@@ -1702,16 +1797,13 @@ unsafe fn matmul_kq_rows_x_s_t_avx512(
     use std::arch::x86_64::*;
 
     let s_ptr = s_f32.as_ptr();
+    // Spill-free 2x4 ZMM tile: 16 accumulators (8 kc + 8 qc) + 4 sv + 2 kv/qv = 22 live ZMMs (<= 32)
     let mut r = 0usize;
-    while r + 4 <= len {
+    while r + 2 <= len {
         let k0 = k_rows[r].as_ptr();
         let k1 = k_rows[r + 1].as_ptr();
-        let k2 = k_rows[r + 2].as_ptr();
-        let k3 = k_rows[r + 3].as_ptr();
         let q0 = q_rows[r].as_ptr();
         let q1 = q_rows[r + 1].as_ptr();
-        let q2 = q_rows[r + 2].as_ptr();
-        let q3 = q_rows[r + 3].as_ptr();
         let mut i = 0usize;
         while i < 128 {
             let s0 = s_ptr.add(i * 128);
@@ -1721,12 +1813,8 @@ unsafe fn matmul_kq_rows_x_s_t_avx512(
 
             let (mut kc00, mut kc01, mut kc02, mut kc03) = (_mm512_setzero_ps(), _mm512_setzero_ps(), _mm512_setzero_ps(), _mm512_setzero_ps());
             let (mut kc10, mut kc11, mut kc12, mut kc13) = (_mm512_setzero_ps(), _mm512_setzero_ps(), _mm512_setzero_ps(), _mm512_setzero_ps());
-            let (mut kc20, mut kc21, mut kc22, mut kc23) = (_mm512_setzero_ps(), _mm512_setzero_ps(), _mm512_setzero_ps(), _mm512_setzero_ps());
-            let (mut kc30, mut kc31, mut kc32, mut kc33) = (_mm512_setzero_ps(), _mm512_setzero_ps(), _mm512_setzero_ps(), _mm512_setzero_ps());
             let (mut qc00, mut qc01, mut qc02, mut qc03) = (_mm512_setzero_ps(), _mm512_setzero_ps(), _mm512_setzero_ps(), _mm512_setzero_ps());
             let (mut qc10, mut qc11, mut qc12, mut qc13) = (_mm512_setzero_ps(), _mm512_setzero_ps(), _mm512_setzero_ps(), _mm512_setzero_ps());
-            let (mut qc20, mut qc21, mut qc22, mut qc23) = (_mm512_setzero_ps(), _mm512_setzero_ps(), _mm512_setzero_ps(), _mm512_setzero_ps());
-            let (mut qc30, mut qc31, mut qc32, mut qc33) = (_mm512_setzero_ps(), _mm512_setzero_ps(), _mm512_setzero_ps(), _mm512_setzero_ps());
 
             let mut j = 0usize;
             while j < 128 {
@@ -1757,42 +1845,16 @@ unsafe fn matmul_kq_rows_x_s_t_avx512(
                 qc12 = _mm512_fmadd_ps(qv1, sv2, qc12);
                 qc13 = _mm512_fmadd_ps(qv1, sv3, qc13);
 
-                let kv2 = _mm512_loadu_ps(k2.add(j));
-                kc20 = _mm512_fmadd_ps(kv2, sv0, kc20);
-                kc21 = _mm512_fmadd_ps(kv2, sv1, kc21);
-                kc22 = _mm512_fmadd_ps(kv2, sv2, kc22);
-                kc23 = _mm512_fmadd_ps(kv2, sv3, kc23);
-                let qv2 = _mm512_loadu_ps(q2.add(j));
-                qc20 = _mm512_fmadd_ps(qv2, sv0, qc20);
-                qc21 = _mm512_fmadd_ps(qv2, sv1, qc21);
-                qc22 = _mm512_fmadd_ps(qv2, sv2, qc22);
-                qc23 = _mm512_fmadd_ps(qv2, sv3, qc23);
-
-                let kv3 = _mm512_loadu_ps(k3.add(j));
-                kc30 = _mm512_fmadd_ps(kv3, sv0, kc30);
-                kc31 = _mm512_fmadd_ps(kv3, sv1, kc31);
-                kc32 = _mm512_fmadd_ps(kv3, sv2, kc32);
-                kc33 = _mm512_fmadd_ps(kv3, sv3, kc33);
-                let qv3 = _mm512_loadu_ps(q3.add(j));
-                qc30 = _mm512_fmadd_ps(qv3, sv0, qc30);
-                qc31 = _mm512_fmadd_ps(qv3, sv1, qc31);
-                qc32 = _mm512_fmadd_ps(qv3, sv2, qc32);
-                qc33 = _mm512_fmadd_ps(qv3, sv3, qc33);
-
                 j += 16;
             }
 
             _mm_storeu_ps(out_k[r].as_mut_ptr().add(i), crate::simd_ops::hsum4_avx512(kc00, kc01, kc02, kc03));
             _mm_storeu_ps(out_k[r + 1].as_mut_ptr().add(i), crate::simd_ops::hsum4_avx512(kc10, kc11, kc12, kc13));
-            _mm_storeu_ps(out_k[r + 2].as_mut_ptr().add(i), crate::simd_ops::hsum4_avx512(kc20, kc21, kc22, kc23));
-            _mm_storeu_ps(out_k[r + 3].as_mut_ptr().add(i), crate::simd_ops::hsum4_avx512(kc30, kc31, kc32, kc33));
             _mm_storeu_ps(out_q[r].as_mut_ptr().add(i), crate::simd_ops::hsum4_avx512(qc00, qc01, qc02, qc03));
             _mm_storeu_ps(out_q[r + 1].as_mut_ptr().add(i), crate::simd_ops::hsum4_avx512(qc10, qc11, qc12, qc13));
-            _mm_storeu_ps(out_q[r + 2].as_mut_ptr().add(i), crate::simd_ops::hsum4_avx512(qc20, qc21, qc22, qc23));
-            _mm_storeu_ps(out_q[r + 3].as_mut_ptr().add(i), crate::simd_ops::hsum4_avx512(qc30, qc31, qc32, qc33));
             i += 4;
         }
-        r += 4;
+        r += 2;
     }
 
     while r < len {
@@ -2040,6 +2102,7 @@ unsafe fn gdn_head_chunkwise_wy_core_avx512(
     let mut c0 = 0usize;
     while c0 < batch {
         let len = (batch - c0).min(CHUNK);
+        let mut wy_ill_conditioned = false;
         for r in 0..len {
             let t = c0 + r;
             let qkv_base = t * qkv_stride;
@@ -2059,12 +2122,64 @@ unsafe fn gdn_head_chunkwise_wy_core_avx512(
                 DIM,
             );
             let a = alpha_batch[t * v_heads + vh];
-            b_chk[r] = beta_batch[t * v_heads + vh];
+            let b = beta_batch[t * v_heads + vh];
+            if !a.is_finite() || !b.is_finite() || a.abs() > 1e6 || b.abs() > 1e6 {
+                wy_ill_conditioned = true;
+            }
+            b_chk[r] = b;
             gamma_init[r] = if r == 0 { a } else { gamma_init[r - 1] * a };
+            if !gamma_init[r].is_finite() {
+                wy_ill_conditioned = true;
+            }
             gamma[r][r] = 1.0f32;
             for s in 0..r {
                 gamma[r][s] = gamma[r - 1][s] * a;
+                if !gamma[r][s].is_finite() {
+                    wy_ill_conditioned = true;
+                }
             }
+        }
+        if !wy_ill_conditioned {
+            for r in 0..len {
+                let kk_self = dot128_avx512(&k_chk[r], &k_chk[r]);
+                if !kk_self.is_finite() || (b_chk[r] * kk_self).abs() > 1e4 {
+                    wy_ill_conditioned = true;
+                    break;
+                }
+            }
+        }
+        if wy_ill_conditioned {
+            for r in 0..len {
+                let t = c0 + r;
+                let qkv_base = t * qkv_stride;
+                let q_h = &qkv_batch[qkv_base + qkh * DIM..qkv_base + (qkh + 1) * DIM];
+                let k_h = &qkv_batch[qkv_base + k_off + qkh * DIM..qkv_base + k_off + (qkh + 1) * DIM];
+                let v_h = &qkv_batch[qkv_base + v_off + vh * DIM..qkv_base + v_off + (vh + 1) * DIM];
+                let g_base = t * gate_stride + gate_offset + vh * DIM;
+                let g_h = &gate_batch[g_base..g_base + DIM];
+                let a = alpha_batch[t * v_heads + vh];
+                let b = beta_batch[t * v_heads + vh];
+                let mut raw_o = [0.0f32; DIM];
+                for i in 0..DIM {
+                    let row = &mut s_f32[i * DIM..(i + 1) * DIM];
+                    let mut sk = 0.0f32;
+                    for j in 0..DIM {
+                        row[j] *= a;
+                        sk = row[j].mul_add(k_h[j], sk);
+                    }
+                    let d = b * (v_h[i] - sk);
+                    let mut qo = 0.0f32;
+                    for j in 0..DIM {
+                        row[j] = d.mul_add(k_h[j], row[j]);
+                        qo = row[j].mul_add(q_h[j], qo);
+                    }
+                    raw_o[i] = qo;
+                }
+                let o_h = std::slice::from_raw_parts_mut(o_base.add(t * out_stride + vh * DIM), DIM);
+                finalize_gdn_head_output_avx512(&raw_o, g_h, norm_weight, rms_eps, use_silu_gate, o_h);
+            }
+            c0 += len;
+            continue;
         }
 
         // Single-pass fused GEMM #1+#2: p_mat = K * S^T and o_inter = Q * S^T (halves 64 KiB S scans)
@@ -2703,7 +2818,7 @@ unsafe fn gdn_head_step_avx512_bf16(
 }
 
 #[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx512f,avx512bw,fma,avx512dq")]
+#[target_feature(enable = "avx512f,avx512bw,fma,avx512dq,avx512vl")]
 unsafe fn gdn_head_step_avx512(
     s_mat: &mut [u16],
     q_h: &[f32],
@@ -3029,9 +3144,7 @@ pub fn gdn_recurrent_step_f32_layout_zen5(
     debug_assert!(norm_weight.map(|w| w.len() >= dim).unwrap_or(true));
 
     #[cfg(target_arch = "x86_64")]
-    let use_avx512 = std::is_x86_feature_detected!("avx512f")
-        && std::is_x86_feature_detected!("avx512bw")
-        && std::is_x86_feature_detected!("fma");
+    let use_avx512 = crate::has_avx512_bw_fma_dq();
     #[cfg(not(target_arch = "x86_64"))]
     let use_avx512 = false;
 
@@ -3163,9 +3276,7 @@ pub fn gdn_recurrent_step_multi_slot_f32_layout_zen5(
     }
     let state_ptrs: Vec<usize> = slot_states.iter_mut().map(|s| s.as_mut_ptr() as usize).collect();
     #[cfg(target_arch = "x86_64")]
-    let use_avx512 = std::is_x86_feature_detected!("avx512f")
-        && std::is_x86_feature_detected!("avx512bw")
-        && std::is_x86_feature_detected!("fma");
+    let use_avx512 = crate::has_avx512_bw_fma_dq();
     #[cfg(not(target_arch = "x86_64"))]
     let use_avx512 = false;
 
@@ -3420,9 +3531,7 @@ pub fn gdn_recurrent_step_batch_f32_layout_with_base_and_alt_zen5(
     }
 
     #[cfg(target_arch = "x86_64")]
-    let use_avx512 = std::is_x86_feature_detected!("avx512f")
-        && std::is_x86_feature_detected!("avx512bw")
-        && std::is_x86_feature_detected!("fma");
+    let use_avx512 = crate::has_avx512_bw_fma_dq();
     #[cfg(not(target_arch = "x86_64"))]
     let use_avx512 = false;
 
@@ -3581,9 +3690,7 @@ pub fn gdn_chunkwise_prefill_f32_layout_zen5(
     }
 
     #[cfg(target_arch = "x86_64")]
-    let use_avx512 = std::is_x86_feature_detected!("avx512f")
-        && std::is_x86_feature_detected!("avx512bw")
-        && std::is_x86_feature_detected!("fma");
+    let use_avx512 = crate::has_avx512_bw_fma_dq();
     #[cfg(not(target_arch = "x86_64"))]
     let use_avx512 = false;
 
@@ -3718,9 +3825,7 @@ mod tests {
         );
 
         #[cfg(target_arch = "x86_64")]
-        if std::is_x86_feature_detected!("avx512f")
-            && std::is_x86_feature_detected!("avx512bw")
-            && std::is_x86_feature_detected!("fma")
+        if crate::has_avx512_bw_fma_dq()
         {
             let mut state_fb = init_state_for_fb;
             let mut out_fb = vec![0.0f32; v_heads * dim];
@@ -4756,5 +4861,118 @@ mod tests {
                 "FP32 alt out mismatch at {i}"
             );
         }
+    }
+
+    #[test]
+    fn test_gdn_advance_state_only_avx512_parity_and_wy_guard() {
+        let pool = Zen5SpinPool::new(4, false);
+        let v_heads = 4usize;
+        let q_heads = 2usize;
+        let dim = 128usize;
+        let batch = 5usize;
+        let k_stride = q_heads * dim;
+        let v_stride = v_heads * dim;
+        let init_f: Vec<f32> = (0..v_heads * dim * dim)
+            .map(|i| (((i * 17 + 3) % 97) as f32 - 48.0) * 0.002)
+            .collect();
+        let k_b: Vec<f32> = (0..batch * k_stride)
+            .map(|i| (((i * 11 + 5) % 83) as f32 - 41.0) * 0.01)
+            .collect();
+        let v_b: Vec<f32> = (0..batch * v_stride)
+            .map(|i| (((i * 13 + 7) % 79) as f32 - 39.0) * 0.01)
+            .collect();
+        let alpha: Vec<f32> = (0..batch * v_heads)
+            .map(|i| 0.85 + (i % 5) as f32 * 0.02)
+            .collect();
+        let beta: Vec<f32> = (0..batch * v_heads)
+            .map(|i| 0.1 + (i % 4) as f32 * 0.05)
+            .collect();
+
+        // Reference scalar
+        let mut st_ref = init_f.clone();
+        for vh in 0..v_heads {
+            let qkh = vh / 2;
+            let sm = &mut st_ref[vh * dim * dim..(vh + 1) * dim * dim];
+            for t in 0..batch {
+                let kh = &k_b[t * k_stride + qkh * dim..t * k_stride + (qkh + 1) * dim];
+                let vh_sl = &v_b[t * v_stride + vh * dim..t * v_stride + (vh + 1) * dim];
+                let a = alpha[t * v_heads + vh];
+                let b = beta[t * v_heads + vh];
+                for i in 0..dim {
+                    let row = &mut sm[i * dim..(i + 1) * dim];
+                    let mut sk = 0.0f32;
+                    for j in 0..dim {
+                        row[j] *= a;
+                        sk = row[j].mul_add(kh[j], sk);
+                    }
+                    let d = b * (vh_sl[i] - sk);
+                    for j in 0..dim {
+                        row[j] = d.mul_add(kh[j], row[j]);
+                    }
+                }
+            }
+        }
+        let mut st_fast = init_f;
+        gdn_advance_state_only_f32_layout_zen5(
+            &mut st_fast, &k_b, &v_b, &alpha, &beta, batch, v_heads, q_heads, false, &pool,
+        );
+        let max_diff = st_ref
+            .iter()
+            .zip(&st_fast)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(max_diff < 1e-5, "gdn_advance_state_only AVX-512 mismatch: {max_diff}");
+
+        // Ill-conditioned beta*||k||^2 chunkwise WY must fall back cleanly to sequential recurrence without NaN/Inf.
+        // Use chk_batch = 3 and k = 1.0 (||k||^2 = 128, beta*||k||^2 = 12800 > 1e4) so the chunk triggers the WY
+        // guard while remaining strictly within finite f32 range for exact sequential recurrence (and RMSNorm).
+        let qkv_stride = (2 * q_heads + v_heads) * dim;
+        let chk_batch = 3usize;
+        let qkv = vec![1.0f32; chk_batch * qkv_stride];
+        let gate = vec![0.1f32; chk_batch * v_stride];
+        let alpha_bad = vec![0.9f32; chk_batch * v_heads];
+        let beta_bad = vec![100.0f32; chk_batch * v_heads];
+        let mut st_wy = vec![0u16; v_heads * dim * dim];
+        let mut out_wy = vec![0.0f32; chk_batch * v_stride];
+        gdn_chunkwise_prefill_layout_zen5(
+            &mut st_wy, &qkv, qkv_stride, &gate, v_stride, 0, &alpha_bad, &beta_bad,
+            chk_batch, v_heads, q_heads, None, 1e-6, true, false, &mut out_wy, &pool,
+        );
+        assert!(
+            out_wy.iter().all(|x| x.is_finite()),
+            "WY ill-conditioned chunk produced non-finite output"
+        );
+        // Also verify against sequential FP32 single-step reference on the same chunk.
+        let mut st_seq_f32 = vec![0.0f32; v_heads * dim * dim];
+        let mut out_seq = vec![0.0f32; chk_batch * v_stride];
+        let k_off = q_heads * dim;
+        let v_off = 2 * q_heads * dim;
+        for t in 0..chk_batch {
+            let row = &qkv[t * qkv_stride..(t + 1) * qkv_stride];
+            gdn_recurrent_step_f32_layout_zen5(
+                &mut st_seq_f32,
+                &row[..k_off],
+                &row[k_off..v_off],
+                &row[v_off..v_off + v_stride],
+                &alpha_bad[t * v_heads..(t + 1) * v_heads],
+                &beta_bad[t * v_heads..(t + 1) * v_heads],
+                &gate[t * v_stride..(t + 1) * v_stride],
+                None,
+                1e-6,
+                true,
+                false,
+                &mut out_seq[t * v_stride..(t + 1) * v_stride],
+                &pool,
+            );
+        }
+        let max_wy_diff = out_wy
+            .iter()
+            .zip(&out_seq)
+            .map(|(a, b)| (a - b).abs() / b.abs().max(1.0))
+            .fold(0.0f32, f32::max);
+        assert!(
+            max_wy_diff < 1e-4,
+            "WY ill-conditioned fallback diverged from sequential: rel_diff={max_wy_diff}"
+        );
     }
 }

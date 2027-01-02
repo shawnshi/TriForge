@@ -8,9 +8,11 @@
 //!    优先加载预编译的 `gfx1150_qwen4.hsaco` 机器码；若不存在则自动调用 `hiprtc64_*.dll` 在线编译 `gfx1150_qwen4.hip`。
 //! 3. **非阻塞异步流 (`hipStreamNonBlocking`)**：允许 GPU 执行 Dense / GDN 投影的同时，Zen 5 P-Core 并行执行路由器或 NVMe IOCP 预取。
 
+use std::collections::HashMap;
 use std::ffi::{c_char, c_int, c_uint, c_void};
 use std::path::Path;
 use std::ptr;
+use std::sync::{Arc, Mutex};
 
 pub type HipError = c_int;
 pub type HipStream = *mut c_void;
@@ -18,9 +20,12 @@ pub type HipModule = *mut c_void;
 pub type HipFunction = *mut c_void;
 
 pub const HIP_SUCCESS: HipError = 0;
+pub const HIP_HOST_MALLOC_DEFAULT: c_uint = 0x00;
+pub const HIP_HOST_MALLOC_PORTABLE: c_uint = 0x01;
 pub const HIP_HOST_MALLOC_MAPPED: c_uint = 0x02;
-pub const HIP_HOST_MALLOC_COHERENT: c_uint = 0x04;
-pub const HIP_HOST_MALLOC_NONCOHERENT: c_uint = 0x2000_0000;
+pub const HIP_HOST_MALLOC_WRITE_COMBINED: c_uint = 0x04;
+pub const HIP_HOST_MALLOC_COHERENT: c_uint = 0x4000_0000;
+pub const HIP_HOST_MALLOC_NONCOHERENT: c_uint = 0x8000_0000;
 pub const HIP_HOST_REGISTER_MAPPED: c_uint = 0x02;
 pub const HIP_STREAM_NON_BLOCKING: c_uint = 0x01;
 const HIP_MEMCPY_HOST_TO_DEVICE: c_int = 1;
@@ -95,10 +100,101 @@ type FnHipModuleLaunchKernel = unsafe extern "C" fn(
     extra: *mut *mut c_void,
 ) -> HipError;
 
-pub struct RocmDriverContext {
-    pub identity: RocmDeviceIdentity,
+/// Reference-counted HIP DLL lifetime & page-aligned registration table so RAII buffers/views
+/// never invoke unloaded `amdhip64_*.dll` pointers or prematurely unregister shared 4 KiB pages.
+struct HipRuntimeKeepAlive {
     #[cfg(target_os = "windows")]
     dll_handle: qwen4_hal_win32::HMODULE,
+    hip_host_unregister: FnHipHostUnregister,
+    registered_regions: Mutex<HashMap<(usize, usize), (usize, *mut c_void)>>,
+}
+
+unsafe impl Send for HipRuntimeKeepAlive {}
+unsafe impl Sync for HipRuntimeKeepAlive {}
+
+impl HipRuntimeKeepAlive {
+    /// Reuse an existing region that strictly contains `[aligned_start, aligned_start + aligned_len)`
+    /// (incrementing its refcount), or reject partial overlaps that would let one `Drop` unmap
+    /// pages still backing another active view.
+    fn acquire_existing_or_check_overlap(
+        map: &mut HashMap<(usize, usize), (usize, *mut c_void)>,
+        aligned_start: usize,
+        aligned_len: usize,
+    ) -> Result<Option<(usize, usize, *mut c_void)>, String> {
+        let aligned_end = aligned_start
+            .checked_add(aligned_len)
+            .ok_or_else(|| "aligned slice end overflow".to_string())?;
+        let mut found_containing: Option<(usize, usize)> = None;
+        for &(reg_start, reg_len) in map.keys() {
+            let reg_end = reg_start.saturating_add(reg_len);
+            if reg_start <= aligned_start && reg_end >= aligned_end {
+                found_containing = Some((reg_start, reg_len));
+                break;
+            }
+            if reg_start < aligned_end && aligned_start < reg_end {
+                return Err(format!(
+                    "overlapping partial HIP host registration range: new=[{aligned_start:#x}..{aligned_end:#x}) vs existing=[{reg_start:#x}..{reg_end:#x})"
+                ));
+            }
+        }
+        if let Some(key) = found_containing {
+            let entry = map.get_mut(&key).unwrap();
+            entry.0 += 1;
+            return Ok(Some((key.0, key.1, entry.1)));
+        }
+        Ok(None)
+    }
+
+    fn unregister_counted(&self, aligned_addr: usize, aligned_len: usize) {
+        if aligned_addr == 0 || aligned_len == 0 {
+            return;
+        }
+        let should_unreg = if let Ok(mut map) = self.registered_regions.lock() {
+            if let Some(entry) = map.get_mut(&(aligned_addr, aligned_len)) {
+                if entry.0 > 1 {
+                    entry.0 -= 1;
+                    false
+                } else {
+                    map.remove(&(aligned_addr, aligned_len));
+                    true
+                }
+            } else {
+                true
+            }
+        } else {
+            true
+        };
+        if should_unreg {
+            unsafe {
+                let _ = (self.hip_host_unregister)(aligned_addr as *mut c_void);
+            }
+        }
+    }
+}
+
+impl Drop for HipRuntimeKeepAlive {
+    fn drop(&mut self) {
+        if let Ok(mut map) = self.registered_regions.lock() {
+            for (&(addr, _), _) in map.iter() {
+                unsafe {
+                    let _ = (self.hip_host_unregister)(addr as *mut c_void);
+                }
+            }
+            map.clear();
+        }
+        #[cfg(target_os = "windows")]
+        if !self.dll_handle.is_null() {
+            unsafe {
+                let _ = qwen4_hal_win32::FreeLibrary(self.dll_handle);
+            }
+            self.dll_handle = ptr::null_mut();
+        }
+    }
+}
+
+pub struct RocmDriverContext {
+    pub identity: RocmDeviceIdentity,
+    keepalive: Arc<HipRuntimeKeepAlive>,
     stream: HipStream,
     module: HipModule,
     pub fn_nf4_gemv: Option<HipFunction>,
@@ -268,6 +364,12 @@ impl RocmDriverContext {
             let hip_module_get_function: FnHipModuleGetFunction = sym(loaded_mod, b"hipModuleGetFunction\0")?;
             let hip_launch_kernel: FnHipModuleLaunchKernel = sym(loaded_mod, b"hipModuleLaunchKernel\0")?;
 
+            let keepalive = Arc::new(HipRuntimeKeepAlive {
+                dll_handle: loaded_mod,
+                hip_host_unregister,
+                registered_regions: Mutex::new(HashMap::new()),
+            });
+
             let rc = hip_init(0);
             if rc != HIP_SUCCESS {
                 return Err(format!("hipInit 失败 (code={rc})"));
@@ -320,7 +422,7 @@ impl RocmDriverContext {
                     warp_size: warp,
                     dll_loaded: dll_name,
                 },
-                dll_handle: loaded_mod,
+                keepalive,
                 stream,
                 module: ptr::null_mut(),
                 fn_nf4_gemv: None,
@@ -374,6 +476,18 @@ impl RocmDriverContext {
                 }
             }
             if !self.module.is_null() {
+                if !self.stream.is_null() {
+                    let _ = (self.hip_stream_sync)(self.stream);
+                }
+                self.fn_nf4_gemv = None;
+                self.fn_nf4_batched_gemm = None;
+                self.fn_gdn_step = None;
+                self.fn_nf4_wmma_prefill = None;
+                self.fn_q4_dense_wmma_prefill = None;
+                self.fn_gguf_q8_0_wmma_prefill = None;
+                self.fn_gguf_q4_k_wmma_prefill = None;
+                self.fn_gguf_q5_k_wmma_prefill = None;
+                self.fn_gguf_q6_k_wmma_prefill = None;
                 if let Some(unload) = self.hip_module_unload {
                     let _ = unload(self.module);
                 }
@@ -490,27 +604,52 @@ impl RocmDriverContext {
         self.stream
     }
 
-    /// 零拷贝注册既有主机内存页（自动 4 KiB 页对齐）并返回 RAII 视图与精确设备偏移指针
+    /// 零拷贝注册既有主机内存页（自动 4 KiB 页对齐与引用计数）并返回 RAII 视图与精确设备偏移指针
     pub fn register_zero_copy_view(&self, slice: &[u8]) -> Result<RocmZeroCopyView, String> {
         if slice.is_empty() {
             return Err("empty slice cannot be registered".into());
         }
         let orig_addr = slice.as_ptr() as usize;
-        let orig_end = orig_addr + slice.len();
+        let orig_end = orig_addr
+            .checked_add(slice.len())
+            .ok_or_else(|| "slice address overflow".to_string())?;
         let aligned_start = orig_addr & !4095usize;
-        let aligned_end = (orig_end + 4095usize) & !4095usize;
+        let aligned_end = orig_end
+            .checked_add(4095usize)
+            .ok_or_else(|| "aligned slice end overflow".to_string())?
+            & !4095usize;
         let aligned_len = aligned_end - aligned_start;
-        let offset = orig_addr - aligned_start;
 
-        let dev_aligned = self.register_zero_copy_region(aligned_start as *const u8, aligned_len)?;
+        let (reg_start, reg_len, dev_aligned) = {
+            let mut map = self
+                .keepalive
+                .registered_regions
+                .lock()
+                .map_err(|_| "HIP region registry mutex poisoned".to_string())?;
+            if let Some(existing) =
+                HipRuntimeKeepAlive::acquire_existing_or_check_overlap(
+                    &mut map,
+                    aligned_start,
+                    aligned_len,
+                )?
+            {
+                existing
+            } else {
+                let dptr = self.register_zero_copy_region(aligned_start as *const u8, aligned_len)?;
+                map.insert((aligned_start, aligned_len), (1, dptr));
+                (aligned_start, aligned_len, dptr)
+            }
+        };
+        let offset = orig_addr - reg_start;
         let dev_ptr = unsafe { (dev_aligned as *mut u8).add(offset) as *mut c_void };
         Ok(RocmZeroCopyView {
-            aligned_host_ptr: aligned_start as *mut c_void,
+            aligned_host_addr: reg_start,
+            aligned_len: reg_len,
             dev_ptr,
             len: slice.len(),
             is_device_vram: false,
             hip_free: None,
-            hip_host_unregister: self.hip_host_unregister,
+            keepalive: Arc::clone(&self.keepalive),
         })
     }
 
@@ -540,12 +679,13 @@ impl RocmDriverContext {
             return self.register_zero_copy_view(slice);
         }
         Ok(RocmZeroCopyView {
-            aligned_host_ptr: ptr::null_mut(),
+            aligned_host_addr: 0,
+            aligned_len: 0,
             dev_ptr,
             len: slice.len(),
             is_device_vram: true,
             hip_free: Some(self.hip_free),
-            hip_host_unregister: self.hip_host_unregister,
+            keepalive: Arc::clone(&self.keepalive),
         })
     }
 
@@ -577,7 +717,7 @@ impl RocmDriverContext {
                 (self.hip_host_malloc)(
                     &mut host_ptr,
                     host_x_bytes,
-                    HIP_HOST_MALLOC_MAPPED | HIP_HOST_MALLOC_NONCOHERENT,
+                    HIP_HOST_MALLOC_MAPPED | HIP_HOST_MALLOC_COHERENT,
                 )
             };
             if rc_h != HIP_SUCCESS || host_ptr.is_null() {
@@ -585,7 +725,7 @@ impl RocmDriverContext {
                     (self.hip_host_malloc)(
                         &mut host_ptr,
                         host_x_bytes,
-                        HIP_HOST_MALLOC_MAPPED | HIP_HOST_MALLOC_COHERENT,
+                        HIP_HOST_MALLOC_DEFAULT,
                     )
                 };
             }
@@ -595,7 +735,7 @@ impl RocmDriverContext {
                     (self.hip_host_malloc)(
                         &mut y_stage_ptr,
                         y_cap,
-                        0, // hipHostMallocDefault: cacheable pinned host RAM for D2H staging
+                        HIP_HOST_MALLOC_DEFAULT, // cacheable pinned host RAM for D2H staging
                     )
                 };
                 let (ys_p, ys_c) = if rc_ys == HIP_SUCCESS && !y_stage_ptr.is_null() {
@@ -621,6 +761,7 @@ impl RocmDriverContext {
                     hip_memcpy: self.hip_memcpy,
                     hip_memcpy_async: self.hip_memcpy_async,
                     hip_host_free: self.hip_host_free,
+                    keepalive: Arc::clone(&self.keepalive),
                 });
             }
             unsafe {
@@ -647,6 +788,7 @@ impl RocmDriverContext {
             hip_memcpy: self.hip_memcpy,
             hip_memcpy_async: self.hip_memcpy_async,
             hip_host_free: self.hip_host_free,
+            keepalive: Arc::clone(&self.keepalive),
         })
     }
 
@@ -665,8 +807,16 @@ impl RocmDriverContext {
         if batch_size < 32 {
             return self.stage_wmma_activations(arena, x_f32_batch, batch_size, in_cols);
         }
+        if in_cols == 0 || in_cols % 64 != 0 {
+            return Err("WMMA 激活 in_cols 必须为 64 正整数倍".into());
+        }
         let nblk = in_cols / 64;
-        let xi_bytes = batch_size * in_cols;
+        let xi_bytes = batch_size
+            .checked_mul(in_cols)
+            .ok_or_else(|| "WMMA xi_bytes overflow".to_string())?;
+        if x_f32_batch.len() < xi_bytes {
+            return Err("WMMA x_f32_batch 切片长度不足".into());
+        }
         let sc_floats = batch_size * nblk;
         let sc_bytes = sc_floats * 4;
         if xi_bytes > arena.x_i8_cap || sc_bytes > arena.x_sc_cap {
@@ -752,8 +902,16 @@ impl RocmDriverContext {
         batch_size: usize,
         in_cols: usize,
     ) -> Result<(), String> {
+        if in_cols == 0 || in_cols % 64 != 0 {
+            return Err("WMMA 激活 in_cols 必须为 64 正整数倍".into());
+        }
         let nblk = in_cols / 64;
-        let xi_bytes = batch_size * in_cols;
+        let xi_bytes = batch_size
+            .checked_mul(in_cols)
+            .ok_or_else(|| "WMMA xi_bytes overflow".to_string())?;
+        if x_f32_batch.len() < xi_bytes {
+            return Err("WMMA x_f32_batch 切片长度不足".into());
+        }
         let sc_floats = batch_size * nblk;
         let sc_bytes = sc_floats * 4;
         if xi_bytes > arena.x_i8_cap || sc_bytes > arena.x_sc_cap {
@@ -824,8 +982,16 @@ impl RocmDriverContext {
         if batch_size < 32 {
             return self.stage_wmma_activations_q8_32(arena, x_f32_batch, batch_size, in_cols);
         }
+        if in_cols == 0 || in_cols % 32 != 0 {
+            return Err("WMMA Q8_32 激活 in_cols 必须为 32 正整数倍".into());
+        }
         let nblk = in_cols / 32;
-        let xi_bytes = batch_size * in_cols;
+        let xi_bytes = batch_size
+            .checked_mul(in_cols)
+            .ok_or_else(|| "WMMA Q8_32 xi_bytes overflow".to_string())?;
+        if x_f32_batch.len() < xi_bytes {
+            return Err("WMMA Q8_32 x_f32_batch 切片长度不足".into());
+        }
         let sc_floats = batch_size * nblk;
         let sc_bytes = sc_floats * 4;
         if xi_bytes > arena.x_i8_cap || sc_bytes > arena.x_sc_cap {
@@ -910,8 +1076,16 @@ impl RocmDriverContext {
         batch_size: usize,
         in_cols: usize,
     ) -> Result<(), String> {
+        if in_cols == 0 || in_cols % 32 != 0 {
+            return Err("WMMA Q8_32 激活 in_cols 必须为 32 正整数倍".into());
+        }
         let nblk = in_cols / 32;
-        let xi_bytes = batch_size * in_cols;
+        let xi_bytes = batch_size
+            .checked_mul(in_cols)
+            .ok_or_else(|| "WMMA Q8_32 xi_bytes overflow".to_string())?;
+        if x_f32_batch.len() < xi_bytes {
+            return Err("WMMA Q8_32 x_f32_batch 切片长度不足".into());
+        }
         let sc_floats = batch_size * nblk;
         let sc_bytes = sc_floats * 4;
         if xi_bytes > arena.x_i8_cap || sc_bytes > arena.x_sc_cap {
@@ -1381,15 +1555,18 @@ impl RocmDriverContext {
         }
     }
 
-    /// 分配 CPU + Radeon 880M 双端零拷贝共享内存（用于激活流、KV Cache 与 GDN 循环状态）
+    /// 分配 CPU + Radeon 880M 双端零拷贝可缓存相干共享内存（绝不使用 Write-Combined `0x04`）
     pub fn alloc_zero_copy_buffer(&self, size_bytes: usize) -> Result<(*mut u8, *mut c_void), String> {
         unsafe {
             let mut host_ptr: *mut c_void = ptr::null_mut();
-            let rc = (self.hip_host_malloc)(
+            let mut rc = (self.hip_host_malloc)(
                 &mut host_ptr,
                 size_bytes,
                 HIP_HOST_MALLOC_MAPPED | HIP_HOST_MALLOC_COHERENT,
             );
+            if rc != HIP_SUCCESS || host_ptr.is_null() {
+                rc = (self.hip_host_malloc)(&mut host_ptr, size_bytes, HIP_HOST_MALLOC_MAPPED);
+            }
             if rc != HIP_SUCCESS || host_ptr.is_null() {
                 return Err(format!("hipHostMalloc 失败 (code={rc})"));
             }
@@ -1561,11 +1738,11 @@ impl RocmDriverContext {
         Ok(())
     }
 
-    /// 通过零拷贝共享内存执行单步 Gated DeltaNet 循环核 (`32 V-heads x 128 dim`)
+    /// 通过零拷贝共享内存执行单步 Gated DeltaNet 循环核 (`32 V-heads x 128 dim`, BF16 状态存储)
     #[allow(clippy::too_many_arguments)]
     pub fn execute_gdn_recurrent_step_f32(
         &self,
-        state_fp16: &mut [u16],
+        state_bf16: &mut [u16],
         q_f32: &[f32],
         k_f32: &[f32],
         v_f32: &[f32],
@@ -1583,7 +1760,7 @@ impl RocmDriverContext {
         let expected_state = V_HEADS * DIM * DIM;
         let expected_qk = QK_HEADS * DIM;
         let expected_v = V_HEADS * DIM;
-        if state_fp16.len() < expected_state
+        if state_bf16.len() < expected_state
             || q_f32.len() < expected_qk
             || k_f32.len() < expected_qk
             || v_f32.len() < expected_v
@@ -1615,7 +1792,7 @@ impl RocmDriverContext {
         let (host_ptr, dev_ptr) = self.alloc_zero_copy_buffer(total_bytes)?;
         let res = (|| unsafe {
             ptr::copy_nonoverlapping(
-                state_fp16.as_ptr() as *const u8,
+                state_bf16.as_ptr() as *const u8,
                 host_ptr.add(state_off),
                 expected_state * 2,
             );
@@ -1641,7 +1818,7 @@ impl RocmDriverContext {
 
             ptr::copy_nonoverlapping(
                 host_ptr.add(state_off),
-                state_fp16.as_mut_ptr() as *mut u8,
+                state_bf16.as_mut_ptr() as *mut u8,
                 expected_state * 2,
             );
             let out_bf16 = host_ptr.add(out_off) as *const u16;
@@ -1701,6 +1878,7 @@ impl RocmDriverContext {
             y_f32_batch_off,
             y_f32_batch_cap,
             hip_host_free: self.hip_host_free,
+            _keepalive: Arc::clone(&self.keepalive),
         })
     }
 
@@ -1920,6 +2098,7 @@ impl RocmDriverContext {
             in_cols,
             nested_blocksize,
             hip_host_free: self.hip_host_free,
+            _keepalive: Arc::clone(&self.keepalive),
         })
     }
 
@@ -2103,6 +2282,7 @@ pub struct RocmNf4Staging {
     y_f32_batch_off: usize,
     y_f32_batch_cap: usize,
     hip_host_free: FnHipHostFree,
+    _keepalive: Arc<HipRuntimeKeepAlive>,
 }
 
 /// 将 `batch * in_cols` FP32 激活按 64 维分块量化为 `+128` 偏置 `u8` 与 `scale`，供 RDNA 3.5 `sdot4` LDS 批量内核直接消费
@@ -2155,6 +2335,7 @@ pub struct RocmPersistentNf4Weights {
     pub in_cols: usize,
     nested_blocksize: usize,
     hip_host_free: FnHipHostFree,
+    _keepalive: Arc<HipRuntimeKeepAlive>,
 }
 
 unsafe impl Send for RocmPersistentNf4Weights {}
@@ -2190,14 +2371,15 @@ fn bf16_to_f32(b: u16) -> f32 {
     f32::from_bits((b as u32) << 16)
 }
 
-/// RAII 设备视图（优先 `hipMalloc` 专用 VRAM，回退 `hipHostRegister(MAPPED)`）
+/// RAII 设备视图（优先 `hipMalloc` 专用 VRAM，回退引用计数 `hipHostRegister(MAPPED)`）
 pub struct RocmZeroCopyView {
-    aligned_host_ptr: *mut c_void,
+    aligned_host_addr: usize,
+    aligned_len: usize,
     pub dev_ptr: *mut c_void,
     pub len: usize,
     pub is_device_vram: bool,
     hip_free: Option<FnHipFree>,
-    hip_host_unregister: FnHipHostUnregister,
+    keepalive: Arc<HipRuntimeKeepAlive>,
 }
 
 unsafe impl Send for RocmZeroCopyView {}
@@ -2214,16 +2396,15 @@ impl Drop for RocmZeroCopyView {
                     self.dev_ptr = ptr::null_mut();
                 }
             }
-        } else if !self.aligned_host_ptr.is_null() {
-            unsafe {
-                let _ = (self.hip_host_unregister)(self.aligned_host_ptr);
-            }
-            self.aligned_host_ptr = ptr::null_mut();
+        } else if self.aligned_host_addr != 0 {
+            self.keepalive
+                .unregister_counted(self.aligned_host_addr, self.aligned_len);
+            self.aligned_host_addr = 0;
         }
     }
 }
 
-/// 供长文本 Prefill 异步多算子合批使用的 VRAM 设备缓冲 + 非相干主机 staging 工作区
+/// 供长文本 Prefill 异步多算子合批使用的 VRAM 设备缓冲 + 可缓存主机 staging 工作区
 pub struct RocmPrefillArena {
     host_base: *mut u8,
     dev_base: *mut c_void,
@@ -2242,13 +2423,21 @@ pub struct RocmPrefillArena {
     hip_memcpy: FnHipMemcpy,
     hip_memcpy_async: Option<FnHipMemcpyAsync>,
     hip_host_free: FnHipHostFree,
+    keepalive: Arc<HipRuntimeKeepAlive>,
 }
 
 impl RocmPrefillArena {
-    /// Enqueue async D2H copy into pinned noncoherent host staging buffer when available.
-    pub fn read_y_slot_async(&self, stream: HipStream, y_slot_off: usize, len_f32: usize) -> Result<bool, String> {
-        let bytes = len_f32 * 4;
-        if y_slot_off + bytes > self.y_cap {
+    /// Enqueue async D2H copy into pinned cacheable host staging buffer on `ctx`'s stream.
+    pub fn read_y_slot_async(
+        &self,
+        ctx: &RocmDriverContext,
+        y_slot_off: usize,
+        len_f32: usize,
+    ) -> Result<bool, String> {
+        let bytes = len_f32
+            .checked_mul(4)
+            .ok_or_else(|| "read_y_slot_async byte size overflow".to_string())?;
+        if y_slot_off.saturating_add(bytes) > self.y_cap {
             return Err("read_y_slot_async 越界".into());
         }
         if !self.uses_vram || self.y_stage_ptr.is_null() || y_slot_off + bytes > self.y_stage_cap {
@@ -2257,10 +2446,11 @@ impl RocmPrefillArena {
         let Some(mcpy_a) = self.hip_memcpy_async else {
             return Ok(false);
         };
+        let _ = &self.keepalive;
         unsafe {
             let src = (self.dev_base as *mut u8).add(self.y_off + y_slot_off) as *const c_void;
             let dst = self.y_stage_ptr.add(y_slot_off) as *mut c_void;
-            let rc = mcpy_a(dst, src, bytes, HIP_MEMCPY_DEVICE_TO_HOST, stream);
+            let rc = mcpy_a(dst, src, bytes, HIP_MEMCPY_DEVICE_TO_HOST, ctx.stream());
             if rc != HIP_SUCCESS {
                 return Err(format!("hipMemcpyAsync(y_slot D2H) 失败 (code={rc})"));
             }
@@ -2430,6 +2620,7 @@ pub fn quantize_batch_f32_to_i8_block32(x_f32: &[f32], out_i8: &mut [i8], out_sc
     if std::is_x86_feature_detected!("avx512f")
         && std::is_x86_feature_detected!("avx512bw")
         && std::is_x86_feature_detected!("avx512vl")
+        && std::is_x86_feature_detected!("avx512dq")
     {
         unsafe {
             quantize_batch_f32_to_i8_block32_avx512(x_f32, out_i8, out_scales);
@@ -2467,6 +2658,7 @@ pub fn quantize_batch_f32_to_i8_block64(x_f32: &[f32], out_i8: &mut [i8], out_sc
     if std::is_x86_feature_detected!("avx512f")
         && std::is_x86_feature_detected!("avx512bw")
         && std::is_x86_feature_detected!("avx512vl")
+        && std::is_x86_feature_detected!("avx512dq")
     {
         unsafe {
             quantize_batch_f32_to_i8_block64_avx512(x_f32, out_i8, out_scales);
@@ -2498,8 +2690,7 @@ impl Drop for RocmDriverContext {
     fn drop(&mut self) {
         unsafe {
             if !self.stream.is_null() {
-                let _ = (self.hip_stream_destroy)(self.stream);
-                self.stream = ptr::null_mut();
+                let _ = (self.hip_stream_sync)(self.stream);
             }
             if !self.module.is_null() {
                 if let Some(unload) = self.hip_module_unload {
@@ -2507,10 +2698,9 @@ impl Drop for RocmDriverContext {
                 }
                 self.module = ptr::null_mut();
             }
-            #[cfg(target_os = "windows")]
-            if !self.dll_handle.is_null() {
-                let _ = qwen4_hal_win32::FreeLibrary(self.dll_handle);
-                self.dll_handle = ptr::null_mut();
+            if !self.stream.is_null() {
+                let _ = (self.hip_stream_destroy)(self.stream);
+                self.stream = ptr::null_mut();
             }
         }
     }
@@ -3061,5 +3251,36 @@ mod tests {
             eprintln!("GGUF Q6_K WMMA parity (rows={out_rows}, cols={in_cols}, B={batch}): cosine={cos:.6}");
             assert!(cos >= 0.9990, "Q6_K WMMA cosine too low: {cos}");
         }
+    }
+
+    #[test]
+    fn test_hip_region_containment_reuse_and_partial_overlap_reject() {
+        let mut map: HashMap<(usize, usize), (usize, *mut c_void)> = HashMap::new();
+        let base_ptr = 0x10000usize as *mut c_void;
+        map.insert((0x1000, 0x4000), (1, base_ptr));
+
+        // Exact match reuses entry and bumps refcount to 2.
+        let exact = HipRuntimeKeepAlive::acquire_existing_or_check_overlap(&mut map, 0x1000, 0x4000)
+            .expect("exact match should succeed")
+            .expect("exact match should reuse");
+        assert_eq!(exact, (0x1000, 0x4000, base_ptr));
+        assert_eq!(map.get(&(0x1000, 0x4000)).unwrap().0, 2);
+
+        // Strict subrange reuses containing entry and bumps refcount to 3.
+        let sub = HipRuntimeKeepAlive::acquire_existing_or_check_overlap(&mut map, 0x2000, 0x1000)
+            .expect("subrange should succeed")
+            .expect("subrange should reuse container");
+        assert_eq!(sub, (0x1000, 0x4000, base_ptr));
+        assert_eq!(map.get(&(0x1000, 0x4000)).unwrap().0, 3);
+
+        // Partial overlaps on either boundary must be rejected.
+        assert!(HipRuntimeKeepAlive::acquire_existing_or_check_overlap(&mut map, 0x0000, 0x2000).is_err());
+        assert!(HipRuntimeKeepAlive::acquire_existing_or_check_overlap(&mut map, 0x4000, 0x2000).is_err());
+        assert!(HipRuntimeKeepAlive::acquire_existing_or_check_overlap(&mut map, 0x0000, 0x6000).is_err());
+
+        // Disjoint adjacent range returns Ok(None) so caller registers separately.
+        let disjoint = HipRuntimeKeepAlive::acquire_existing_or_check_overlap(&mut map, 0x5000, 0x1000)
+            .expect("disjoint range should succeed");
+        assert!(disjoint.is_none());
     }
 }

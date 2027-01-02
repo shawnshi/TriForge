@@ -9,6 +9,9 @@ use std::ops::{Index, IndexMut};
 
 pub type Map = BTreeMap<String, Value>;
 
+/// Maximum nesting depth for JSON parsing and serialization to prevent stack-overflow aborts.
+pub const MAX_JSON_DEPTH: usize = 64;
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum Value {
     Null,
@@ -19,6 +22,44 @@ pub enum Value {
     String(String),
     Array(Vec<Value>),
     Object(Map),
+}
+
+impl Drop for Value {
+    fn drop(&mut self) {
+        let mut stack: Vec<Value> = Vec::new();
+        match self {
+            Value::Array(arr) if !arr.is_empty() => {
+                stack.extend(std::mem::take(arr));
+            }
+            Value::Object(map) if !map.is_empty() => {
+                for (_, v) in std::mem::take(map) {
+                    if matches!(v, Value::Array(_) | Value::Object(_)) {
+                        stack.push(v);
+                    }
+                }
+            }
+            _ => return,
+        }
+        while let Some(mut node) = stack.pop() {
+            match &mut node {
+                Value::Array(arr) if !arr.is_empty() => {
+                    for child in std::mem::take(arr) {
+                        if matches!(child, Value::Array(_) | Value::Object(_)) {
+                            stack.push(child);
+                        }
+                    }
+                }
+                Value::Object(map) if !map.is_empty() => {
+                    for (_, child) in std::mem::take(map) {
+                        if matches!(child, Value::Array(_) | Value::Object(_)) {
+                            stack.push(child);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
 }
 
 impl Value {
@@ -48,7 +89,9 @@ impl Value {
         match self {
             Self::UInt(u) => Some(*u),
             Self::Int(i) if *i >= 0 => Some(*i as u64),
-            Self::Float(f) if *f >= 0.0 => Some(*f as u64),
+            Self::Float(f) if f.is_finite() && *f >= 0.0 && *f <= (u64::MAX as f64) && f.fract() == 0.0 => {
+                Some(*f as u64)
+            }
             _ => None,
         }
     }
@@ -58,7 +101,14 @@ impl Value {
         match self {
             Self::Int(i) => Some(*i),
             Self::UInt(u) if *u <= i64::MAX as u64 => Some(*u as i64),
-            Self::Float(f) => Some(*f as i64),
+            Self::Float(f)
+                if f.is_finite()
+                    && *f >= (i64::MIN as f64)
+                    && *f < (i64::MAX as f64)
+                    && f.fract() == 0.0 =>
+            {
+                Some(*f as i64)
+            }
             _ => None,
         }
     }
@@ -100,7 +150,7 @@ impl Value {
     pub fn get_usize(&self, key: &str, default: usize) -> usize {
         self.get(key)
             .and_then(|v| v.as_u64())
-            .map(|n| n as usize)
+            .and_then(|n| usize::try_from(n).ok())
             .unwrap_or(default)
     }
 
@@ -111,14 +161,14 @@ impl Value {
     pub fn get_u32(&self, key: &str, default: u32) -> u32 {
         self.get(key)
             .and_then(|v| v.as_u64())
-            .map(|n| n as u32)
+            .and_then(|n| u32::try_from(n).ok())
             .unwrap_or(default)
     }
 
     pub fn get_u16(&self, key: &str, default: u16) -> u16 {
         self.get(key)
             .and_then(|v| v.as_u64())
-            .map(|n| n as u16)
+            .and_then(|n| u16::try_from(n).ok())
             .unwrap_or(default)
     }
 
@@ -187,11 +237,15 @@ impl Value {
 
     pub fn to_string_pretty(&self) -> String {
         let mut out = String::with_capacity(256);
-        self.fmt_pretty(&mut out, 0);
+        self.fmt_pretty(&mut out, 0, 0);
         out
     }
 
-    fn fmt_compact(&self, out: &mut String) {
+    fn fmt_compact(&self, out: &mut String, depth: usize) {
+        if depth > MAX_JSON_DEPTH {
+            out.push_str("null");
+            return;
+        }
         match self {
             Self::Null => out.push_str("null"),
             Self::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
@@ -202,7 +256,7 @@ impl Value {
                     let s = f.to_string();
                     out.push_str(&s);
                 } else {
-                    out.push_str("0.0");
+                    out.push_str("null");
                 }
             }
             Self::String(s) => write_escaped_str(out, s),
@@ -212,7 +266,7 @@ impl Value {
                     if i > 0 {
                         out.push(',');
                     }
-                    item.fmt_compact(out);
+                    item.fmt_compact(out, depth + 1);
                 }
                 out.push(']');
             }
@@ -224,14 +278,18 @@ impl Value {
                     }
                     write_escaped_str(out, k);
                     out.push(':');
-                    v.fmt_compact(out);
+                    v.fmt_compact(out, depth + 1);
                 }
                 out.push('}');
             }
         }
     }
 
-    fn fmt_pretty(&self, out: &mut String, indent: usize) {
+    fn fmt_pretty(&self, out: &mut String, indent: usize, depth: usize) {
+        if depth > MAX_JSON_DEPTH {
+            out.push_str("null");
+            return;
+        }
         match self {
             Self::Array(arr) if !arr.is_empty() => {
                 out.push_str("[\n");
@@ -240,7 +298,7 @@ impl Value {
                     for _ in 0..child_indent {
                         out.push(' ');
                     }
-                    item.fmt_pretty(out, child_indent);
+                    item.fmt_pretty(out, child_indent, depth + 1);
                     if i + 1 < arr.len() {
                         out.push(',');
                     }
@@ -261,7 +319,7 @@ impl Value {
                     }
                     write_escaped_str(out, k);
                     out.push_str(": ");
-                    v.fmt_pretty(out, child_indent);
+                    v.fmt_pretty(out, child_indent, depth + 1);
                     if i + 1 < total {
                         out.push(',');
                     }
@@ -272,7 +330,7 @@ impl Value {
                 }
                 out.push('}');
             }
-            _ => self.fmt_compact(out),
+            _ => self.fmt_compact(out, depth),
         }
     }
 }
@@ -280,7 +338,7 @@ impl Value {
 impl fmt::Display for Value {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let mut s = String::with_capacity(128);
-        self.fmt_compact(&mut s);
+        self.fmt_compact(&mut s, 0);
         f.write_str(&s)
     }
 }
@@ -484,7 +542,11 @@ pub fn parse_slice(bytes: &[u8]) -> Result<Value, String> {
     } else {
         bytes
     };
-    let mut parser = Parser { src: clean, pos: 0 };
+    let mut parser = Parser {
+        src: clean,
+        pos: 0,
+        depth: 0,
+    };
     let val = parser.parse_value()?;
     parser.skip_ws();
     if parser.pos < parser.src.len() {
@@ -506,6 +568,7 @@ pub fn parse_slice(bytes: &[u8]) -> Result<Value, String> {
 struct Parser<'a> {
     src: &'a [u8],
     pos: usize,
+    depth: usize,
 }
 
 impl<'a> Parser<'a> {
@@ -586,15 +649,25 @@ impl<'a> Parser<'a> {
                         b'u' => {
                             let hi = self.parse_hex4()?;
                             let codepoint = if (0xD800..=0xDBFF).contains(&hi) {
-                                // UTF-16 代理对 (Surrogate Pair)
-                                if self.src[self.pos..].starts_with(b"\\u") {
+                                // UTF-16 Surrogate Pair: only advance self.pos if \uXXXX is a valid low surrogate
+                                let mut matched_low: Option<u16> = None;
+                                if self.pos + 6 <= self.src.len()
+                                    && &self.src[self.pos..self.pos + 2] == b"\\u"
+                                {
+                                    let saved_pos = self.pos;
                                     self.pos += 2;
-                                    let lo = self.parse_hex4()?;
-                                    if (0xDC00..=0xDFFF).contains(&lo) {
-                                        0x10000 + (((hi as u32 - 0xD800) << 10) | (lo as u32 - 0xDC00))
+                                    if let Ok(lo) = self.parse_hex4() {
+                                        if (0xDC00..=0xDFFF).contains(&lo) {
+                                            matched_low = Some(lo);
+                                        } else {
+                                            self.pos = saved_pos;
+                                        }
                                     } else {
-                                        0xFFFD
+                                        self.pos = saved_pos;
                                     }
+                                }
+                                if let Some(lo) = matched_low {
+                                    0x10000 + (((hi as u32 - 0xD800) << 10) | (lo as u32 - 0xDC00))
                                 } else {
                                     0xFFFD
                                 }
@@ -677,62 +750,87 @@ impl<'a> Parser<'a> {
         let f = s
             .parse::<f64>()
             .map_err(|e| format!("解析浮点数 `{s}` 失败: {e}"))?;
+        if !f.is_finite() {
+            return Err(format!("JSON 浮点数溢出或非有限值 `{s}`"));
+        }
         Ok(Value::Float(f))
     }
 
     fn parse_array(&mut self) -> Result<Value, String> {
-        self.pos += 1; // '['
-        let mut arr = Vec::new();
-        loop {
-            self.skip_ws();
-            if self.peek() == Some(b']') {
-                self.pos += 1;
-                return Ok(Value::Array(arr));
-            }
-            arr.push(self.parse_value()?);
-            self.skip_ws();
-            match self.peek() {
-                Some(b',') => {
-                    self.pos += 1;
-                }
-                Some(b']') => {
+        if self.depth >= MAX_JSON_DEPTH {
+            return Err(format!(
+                "JSON 嵌套深度超过安全上限 ({MAX_JSON_DEPTH}, offset={})",
+                self.pos
+            ));
+        }
+        self.depth += 1;
+        let res = (|| {
+            self.pos += 1; // '['
+            let mut arr = Vec::new();
+            loop {
+                self.skip_ws();
+                if self.peek() == Some(b']') {
                     self.pos += 1;
                     return Ok(Value::Array(arr));
                 }
-                _ => return Err(format!("JSON 数组期望 ',' 或 ']' (offset={})", self.pos)),
+                arr.push(self.parse_value()?);
+                self.skip_ws();
+                match self.peek() {
+                    Some(b',') => {
+                        self.pos += 1;
+                    }
+                    Some(b']') => {
+                        self.pos += 1;
+                        return Ok(Value::Array(arr));
+                    }
+                    _ => return Err(format!("JSON 数组期望 ',' 或 ']' (offset={})", self.pos)),
+                }
             }
-        }
+        })();
+        self.depth -= 1;
+        res
     }
 
     fn parse_object(&mut self) -> Result<Value, String> {
-        self.pos += 1; // '{'
-        let mut map = BTreeMap::new();
-        loop {
-            self.skip_ws();
-            if self.peek() == Some(b'}') {
-                self.pos += 1;
-                return Ok(Value::Object(map));
-            }
-            let key = self.parse_string()?;
-            self.skip_ws();
-            if self.peek() != Some(b':') {
-                return Err(format!("JSON 对象期望 ':' (offset={})", self.pos));
-            }
-            self.pos += 1;
-            let val = self.parse_value()?;
-            map.insert(key, val);
-            self.skip_ws();
-            match self.peek() {
-                Some(b',') => {
-                    self.pos += 1;
-                }
-                Some(b'}') => {
+        if self.depth >= MAX_JSON_DEPTH {
+            return Err(format!(
+                "JSON 嵌套深度超过安全上限 ({MAX_JSON_DEPTH}, offset={})",
+                self.pos
+            ));
+        }
+        self.depth += 1;
+        let res = (|| {
+            self.pos += 1; // '{'
+            let mut map = BTreeMap::new();
+            loop {
+                self.skip_ws();
+                if self.peek() == Some(b'}') {
                     self.pos += 1;
                     return Ok(Value::Object(map));
                 }
-                _ => return Err(format!("JSON 对象期望 ',' 或 '}}' (offset={})", self.pos)),
+                let key = self.parse_string()?;
+                self.skip_ws();
+                if self.peek() != Some(b':') {
+                    return Err(format!("JSON 对象期望 ':' (offset={})", self.pos));
+                }
+                self.pos += 1;
+                let val = self.parse_value()?;
+                map.insert(key, val);
+                self.skip_ws();
+                match self.peek() {
+                    Some(b',') => {
+                        self.pos += 1;
+                    }
+                    Some(b'}') => {
+                        self.pos += 1;
+                        return Ok(Value::Object(map));
+                    }
+                    _ => return Err(format!("JSON 对象期望 ',' 或 '}}' (offset={})", self.pos)),
+                }
             }
-        }
+        })();
+        self.depth -= 1;
+        res
     }
 }
 
@@ -912,4 +1010,58 @@ macro_rules! __json_arr {
     (@expr $vec:ident ($($acc:tt)*) $next:tt $($rest:tt)*) => {
         $crate::__json_arr!(@expr $vec ($($acc)* $next) $($rest)*);
     };
+}
+
+#[cfg(test)]
+mod phase0_safety_tests {
+    use super::*;
+
+    #[test]
+    fn test_json_max_depth_rejects_deep_nesting_without_stack_overflow() {
+        let deep_ok = format!("{}{}{}", "[".repeat(MAX_JSON_DEPTH), "1", "]".repeat(MAX_JSON_DEPTH));
+        assert!(parse_slice(deep_ok.as_bytes()).is_ok());
+
+        let deep_err = format!(
+            "{}{}{}",
+            "[".repeat(MAX_JSON_DEPTH + 1),
+            "1",
+            "]".repeat(MAX_JSON_DEPTH + 1)
+        );
+        assert!(parse_slice(deep_err.as_bytes()).is_err());
+
+        let deep_obj_err = format!(
+            "{}1{}",
+            "{\"a\":".repeat(MAX_JSON_DEPTH + 1),
+            "}".repeat(MAX_JSON_DEPTH + 1)
+        );
+        assert!(parse_slice(deep_obj_err.as_bytes()).is_err());
+    }
+
+    #[test]
+    fn test_iterative_drop_5000_deep_value_does_not_overflow_stack() {
+        let mut v = Value::Int(42);
+        for _ in 0..5000 {
+            v = Value::Array(vec![v]);
+        }
+        // Formatting beyond MAX_JSON_DEPTH returns safe placeholder rather than recursing infinitely
+        let s = v.to_string();
+        assert!(!s.is_empty());
+        drop(v);
+    }
+
+    #[test]
+    fn test_utf16_lone_high_surrogate_preserves_following_escape() {
+        let parsed = parse_slice(b"\"\\uD83D\\u0041\\n\"").expect("valid json with lone high surrogate");
+        let s = parsed.as_str().expect("string");
+        assert_eq!(s, "\u{FFFD}A\n");
+    }
+
+    #[test]
+    fn test_checked_integer_getters_reject_truncation_and_infinity() {
+        let obj = parse_slice(b"{\"p1\": 65536, \"p2\": 8080, \"p3\": 5000000000}").unwrap();
+        assert_eq!(obj.get_u16("p1", 80), 80);
+        assert_eq!(obj.get_u16("p2", 80), 8080);
+        assert_eq!(obj.get_u32("p3", 7), 7);
+        assert!(parse_slice(b"1e500").is_err());
+    }
 }

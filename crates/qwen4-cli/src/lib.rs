@@ -1,5 +1,6 @@
 pub mod cli_ux;
 pub mod foundry_cli;
+pub mod http_util;
 pub mod server;
 
 use std::env;
@@ -141,7 +142,7 @@ pub fn run_cli_with_exit_code(args: &[String]) -> i32 {
             if ctx.json {
                 let mut obj = qwen4_json::Map::new();
                 obj.insert("name".into(), qwen4_json::Value::String("triforge".into()));
-                obj.insert("version".into(), qwen4_json::Value::String("2.2.0".into()));
+                obj.insert("version".into(), qwen4_json::Value::String("2.2.1".into()));
                 obj.insert(
                     "architecture".into(),
                     qwen4_json::Value::String("HyperEngine 10x+ / Foundry Local CLI".into()),
@@ -150,7 +151,7 @@ pub fn run_cli_with_exit_code(args: &[String]) -> i32 {
             } else {
                 println!(
                     "{} {}",
-                    ctx.bold("triforge 2.2.0"),
+                    ctx.bold("triforge 2.2.1"),
                     ctx.dim("(HyperEngine 10x+ / Zero-Dependency Foundry Local CLI)")
                 );
             }
@@ -419,42 +420,15 @@ pub fn run_cli_with_exit_code(args: &[String]) -> i32 {
                 }
             }
 
-            let main_resident_gib = if eng.bound.is_some() {
-                if eng.gguf.is_some() {
-                    13.50
-                } else {
-                    10.05
-                }
-            } else {
-                0.0
-            };
-            let flm_cfg = FlmSidecarConfig {
-                flm_bin: "flm".into(),
-                model_tag: npu_model.clone(),
-                local_model_dir: foundry_cli::resolve_local_npu_model_dir(&cfg, &npu_model),
-                model_family: None,
-                xclbin_folder: None,
-                port: flm_port,
+            let main_resident_gib = eng.estimated_resident_gib();
+            let mut scheduler = build_tri_silicon_scheduler(
+                &cfg,
+                policy,
+                npu_model,
+                flm_port,
                 pmode,
-                ctx_len: cfg.npu_ctx_len,
-                kv_cache_bits: 8,
                 use_modelscope,
-                think_override: None,
-                prefix_slots: Some(4),
-                text_only_mode: cfg.npu_text_only,
-            };
-
-            let mut scheduler = TriSiliconScheduler::new(
-                TriSiliconRouterConfig {
-                    policy,
-                    default_npu_model: npu_model,
-                    fast_npu_model: cfg.fast_npu_model.clone(),
-                    fast_complexity_threshold: 22,
-                    npu_max_prompt_tokens: cfg.npu_ctx_len.max(4096),
-                    complexity_threshold: 45,
-                    ..TriSiliconRouterConfig::default()
-                },
-                Some(flm_cfg),
+                false,
             );
 
             if spawn_flm {
@@ -520,6 +494,52 @@ pub fn run_cli_with_exit_code(args: &[String]) -> i32 {
             2
         }
     }
+}
+
+fn build_tri_silicon_scheduler(
+    cfg: &foundry_cli::FoundryRuntimeConfig,
+    policy: NpuRoutingPolicy,
+    npu_model_tag: String,
+    flm_port: u16,
+    pmode: NpuPowerMode,
+    use_modelscope: bool,
+    inspect_local_pkg: bool,
+) -> TriSiliconScheduler {
+    let local_npu_dir = foundry_cli::resolve_local_npu_model_dir(cfg, &npu_model_tag);
+    let local_pkg = if inspect_local_pkg {
+        local_npu_dir
+            .as_deref()
+            .and_then(qwen4_hal_npu::inspect_local_q4nx_dir)
+    } else {
+        None
+    };
+    let flm_cfg = FlmSidecarConfig {
+        flm_bin: "flm".into(),
+        model_tag: npu_model_tag.clone(),
+        local_model_dir: local_npu_dir,
+        model_family: local_pkg.as_ref().map(|p| p.family.clone()),
+        xclbin_folder: local_pkg.and_then(|p| p.xclbin_folder),
+        port: flm_port,
+        pmode,
+        ctx_len: cfg.npu_ctx_len,
+        kv_cache_bits: 8,
+        use_modelscope,
+        think_override: None,
+        prefix_slots: Some(4),
+        text_only_mode: cfg.npu_text_only,
+    };
+    TriSiliconScheduler::new(
+        TriSiliconRouterConfig {
+            policy,
+            default_npu_model: npu_model_tag,
+            fast_npu_model: cfg.fast_npu_model.clone(),
+            fast_complexity_threshold: 22,
+            npu_max_prompt_tokens: cfg.npu_ctx_len.max(4096),
+            complexity_threshold: 45,
+            ..TriSiliconRouterConfig::default()
+        },
+        Some(flm_cfg),
+    )
 }
 
 fn run_daemon_loop_from_persisted_config(
@@ -591,46 +611,16 @@ fn run_daemon_loop_from_persisted_config(
                 .map(|m| m.id.to_string())
         })
         .unwrap_or_else(|| cfg.npu_model.clone());
-    let local_npu_dir = foundry_cli::resolve_local_npu_model_dir(&cfg, &npu_loaded_tag);
-    let local_pkg = local_npu_dir
-        .as_deref()
-        .and_then(qwen4_hal_npu::inspect_local_q4nx_dir);
-    let flm_cfg = FlmSidecarConfig {
-        flm_bin: "flm".into(),
-        model_tag: npu_loaded_tag.clone(),
-        local_model_dir: local_npu_dir,
-        model_family: local_pkg.as_ref().map(|p| p.family.clone()),
-        xclbin_folder: local_pkg.and_then(|p| p.xclbin_folder),
-        port: cfg.flm_port,
+    let scheduler = build_tri_silicon_scheduler(
+        &cfg,
+        policy,
+        npu_loaded_tag,
+        cfg.flm_port,
         pmode,
-        ctx_len: cfg.npu_ctx_len,
-        kv_cache_bits: 8,
-        use_modelscope: false,
-        think_override: None,
-        prefix_slots: Some(4),
-        text_only_mode: cfg.npu_text_only,
-    };
-    let scheduler = TriSiliconScheduler::new(
-        TriSiliconRouterConfig {
-            policy,
-            default_npu_model: npu_loaded_tag,
-            fast_npu_model: cfg.fast_npu_model.clone(),
-            fast_complexity_threshold: 22,
-            npu_max_prompt_tokens: cfg.npu_ctx_len.max(4096),
-            complexity_threshold: 45,
-            ..TriSiliconRouterConfig::default()
-        },
-        Some(flm_cfg),
+        false,
+        true,
     );
-    let main_res = if eng.bound.is_some() {
-        if eng.gguf.is_some() {
-            13.50
-        } else {
-            10.05
-        }
-    } else {
-        0.0
-    };
+    let main_res = eng.estimated_resident_gib();
     let scheduler = Arc::new(Mutex::new(scheduler));
     let flm_already_live = scheduler
         .lock()

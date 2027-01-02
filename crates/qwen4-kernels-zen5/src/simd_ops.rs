@@ -26,7 +26,7 @@ pub(crate) unsafe fn fast_exp_avx512(x: std::arch::x86_64::__m512) -> std::arch:
         _mm512_max_ps(x, _mm512_set1_ps(-87.33654_f32)),
         _mm512_set1_ps(88.37626_f32),
     );
-    let log2e = _mm512_set1_ps(1.44269504_f32);
+    let log2e = _mm512_set1_ps(std::f32::consts::LOG2_E);
     let fx = _mm512_roundscale_ps(_mm512_mul_ps(x_clamped, log2e), 0x08); // round-to-nearest-even
 
     let ln2_hi = _mm512_set1_ps(0.693145751953125_f32);
@@ -423,12 +423,13 @@ pub fn apply_partial_rope_fast(vec: &mut [f32], pos: usize, rotary_dim: usize, t
     const MAX_ROPE_POS: usize = 16384;
     const ROPE_HALF_64: usize = 32;
     struct RopeTable64 {
+        inv_freq: [f64; ROPE_HALF_64],
         cos: Vec<f32>,
         sin: Vec<f32>,
     }
     static ROPE_TABLE_10M: std::sync::OnceLock<RopeTable64> = std::sync::OnceLock::new();
     let half = rotary_dim / 2;
-    if rotary_dim == 64 && theta == 10_000_000.0 && pos < MAX_ROPE_POS && vec.len() >= 64 {
+    if rotary_dim == 64 && theta == 10_000_000.0 && vec.len() >= 64 {
         let tbl = ROPE_TABLE_10M.get_or_init(|| {
             let mut inv_freq = [0.0f64; ROPE_HALF_64];
             for i in 0..ROPE_HALF_64 {
@@ -444,12 +445,35 @@ pub fn apply_partial_rope_fast(vec: &mut [f32], pos: usize, rotary_dim: usize, t
                     sin[row + i] = a.sin() as f32;
                 }
             }
-            RopeTable64 { cos, sin }
+            RopeTable64 { inv_freq, cos, sin }
         });
-        let row = pos * ROPE_HALF_64;
+        let (cos_slice, sin_slice): (&[f32; ROPE_HALF_64], &[f32; ROPE_HALF_64]);
+        let mut cos_dyn = [0.0f32; ROPE_HALF_64];
+        let mut sin_dyn = [0.0f32; ROPE_HALF_64];
+        if pos < MAX_ROPE_POS {
+            let row = pos * ROPE_HALF_64;
+            cos_slice = tbl.cos[row..row + ROPE_HALF_64].try_into().unwrap();
+            sin_slice = tbl.sin[row..row + ROPE_HALF_64].try_into().unwrap();
+        } else {
+            let pos_f = pos as f64;
+            for i in 0..ROPE_HALF_64 {
+                let (s, c) = (pos_f * tbl.inv_freq[i]).sin_cos();
+                sin_dyn[i] = s as f32;
+                cos_dyn[i] = c as f32;
+            }
+            cos_slice = &cos_dyn;
+            sin_slice = &sin_dyn;
+        }
+        #[cfg(target_arch = "x86_64")]
+        if has_avx512_fma() {
+            unsafe {
+                apply_rope64_avx512(vec, cos_slice, sin_slice);
+            }
+            return;
+        }
         for i in 0..ROPE_HALF_64 {
-            let cos_a = tbl.cos[row + i];
-            let sin_a = tbl.sin[row + i];
+            let cos_a = cos_slice[i];
+            let sin_a = sin_slice[i];
             let x0 = vec[i];
             let x1 = vec[i + ROPE_HALF_64];
             vec[i] = x0 * cos_a - x1 * sin_a;
@@ -466,6 +490,29 @@ pub fn apply_partial_rope_fast(vec: &mut [f32], pos: usize, rotary_dim: usize, t
         vec[i] = x0 * cos_a - x1 * sin_a;
         vec[i + half] = x0 * sin_a + x1 * cos_a;
     }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,fma,avx512dq")]
+#[inline]
+unsafe fn apply_rope64_avx512(vec: &mut [f32], cos: &[f32; 32], sin: &[f32; 32]) {
+    use std::arch::x86_64::*;
+    let vp = vec.as_mut_ptr();
+    let cp = cos.as_ptr();
+    let sp = sin.as_ptr();
+    let x0a = _mm512_loadu_ps(vp);
+    let x1a = _mm512_loadu_ps(vp.add(32));
+    let ca = _mm512_loadu_ps(cp);
+    let sa = _mm512_loadu_ps(sp);
+    _mm512_storeu_ps(vp, _mm512_fmsub_ps(x0a, ca, _mm512_mul_ps(x1a, sa)));
+    _mm512_storeu_ps(vp.add(32), _mm512_fmadd_ps(x0a, sa, _mm512_mul_ps(x1a, ca)));
+
+    let x0b = _mm512_loadu_ps(vp.add(16));
+    let x1b = _mm512_loadu_ps(vp.add(48));
+    let cb = _mm512_loadu_ps(cp.add(16));
+    let sb = _mm512_loadu_ps(sp.add(16));
+    _mm512_storeu_ps(vp.add(16), _mm512_fmsub_ps(x0b, cb, _mm512_mul_ps(x1b, sb)));
+    _mm512_storeu_ps(vp.add(48), _mm512_fmadd_ps(x0b, sb, _mm512_mul_ps(x1b, cb)));
 }
 
 #[cfg(target_arch = "x86_64")]

@@ -24,6 +24,24 @@ use crate::tokenizer::QWEN4_EOS_TOKEN_ID;
 const PLE_ROW_DIM: usize = 128;
 pub const ENGRAM_MAX_BATCH: usize = 128;
 const SECTOR_DEDUP_CAP: usize = 16384; // power-of-2; holds up to 2x ENGRAM_MAX_BATCH(128) * 16 * 2 sectors at <=25% load
+const ENGRAM_CACHE_WAYS: usize = 4;
+const ENGRAM_IOCP_WAVE_MAX: usize = 256;
+
+#[inline]
+fn floor_pow2(n: usize) -> usize {
+    if n <= 1 {
+        1
+    } else {
+        1usize << (usize::BITS - 1 - n.leading_zeros())
+    }
+}
+
+#[inline]
+fn compute_engram_num_sets(hot_cache_megabytes: usize) -> usize {
+    let bytes_per_slot = std::mem::size_of::<CacheSlot>();
+    let target_slots = ((hot_cache_megabytes.max(16)) * 1024 * 1024) / bytes_per_slot;
+    floor_pow2((target_slots / ENGRAM_CACHE_WAYS).max(32)).max(32)
+}
 
 #[derive(Clone, Copy)]
 enum EngramRowFormat {
@@ -40,6 +58,7 @@ enum EngramRowFormat {
 struct EngramShardDescriptor {
     nvme_file_idx: usize,
     base_byte_offset: u64,
+    start_global_row: usize,
     num_rows: usize,
     format: EngramRowFormat,
     row_bytes: usize,
@@ -81,10 +100,13 @@ pub struct AsyncNvmeEngramEngine {
     eos_token_id: u32,
     cache_mask: usize,
     cache: Vec<CacheSlot>,
+    cache_victims: Vec<u8>,
     scratch_4k: Aligned4KBuffer,
     iocp_ws: IocpScatterWorkspace,
+    in_flight_iocp: u32,
     scratch_misses: Vec<PendingPleMiss>,
     scratch_sector_reqs: Vec<(usize, u64)>,
+    scratch_staged: Vec<(usize, u64, [u16; PLE_ROW_DIM])>,
     dedup_keys: Vec<u64>,
     dedup_vals: Vec<u32>,
     dedup_gens: Vec<u32>,
@@ -165,6 +187,7 @@ impl AsyncNvmeEngramEngine {
 
         let mut descriptors = Vec::with_capacity(engram_keys.len());
         let mut rows_per_shard = 1usize;
+        let mut running_rows = 0usize;
         for key in &engram_keys {
             let entry = st.get_entry(key).unwrap();
             let (format, row_bytes) = match entry.dtype {
@@ -172,20 +195,27 @@ impl AsyncNvmeEngramEngine {
                 _ => (EngramRowFormat::Bf16, PLE_ROW_DIM * 2),
             };
             let num_rows = entry.byte_len / row_bytes;
+            if num_rows == 0 {
+                continue;
+            }
             rows_per_shard = rows_per_shard.max(num_rows);
             descriptors.push(EngramShardDescriptor {
                 nvme_file_idx: entry.shard_idx,
                 base_byte_offset: entry.file_byte_offset,
+                start_global_row: running_rows,
                 num_rows,
                 format,
                 row_bytes,
             });
+            running_rows += num_rows;
+        }
+        if descriptors.is_empty() {
+            return Ok(None);
         }
 
-        // 构建 2 的幂次大小直接映射热行缓存
-        let bytes_per_slot = std::mem::size_of::<CacheSlot>();
-        let desired_slots = ((hot_cache_megabytes.max(16)) * 1024 * 1024) / bytes_per_slot;
-        let cap = desired_slots.next_power_of_two().max(1024);
+        // 构建 4 路组相联热行缓存（向下取整到 2 的幂次，消除 next_power_of_two() 的 2x 内存超配）
+        let num_sets = compute_engram_num_sets(hot_cache_megabytes);
+        let cap = num_sets * ENGRAM_CACHE_WAYS;
         let cache = vec![
             CacheSlot {
                 key: u64::MAX,
@@ -209,12 +239,15 @@ impl AsyncNvmeEngramEngine {
             head_vocab_sizes,
             layer_multipliers,
             eos_token_id: QWEN4_EOS_TOKEN_ID,
-            cache_mask: cap - 1,
+            cache_mask: num_sets - 1,
             cache,
+            cache_victims: vec![0u8; num_sets],
             scratch_4k,
             iocp_ws: IocpScatterWorkspace::new(max_sector_reqs),
+            in_flight_iocp: 0,
             scratch_misses: Vec::with_capacity(ENGRAM_MAX_BATCH * total_heads),
             scratch_sector_reqs: Vec::with_capacity(max_sector_reqs),
+            scratch_staged: Vec::with_capacity(ENGRAM_MAX_BATCH * total_heads),
             dedup_keys: vec![0u64; SECTOR_DEDUP_CAP],
             dedup_vals: vec![0u32; SECTOR_DEDUP_CAP],
             dedup_gens: vec![0u32; SECTOR_DEDUP_CAP],
@@ -282,9 +315,8 @@ impl AsyncNvmeEngramEngine {
         let reader = DirectNvmeIocpReader::open_shards(&[tensor.shard_path.as_path()])
             .map_err(|e| format!("初始化 GGUF Engram NVMe IOCP 直读器失败: {e}"))?;
 
-        let bytes_per_slot = std::mem::size_of::<CacheSlot>();
-        let desired_slots = ((hot_cache_megabytes.max(16)) * 1024 * 1024) / bytes_per_slot;
-        let cap = desired_slots.next_power_of_two().max(1024);
+        let num_sets = compute_engram_num_sets(hot_cache_megabytes);
+        let cap = num_sets * ENGRAM_CACHE_WAYS;
         let cache = vec![
             CacheSlot {
                 key: u64::MAX,
@@ -302,6 +334,7 @@ impl AsyncNvmeEngramEngine {
             shards: vec![EngramShardDescriptor {
                 nvme_file_idx: 0,
                 base_byte_offset: tensor.file_byte_offset,
+                start_global_row: 0,
                 num_rows,
                 format,
                 row_bytes,
@@ -313,12 +346,15 @@ impl AsyncNvmeEngramEngine {
             head_vocab_sizes,
             layer_multipliers,
             eos_token_id,
-            cache_mask: cap - 1,
+            cache_mask: num_sets - 1,
             cache,
+            cache_victims: vec![0u8; num_sets],
             scratch_4k,
             iocp_ws: IocpScatterWorkspace::new(max_sector_reqs),
+            in_flight_iocp: 0,
             scratch_misses: Vec::with_capacity(ENGRAM_MAX_BATCH * total_heads),
             scratch_sector_reqs: Vec::with_capacity(max_sector_reqs),
+            scratch_staged: Vec::with_capacity(ENGRAM_MAX_BATCH * total_heads),
             dedup_keys: vec![0u64; SECTOR_DEDUP_CAP],
             dedup_vals: vec![0u32; SECTOR_DEDUP_CAP],
             dedup_gens: vec![0u32; SECTOR_DEDUP_CAP],
@@ -403,11 +439,19 @@ impl AsyncNvmeEngramEngine {
                 (ngram_hash as usize) % total_rows
             };
             let cache_key = ((head as u64) << 48) | (global_row as u64);
-            let slot_idx = ((global_row as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)
+            let set_idx = ((global_row as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)
                 ^ ((head as u64) << 16)) as usize
                 & self.cache_mask;
+            let set_base = set_idx * ENGRAM_CACHE_WAYS;
+            let mut hit_slot = None;
+            for w in 0..ENGRAM_CACHE_WAYS {
+                if self.cache[set_base + w].key == cache_key {
+                    hit_slot = Some(set_base + w);
+                    break;
+                }
+            }
 
-            if self.cache[slot_idx].key == cache_key {
+            if let Some(slot_idx) = hit_slot {
                 self.cache_hits += 1;
                 let dst = &mut out_tok[head * PLE_ROW_DIM..(head + 1) * PLE_ROW_DIM];
                 let src_bf16 = &self.cache[slot_idx].values_bf16;
@@ -415,9 +459,20 @@ impl AsyncNvmeEngramEngine {
                     dst[i] = bf16_to_f32(src_bf16[i]);
                 }
             } else {
-                let shard_id = (global_row / self.rows_per_shard).min(self.shards.len() - 1);
+                let slot_idx = set_base;
+                let _ = self.rows_per_shard;
+                let shard_id = match self
+                    .shards
+                    .binary_search_by_key(&global_row, |s| s.start_global_row)
+                {
+                    Ok(idx) => idx,
+                    Err(ins) => ins.saturating_sub(1),
+                }
+                .min(self.shards.len() - 1);
                 let desc = self.shards[shard_id];
-                let local_row = global_row % desc.num_rows.max(1);
+                let local_row = global_row
+                    .saturating_sub(desc.start_global_row)
+                    .min(desc.num_rows.saturating_sub(1));
                 let exact_byte_off =
                     desc.base_byte_offset + (local_row * desc.row_bytes) as u64;
                 let aligned_4k_off = exact_byte_off & !4095u64;
@@ -442,21 +497,122 @@ impl AsyncNvmeEngramEngine {
         }
     }
 
+    #[inline]
+    fn insert_cache_4way(&mut self, set_base: usize, cache_key: u64, packed_bf16: [u16; PLE_ROW_DIM]) {
+        let mut target = None;
+        for w in 0..ENGRAM_CACHE_WAYS {
+            let k = self.cache[set_base + w].key;
+            if k == cache_key || k == u64::MAX {
+                target = Some(set_base + w);
+                break;
+            }
+        }
+        let slot = target.unwrap_or_else(|| {
+            let set_idx = set_base / ENGRAM_CACHE_WAYS;
+            let v = self.cache_victims[set_idx] as usize % ENGRAM_CACHE_WAYS;
+            self.cache_victims[set_idx] = ((v + 1) % ENGRAM_CACHE_WAYS) as u8;
+            set_base + v
+        });
+        self.cache[slot] = CacheSlot {
+            key: cache_key,
+            values_bf16: packed_bf16,
+        };
+    }
+
+    fn sort_queued_sectors_and_remap(&mut self) {
+        let n = self.scratch_sector_reqs.len();
+        if n <= 1 {
+            return;
+        }
+        let mut order: Vec<usize> = (0..n).collect();
+        let reqs = &self.scratch_sector_reqs;
+        order.sort_unstable_by_key(|&i| reqs[i]);
+        let mut inv = vec![0usize; n];
+        let mut sorted = Vec::with_capacity(n);
+        for (new_i, &old_i) in order.iter().enumerate() {
+            inv[old_i] = new_i;
+            sorted.push(reqs[old_i]);
+        }
+        self.scratch_sector_reqs = sorted;
+        for m in &mut self.scratch_misses {
+            m.req_slot = inv[m.req_slot];
+            if m.req_slot_hi != usize::MAX {
+                m.req_slot_hi = inv[m.req_slot_hi];
+            }
+        }
+    }
+
+    fn harvest_all_waves(&mut self, first_pending: u32) -> Result<(), String> {
+        self.in_flight_iocp = 0;
+        let total_reqs = self.scratch_sector_reqs.len();
+        if first_pending > 0 {
+            self.reader
+                .harvest_scatter_read_with_ws_into(
+                    first_pending,
+                    &mut self.iocp_ws,
+                    Some(&mut self.scratch_4k),
+                )
+                .map_err(|e| format!("收割 NVMe IOCP Engram 读失败: {e}"))?;
+        }
+        let first_len = first_pending as usize;
+        if total_reqs > first_len {
+            let mut offset = first_len;
+            while offset < total_reqs {
+                let end = (offset + ENGRAM_IOCP_WAVE_MAX).min(total_reqs);
+                let wave = &self.scratch_sector_reqs[offset..end];
+                let wave_bytes = wave.len() * 4096;
+                let mut wave_buf = Aligned4KBuffer::new(wave_bytes)
+                    .map_err(|e| format!("分配波次 4K DMA 缓冲失败: {e}"))?;
+                let submitted = self
+                    .reader
+                    .submit_scatter_read_4k_sectors_with_ws(wave, &mut wave_buf, &mut self.iocp_ws)
+                    .map_err(|e| format!("投递波次 NVMe IOCP Engram 读失败: {e}"))?;
+                self.reader
+                    .harvest_scatter_read_with_ws_into(
+                        submitted,
+                        &mut self.iocp_ws,
+                        Some(&mut wave_buf),
+                    )
+                    .map_err(|e| format!("收割波次 NVMe IOCP Engram 读失败: {e}"))?;
+                self.scratch_4k.as_mut_slice()[offset * 4096..end * 4096]
+                    .copy_from_slice(&wave_buf.as_slice()[..wave_bytes]);
+                offset = end;
+            }
+        }
+        Ok(())
+    }
+
     fn submit_queued_sectors(&mut self) -> Result<PendingEngramPrefetch, String> {
+        if self.in_flight_iocp > 0 {
+            let orphan = self.in_flight_iocp;
+            self.in_flight_iocp = 0;
+            self.reader.abort_scatter_read_with_ws(
+                orphan,
+                &mut self.iocp_ws,
+                Some(&mut self.scratch_4k),
+            );
+        }
         let pending_iocp = if !self.scratch_sector_reqs.is_empty() {
             let needed_bytes = self.scratch_sector_reqs.len() * 4096;
             if self.scratch_4k.len() < needed_bytes {
                 self.scratch_4k = Aligned4KBuffer::new(needed_bytes)
                     .map_err(|e| format!("扩容 4K DMA 缓冲失败: {e}"))?;
             }
+            if self.scratch_sector_reqs.len() > ENGRAM_IOCP_WAVE_MAX {
+                self.sort_queued_sectors_and_remap();
+            }
+            let first_wave = self.scratch_sector_reqs.len().min(ENGRAM_IOCP_WAVE_MAX);
             self.nvme_fetches += self.scratch_sector_reqs.len() as u64;
-            self.reader
+            let submitted = self
+                .reader
                 .submit_scatter_read_4k_sectors_with_ws(
-                    &self.scratch_sector_reqs,
+                    &self.scratch_sector_reqs[..first_wave],
                     &mut self.scratch_4k,
                     &mut self.iocp_ws,
                 )
-                .map_err(|e| format!("异步投递 NVMe IOCP Engram 读失败: {e}"))?
+                .map_err(|e| format!("异步投递 NVMe IOCP Engram 读失败: {e}"))?;
+            self.in_flight_iocp = submitted;
+            submitted
         } else {
             0
         };
@@ -563,12 +719,9 @@ impl AsyncNvmeEngramEngine {
         if self.scratch_misses.len() < 128 || pool.num_threads() <= 1 {
             return self.finish_prefetch_batch(pending, out_ple_batch);
         }
-        let harvest_res = self
-            .reader
-            .harvest_scatter_read_with_ws(pending.pending_iocp, &mut self.iocp_ws);
-        if let Err(e) = harvest_res {
+        if let Err(e) = self.harvest_all_waves(pending.pending_iocp) {
             self.scratch_misses.clear();
-            return Err(format!("收割 NVMe IOCP Engram 读失败: {e}"));
+            return Err(e);
         }
 
         let n_miss = self.scratch_misses.len();
@@ -578,9 +731,11 @@ impl AsyncNvmeEngramEngine {
         let shards_ref = &self.shards;
         let scale = self.weight_scale;
         let out_addr = out_ple_batch.as_mut_ptr() as usize;
-        let mut staged: Vec<(usize, u64, [u16; PLE_ROW_DIM])> =
-            vec![(0usize, 0u64, [0u16; PLE_ROW_DIM]); n_miss];
-        let staged_addr = staged.as_mut_ptr() as usize;
+        if self.scratch_staged.len() < n_miss {
+            self.scratch_staged
+                .resize(n_miss, (0usize, 0u64, [0u16; PLE_ROW_DIM]));
+        }
+        let staged_addr = self.scratch_staged.as_mut_ptr() as usize;
 
         pool.parallel_for_dynamic(n_miss, 16, |m0, m1| {
             let mut cross_buf = [0u8; PLE_ROW_DIM * 4];
@@ -645,12 +800,11 @@ impl AsyncNvmeEngramEngine {
                 }
             }
         });
-        for (slot_idx, cache_key, packed_bf16) in staged {
-            self.cache[slot_idx] = CacheSlot {
-                key: cache_key,
-                values_bf16: packed_bf16,
-            };
+        let staged_taken = std::mem::take(&mut self.scratch_staged);
+        for &(set_base, cache_key, packed_bf16) in &staged_taken[..n_miss] {
+            self.insert_cache_4way(set_base, cache_key, packed_bf16);
         }
+        self.scratch_staged = staged_taken;
         self.scratch_misses.clear();
         Ok(())
     }
@@ -666,70 +820,81 @@ impl AsyncNvmeEngramEngine {
             self.scratch_misses.clear();
             return Ok(());
         }
-        let harvest_res = self
-            .reader
-            .harvest_scatter_read_with_ws(pending.pending_iocp, &mut self.iocp_ws);
-        if let Err(e) = harvest_res {
+        if let Err(e) = self.harvest_all_waves(pending.pending_iocp) {
             self.scratch_misses.clear();
-            return Err(format!("收割 NVMe IOCP Engram 读失败: {e}"));
+            return Err(e);
         }
 
         let h_dim = self.total_heads * PLE_ROW_DIM;
-        let dma_buf = self.scratch_4k.as_slice();
         let scale = self.weight_scale;
         let mut cross_buf = [0u8; PLE_ROW_DIM * 4];
 
         for idx in 0..self.scratch_misses.len() {
-            let m = &self.scratch_misses[idx];
-            let desc = self.shards[m.shard_id];
-            let raw_row: &[u8] = if m.req_slot_hi == usize::MAX {
-                let raw_start = m.req_slot * 4096 + m.in_sector_off;
-                &dma_buf[raw_start..raw_start + desc.row_bytes]
-            } else {
-                let first_len = 4096 - m.in_sector_off;
-                let second_len = desc.row_bytes - first_len;
-                let src0 = m.req_slot * 4096 + m.in_sector_off;
-                let src1 = m.req_slot_hi * 4096;
-                cross_buf[..first_len].copy_from_slice(&dma_buf[src0..src0 + first_len]);
-                cross_buf[first_len..desc.row_bytes]
-                    .copy_from_slice(&dma_buf[src1..src1 + second_len]);
-                &cross_buf[..desc.row_bytes]
+            let (shard_id, req_slot, req_slot_hi, in_sector_off, token_idx, head, set_base, cache_key) = {
+                let m = &self.scratch_misses[idx];
+                (
+                    m.shard_id,
+                    m.req_slot,
+                    m.req_slot_hi,
+                    m.in_sector_off,
+                    m.token_idx,
+                    m.head,
+                    m.slot_idx,
+                    m.cache_key,
+                )
             };
-
+            let desc = self.shards[shard_id];
             let mut decoded = [0.0f32; PLE_ROW_DIM];
-            match desc.format {
-                EngramRowFormat::Fp8E4M3 => {
-                    for i in 0..PLE_ROW_DIM {
-                        decoded[i] = fp8_e4m3_to_f32(raw_row[i]) * scale;
+            {
+                let dma_buf = self.scratch_4k.as_slice();
+                let raw_row: &[u8] = if req_slot_hi == usize::MAX {
+                    let raw_start = req_slot * 4096 + in_sector_off;
+                    &dma_buf[raw_start..raw_start + desc.row_bytes]
+                } else {
+                    let first_len = 4096 - in_sector_off;
+                    let second_len = desc.row_bytes - first_len;
+                    let src0 = req_slot * 4096 + in_sector_off;
+                    let src1 = req_slot_hi * 4096;
+                    cross_buf[..first_len].copy_from_slice(&dma_buf[src0..src0 + first_len]);
+                    cross_buf[first_len..desc.row_bytes]
+                        .copy_from_slice(&dma_buf[src1..src1 + second_len]);
+                    &cross_buf[..desc.row_bytes]
+                };
+
+                match desc.format {
+                    EngramRowFormat::Fp8E4M3 => {
+                        for i in 0..PLE_ROW_DIM {
+                            decoded[i] = fp8_e4m3_to_f32(raw_row[i]) * scale;
+                        }
                     }
-                }
-                EngramRowFormat::Bf16 => {
-                    for i in 0..PLE_ROW_DIM {
-                        let lo = raw_row[i * 2] as u16;
-                        let hi = raw_row[i * 2 + 1] as u16;
-                        decoded[i] = f32::from_bits(((lo | (hi << 8)) as u32) << 16) * scale;
+                    EngramRowFormat::Bf16 => {
+                        for i in 0..PLE_ROW_DIM {
+                            let lo = raw_row[i * 2] as u16;
+                            let hi = raw_row[i * 2 + 1] as u16;
+                            decoded[i] = f32::from_bits(((lo | (hi << 8)) as u32) << 16) * scale;
+                        }
                     }
-                }
-                EngramRowFormat::GgufIq4Nl => {
-                    dequant_row_iq4_nl_to_f32(raw_row, &mut decoded);
-                }
-                EngramRowFormat::GgufQ5_1 => {
-                    dequant_row_q5_1_to_f32(raw_row, &mut decoded);
-                }
-                EngramRowFormat::GgufQ8_0 => {
-                    dequant_row_q8_0_to_f32(raw_row, &mut decoded);
-                }
-                EngramRowFormat::GgufF16 => {
-                    dequant_row_f16_to_f32(raw_row, &mut decoded);
-                }
-                EngramRowFormat::GgufF32 => {
-                    for i in 0..PLE_ROW_DIM {
-                        decoded[i] = f32::from_le_bytes([
-                            raw_row[i * 4],
-                            raw_row[i * 4 + 1],
-                            raw_row[i * 4 + 2],
-                            raw_row[i * 4 + 3],
-                        ]);
+                    EngramRowFormat::GgufIq4Nl => {
+                        dequant_row_iq4_nl_to_f32(raw_row, &mut decoded);
+                    }
+                    EngramRowFormat::GgufQ5_1 => {
+                        dequant_row_q5_1_to_f32(raw_row, &mut decoded);
+                    }
+                    EngramRowFormat::GgufQ8_0 => {
+                        dequant_row_q8_0_to_f32(raw_row, &mut decoded);
+                    }
+                    EngramRowFormat::GgufF16 => {
+                        dequant_row_f16_to_f32(raw_row, &mut decoded);
+                    }
+                    EngramRowFormat::GgufF32 => {
+                        for i in 0..PLE_ROW_DIM {
+                            decoded[i] = f32::from_le_bytes([
+                                raw_row[i * 4],
+                                raw_row[i * 4 + 1],
+                                raw_row[i * 4 + 2],
+                                raw_row[i * 4 + 3],
+                            ]);
+                        }
                     }
                 }
             }
@@ -740,13 +905,10 @@ impl AsyncNvmeEngramEngine {
                 packed_bf16[i] = f32_to_bf16(decoded[i]);
                 decoded[i] = bf16_to_f32(packed_bf16[i]);
             }
-            let out_tok = &mut out_ple_batch[m.token_idx * h_dim..(m.token_idx + 1) * h_dim];
-            let dst = &mut out_tok[m.head * PLE_ROW_DIM..(m.head + 1) * PLE_ROW_DIM];
+            let out_tok = &mut out_ple_batch[token_idx * h_dim..(token_idx + 1) * h_dim];
+            let dst = &mut out_tok[head * PLE_ROW_DIM..(head + 1) * PLE_ROW_DIM];
             dst.copy_from_slice(&decoded);
-            self.cache[m.slot_idx] = CacheSlot {
-                key: m.cache_key,
-                values_bf16: packed_bf16,
-            };
+            self.insert_cache_4way(set_base, cache_key, packed_bf16);
         }
         self.scratch_misses.clear();
         Ok(())
@@ -760,6 +922,20 @@ impl AsyncNvmeEngramEngine {
     ) -> Result<(), String> {
         let pending = self.begin_prefetch_batch(recent_tokens, 1, out_2048)?;
         self.finish_prefetch_batch(pending, out_2048)
+    }
+}
+
+impl Drop for AsyncNvmeEngramEngine {
+    fn drop(&mut self) {
+        if self.in_flight_iocp > 0 {
+            let orphan = self.in_flight_iocp;
+            self.in_flight_iocp = 0;
+            self.reader.abort_scatter_read_with_ws(
+                orphan,
+                &mut self.iocp_ws,
+                Some(&mut self.scratch_4k),
+            );
+        }
     }
 }
 
@@ -904,6 +1080,7 @@ mod tests {
             shards: vec![EngramShardDescriptor {
                 nvme_file_idx: 0,
                 base_byte_offset: base_off as u64,
+                start_global_row: 0,
                 num_rows: 1,
                 format: EngramRowFormat::Fp8E4M3,
                 row_bytes: PLE_ROW_DIM,
@@ -915,7 +1092,7 @@ mod tests {
             head_vocab_sizes: vec![],
             layer_multipliers: vec![],
             eos_token_id: QWEN4_EOS_TOKEN_ID,
-            cache_mask: 1023,
+            cache_mask: 255,
             cache: vec![
                 CacheSlot {
                     key: u64::MAX,
@@ -923,10 +1100,13 @@ mod tests {
                 };
                 1024
             ],
+            cache_victims: vec![0u8; 256],
             scratch_4k: Aligned4KBuffer::new(16 * 4096).expect("alloc 4k"),
             iocp_ws: IocpScatterWorkspace::new(16),
+            in_flight_iocp: 0,
             scratch_misses: Vec::with_capacity(8),
             scratch_sector_reqs: Vec::with_capacity(16),
+            scratch_staged: Vec::with_capacity(8),
             dedup_keys: vec![0u64; SECTOR_DEDUP_CAP],
             dedup_vals: vec![0u32; SECTOR_DEDUP_CAP],
             dedup_gens: vec![0u32; SECTOR_DEDUP_CAP],
@@ -1003,6 +1183,7 @@ mod tests {
         let desc = EngramShardDescriptor {
             nvme_file_idx: 0,
             base_byte_offset: 0,
+            start_global_row: 0,
             num_rows,
             format: EngramRowFormat::Fp8E4M3,
             row_bytes: PLE_ROW_DIM,
@@ -1021,11 +1202,14 @@ mod tests {
             eos_token_id: QWEN4_EOS_TOKEN_ID,
             weight_scale: 1.0 / 3.0,
             cache: vec![CacheSlot { key: u64::MAX, values_bf16: [0; PLE_ROW_DIM] }; 128],
-            cache_mask: 127,
+            cache_mask: 31,
+            cache_victims: vec![0u8; 32],
             scratch_4k,
             iocp_ws,
+            in_flight_iocp: 0,
             scratch_misses: Vec::with_capacity(8),
             scratch_sector_reqs: Vec::with_capacity(16),
+            scratch_staged: Vec::with_capacity(8),
             dedup_keys: vec![0u64; SECTOR_DEDUP_CAP],
             dedup_vals: vec![0u32; SECTOR_DEDUP_CAP],
             dedup_gens: vec![0u32; SECTOR_DEDUP_CAP],
@@ -1167,6 +1351,7 @@ mod tests {
         let desc = EngramShardDescriptor {
             nvme_file_idx: 0,
             base_byte_offset: 0,
+            start_global_row: 0,
             num_rows,
             format: EngramRowFormat::Fp8E4M3,
             row_bytes: PLE_ROW_DIM,
@@ -1184,11 +1369,14 @@ mod tests {
                 eos_token_id: QWEN4_EOS_TOKEN_ID,
                 weight_scale: 0.25,
                 cache: vec![CacheSlot { key: u64::MAX, values_bf16: [0; PLE_ROW_DIM] }; 128],
-                cache_mask: 127,
+                cache_mask: 31,
+                cache_victims: vec![0u8; 32],
                 scratch_4k: Aligned4KBuffer::new(64 * 4096).expect("alloc 4k"),
                 iocp_ws: IocpScatterWorkspace::new(64),
+                in_flight_iocp: 0,
                 scratch_misses: Vec::with_capacity(256),
                 scratch_sector_reqs: Vec::with_capacity(64),
+                scratch_staged: Vec::with_capacity(256),
                 dedup_keys: vec![0u64; SECTOR_DEDUP_CAP],
                 dedup_vals: vec![0u32; SECTOR_DEDUP_CAP],
                 dedup_gens: vec![0u32; SECTOR_DEDUP_CAP],
@@ -1231,6 +1419,163 @@ mod tests {
         assert_eq!(out_seq.len(), out_ms.len());
         for (i, (&a, &b)) in out_seq.iter().zip(&out_ms).enumerate() {
             assert_eq!(a.to_bits(), b.to_bits(), "mismatch at elem {i}: {a} vs {b}");
+        }
+        let _ = std::fs::remove_file(&tmp);
+    }
+
+    #[test]
+    fn test_engram_unequal_shard_row_lookup_exact() {
+        let tmp0 = std::env::temp_dir().join(format!("triforge_eng_sh0_{}.bin", std::process::id()));
+        let tmp1 = std::env::temp_dir().join(format!("triforge_eng_sh1_{}.bin", std::process::id()));
+        // Shard 0: 5 rows filled with FP8 1.0 (0x38); Shard 1: 2 rows filled with FP8 0.5 (0x30) and 2.0 (0x40)
+        std::fs::write(&tmp0, vec![0x38u8; 5 * PLE_ROW_DIM]).unwrap();
+        let mut s1 = vec![0x30u8; 2 * PLE_ROW_DIM];
+        s1[PLE_ROW_DIM..2 * PLE_ROW_DIM].fill(0x40u8);
+        std::fs::write(&tmp1, &s1).unwrap();
+
+        let reader = DirectNvmeIocpReader::open_shards(&[tmp0.as_path(), tmp1.as_path()]).unwrap();
+        let mut eng = AsyncNvmeEngramEngine {
+            reader,
+            shards: vec![
+                EngramShardDescriptor {
+                    nvme_file_idx: 0,
+                    base_byte_offset: 0,
+                    start_global_row: 0,
+                    num_rows: 5,
+                    format: EngramRowFormat::Fp8E4M3,
+                    row_bytes: PLE_ROW_DIM,
+                },
+                EngramShardDescriptor {
+                    nvme_file_idx: 1,
+                    base_byte_offset: 0,
+                    start_global_row: 5,
+                    num_rows: 2,
+                    format: EngramRowFormat::Fp8E4M3,
+                    row_bytes: PLE_ROW_DIM,
+                },
+            ],
+            total_heads: 2,
+            rows_per_shard: 5,
+            weight_scale: 1.0,
+            // Force head 0 -> global_row 5 (shard 1 local_row 0 -> 0.5) and head 1 -> global_row 6 (shard 1 local_row 1 -> 2.0)
+            head_offsets: vec![5, 6],
+            head_vocab_sizes: vec![1, 1],
+            layer_multipliers: vec![],
+            eos_token_id: QWEN4_EOS_TOKEN_ID,
+            cache_mask: 31,
+            cache: vec![
+                CacheSlot {
+                    key: u64::MAX,
+                    values_bf16: [0; PLE_ROW_DIM],
+                };
+                128
+            ],
+            cache_victims: vec![0u8; 32],
+            scratch_4k: Aligned4KBuffer::new(8 * 4096).unwrap(),
+            iocp_ws: IocpScatterWorkspace::new(8),
+            in_flight_iocp: 0,
+            scratch_misses: Vec::with_capacity(8),
+            scratch_sector_reqs: Vec::with_capacity(8),
+            scratch_staged: Vec::with_capacity(8),
+            dedup_keys: vec![0u64; SECTOR_DEDUP_CAP],
+            dedup_vals: vec![0u32; SECTOR_DEDUP_CAP],
+            dedup_gens: vec![0u32; SECTOR_DEDUP_CAP],
+            dedup_gen: 0,
+            cache_hits: 0,
+            nvme_fetches: 0,
+            dedup_saved_reads: 0,
+        };
+        let mut out = vec![0.0f32; 2 * PLE_ROW_DIM];
+        eng.lookup_ple_embedding(&[1, 2, 3], &mut out).unwrap();
+        assert!((out[0] - 0.5).abs() < 1e-6, "head 0 global_row 5 must map to shard 1 row 0");
+        assert!((out[PLE_ROW_DIM] - 2.0).abs() < 1e-6, "head 1 global_row 6 must map to shard 1 row 1");
+
+        let _ = std::fs::remove_file(&tmp0);
+        let _ = std::fs::remove_file(&tmp1);
+    }
+
+    #[test]
+    fn test_engram_4way_cache_and_multi_wave_qd_sort() {
+        let tmp = std::env::temp_dir().join(format!("triforge_eng_qd_{}.bin", std::process::id()));
+        // 300 distinct 4 KiB-separated sectors so `scratch_sector_reqs.len() > ENGRAM_IOCP_WAVE_MAX (256)`
+        let n_sectors = 300usize;
+        let mut raw = vec![0u8; n_sectors * 4096];
+        for s in 0..n_sectors {
+            let val = if (s & 1) == 0 { 0x38u8 } else { 0x40u8 }; // 1.0 or 2.0
+            raw[s * 4096..s * 4096 + PLE_ROW_DIM].fill(val);
+        }
+        std::fs::write(&tmp, &raw).unwrap();
+
+        let reader = DirectNvmeIocpReader::open_shards(&[tmp.as_path()]).unwrap();
+        let mut eng = AsyncNvmeEngramEngine {
+            reader,
+            shards: vec![EngramShardDescriptor {
+                nvme_file_idx: 0,
+                base_byte_offset: 0,
+                start_global_row: 0,
+                num_rows: n_sectors,
+                format: EngramRowFormat::Fp8E4M3,
+                row_bytes: 4096,
+            }],
+            total_heads: 1,
+            rows_per_shard: n_sectors,
+            weight_scale: 1.0,
+            head_offsets: vec![],
+            head_vocab_sizes: vec![],
+            layer_multipliers: vec![],
+            eos_token_id: QWEN4_EOS_TOKEN_ID,
+            cache_mask: 31,
+            cache: vec![CacheSlot { key: u64::MAX, values_bf16: [0; PLE_ROW_DIM] }; 128],
+            cache_victims: vec![0u8; 32],
+            scratch_4k: Aligned4KBuffer::new(4 * 4096).unwrap(),
+            iocp_ws: IocpScatterWorkspace::new(16),
+            in_flight_iocp: 0,
+            scratch_misses: Vec::with_capacity(n_sectors),
+            scratch_sector_reqs: Vec::with_capacity(n_sectors),
+            scratch_staged: Vec::with_capacity(n_sectors),
+            dedup_keys: vec![0u64; SECTOR_DEDUP_CAP],
+            dedup_vals: vec![0u32; SECTOR_DEDUP_CAP],
+            dedup_gens: vec![0u32; SECTOR_DEDUP_CAP],
+            dedup_gen: 0,
+            cache_hits: 0,
+            nvme_fetches: 0,
+            dedup_saved_reads: 0,
+        };
+        // Queue all 300 sectors in reverse order to exercise sorting, remapping & 2-wave QD bounding
+        eng.reset_sector_dedup();
+        for i in 0..n_sectors {
+            let s = n_sectors - 1 - i;
+            let req_slot = eng.intern_sector(0, (s * 4096) as u64);
+            eng.scratch_misses.push(PendingPleMiss {
+                token_idx: i,
+                head: 0,
+                cache_key: s as u64,
+                slot_idx: (s & 31) * ENGRAM_CACHE_WAYS,
+                shard_id: 0,
+                in_sector_off: 0,
+                req_slot,
+                req_slot_hi: usize::MAX,
+            });
+        }
+        let mut out = vec![0.0f32; n_sectors * PLE_ROW_DIM];
+        let pending = eng.submit_queued_sectors().unwrap();
+        assert_eq!(pending.pending_iocp as usize, ENGRAM_IOCP_WAVE_MAX);
+        eng.finish_prefetch_batch(pending, &mut out).unwrap();
+        for i in 0..n_sectors {
+            let s = n_sectors - 1 - i;
+            let expect = if (s & 1) == 0 { 1.0f32 } else { 2.0f32 };
+            assert!((out[i * PLE_ROW_DIM] - expect).abs() < 1e-6, "wave mismatch at idx={i} sector={s}");
+        }
+        // Verify 4-way set-associative cache holds 4 colliding keys in the same set simultaneously
+        let set0 = 0usize;
+        for k in 1..=4u64 {
+            eng.insert_cache_4way(set0, 1000 + k, [0x3f80u16; PLE_ROW_DIM]);
+        }
+        for k in 1..=4u64 {
+            assert!(
+                (0..4).any(|w| eng.cache[set0 + w].key == 1000 + k),
+                "4-way cache must retain colliding key {}", 1000 + k
+            );
         }
         let _ = std::fs::remove_file(&tmp);
     }

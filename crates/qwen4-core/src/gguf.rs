@@ -505,11 +505,26 @@ fn read_gguf_string<R: Read>(r: &mut R) -> Result<String, String> {
     Ok(String::from_utf8_lossy(&buf).into_owned())
 }
 
+const MAX_GGUF_ARRAY_DEPTH: usize = 8;
+const MAX_GGUF_METADATA_KV: u64 = 1_000_000;
+const MAX_GGUF_TENSORS: u64 = 2_000_000;
+
+fn seek_forward_checked<R: Seek>(r: &mut R, bytes: u64, ctx: &str) -> Result<(), String> {
+    let delta = i64::try_from(bytes).map_err(|_| format!("{ctx} 偏移超出 i64 上限 ({bytes})"))?;
+    r.seek(SeekFrom::Current(delta))
+        .map(|_| ())
+        .map_err(|e| format!("{ctx} 失败 (bytes={bytes}): {e}"))
+}
+
 fn skip_gguf_scalar_array<R: Read + Seek>(
     r: &mut R,
     elem_type: u32,
     len: u64,
+    depth: usize,
 ) -> Result<(), String> {
+    if depth >= MAX_GGUF_ARRAY_DEPTH {
+        return Err(format!("GGUF 嵌套数组深度超出上限 ({MAX_GGUF_ARRAY_DEPTH})"));
+    }
     let fixed_size: Option<u64> = match elem_type {
         0 | 1 | 7 => Some(1), // U8, I8, Bool
         2 | 3 => Some(2),     // U16, I16
@@ -521,24 +536,26 @@ fn skip_gguf_scalar_array<R: Read + Seek>(
         let bytes = len
             .checked_mul(sz)
             .ok_or_else(|| "GGUF 数组字节长度溢出".to_string())?;
-        r.seek(SeekFrom::Current(bytes as i64))
-            .map_err(|e| format!("跳过 GGUF 定长数组失败 (bytes={bytes}): {e}"))?;
-        return Ok(());
+        return seek_forward_checked(r, bytes, "跳过 GGUF 定长数组");
     }
     if elem_type == 8 {
+        if len > 16_777_216 {
+            return Err(format!("GGUF 字符串数组元素数异常过大: {len}"));
+        }
         for _ in 0..len {
             let slen = read_u64(r).map_err(|e| format!("跳过 GGUF 字符串数组长度失败: {e}"))?;
             if slen > MAX_STRING_BYTES {
                 return Err(format!("GGUF 数组内字符串长度异常: {slen}"));
             }
-            r.seek(SeekFrom::Current(slen as i64))
-                .map_err(|e| format!("跳过 GGUF 数组内字符串失败: {e}"))?;
+            seek_forward_checked(r, slen, "跳过 GGUF 数组内字符串")?;
         }
         return Ok(());
     }
-    // Nested arrays
+    if len > 1_000_000 {
+        return Err(format!("GGUF 嵌套数组长度过大: {len}"));
+    }
     for _ in 0..len {
-        let _ = read_gguf_value(r, elem_type, false)?;
+        let _ = read_gguf_value_depth(r, elem_type, false, depth + 1)?;
     }
     Ok(())
 }
@@ -548,6 +565,18 @@ fn read_gguf_value<R: Read + Seek>(
     vtype: u32,
     load_large_arrays: bool,
 ) -> Result<GgufValue, String> {
+    read_gguf_value_depth(r, vtype, load_large_arrays, 0)
+}
+
+fn read_gguf_value_depth<R: Read + Seek>(
+    r: &mut R,
+    vtype: u32,
+    load_large_arrays: bool,
+    depth: usize,
+) -> Result<GgufValue, String> {
+    if depth >= MAX_GGUF_ARRAY_DEPTH {
+        return Err(format!("GGUF 嵌套数组深度超出上限 ({MAX_GGUF_ARRAY_DEPTH})"));
+    }
     match vtype {
         0 => Ok(GgufValue::U8(read_u8(r).map_err(|e| e.to_string())?)),
         1 => Ok(GgufValue::I8(read_i8(r).map_err(|e| e.to_string())?)),
@@ -562,12 +591,15 @@ fn read_gguf_value<R: Read + Seek>(
             let elem_type = read_u32(r).map_err(|e| format!("读取 GGUF 数组元素类型失败: {e}"))?;
             let len = read_u64(r).map_err(|e| format!("读取 GGUF 数组长度失败: {e}"))?;
             if !load_large_arrays && len > LARGE_ARRAY_THRESHOLD {
-                skip_gguf_scalar_array(r, elem_type, len)?;
+                skip_gguf_scalar_array(r, elem_type, len, depth + 1)?;
                 Ok(GgufValue::ArraySummary { elem_type, len })
             } else {
+                if len > 16_777_216 {
+                    return Err(format!("GGUF 数组长度超出加载上限: {len}"));
+                }
                 let mut items = Vec::with_capacity(len.min(65_536) as usize);
                 for _ in 0..len {
-                    items.push(read_gguf_value(r, elem_type, load_large_arrays)?);
+                    items.push(read_gguf_value_depth(r, elem_type, load_large_arrays, depth + 1)?);
                 }
                 Ok(GgufValue::Array(items))
             }
@@ -580,15 +612,15 @@ fn read_gguf_value<R: Read + Seek>(
 }
 
 #[inline]
-fn align_up(offset: u64, align: u64) -> u64 {
+fn align_up_checked(offset: u64, align: u64) -> Option<u64> {
     if align <= 1 {
-        return offset;
+        return Some(offset);
     }
     let rem = offset % align;
     if rem == 0 {
-        offset
+        Some(offset)
     } else {
-        offset + (align - rem)
+        offset.checked_add(align - rem)
     }
 }
 
@@ -624,6 +656,12 @@ fn parse_single_header(
     let tensor_count = read_u64(&mut r).map_err(|e| format!("读取 tensor_count 失败: {e}"))?;
     let metadata_kv_count =
         read_u64(&mut r).map_err(|e| format!("读取 metadata_kv_count 失败: {e}"))?;
+    if tensor_count > MAX_GGUF_TENSORS || metadata_kv_count > MAX_GGUF_METADATA_KV {
+        return Err(format!(
+            "GGUF 头部计数超出安全上限 (tensors={tensor_count}, kv={metadata_kv_count}): {}",
+            path.display()
+        ));
+    }
 
     let mut metadata = GgufMetadata::default();
     for i in 0..metadata_kv_count {
@@ -636,10 +674,16 @@ fn parse_single_header(
         metadata.kv.insert(key, val);
     }
 
-    let alignment = metadata
-        .get_u64("general.alignment")
-        .filter(|&a| a >= 1)
-        .unwrap_or(GGUF_DEFAULT_ALIGNMENT);
+    let alignment = match metadata.get_u64("general.alignment") {
+        Some(a) if a >= 1 && a <= (1 << 20) && a.is_power_of_two() => a,
+        Some(bad) => {
+            return Err(format!(
+                "GGUF general.alignment 非法 ({bad}，须为 <=1MiB 的 2 的幂): {}",
+                path.display()
+            ));
+        }
+        None => GGUF_DEFAULT_ALIGNMENT,
+    };
 
     let mut raw_tensors = Vec::with_capacity(tensor_count.min(65_536) as usize);
     for i in 0..tensor_count {
@@ -659,28 +703,36 @@ fn parse_single_header(
         let relative_offset =
             read_u64(&mut r).map_err(|e| format!("读取张量 `{name}` 偏移失败: {e}"))?;
         let ggml_type = GgmlType::from_u32(type_id);
-        let byte_len = ggml_type.tensor_byte_len(&dims).unwrap_or(0);
+        let byte_len = ggml_type.tensor_byte_len(&dims).ok_or_else(|| {
+            format!(
+                "GGUF 张量 `{name}` 量化类型不支持或尺寸溢出 (type_id={type_id}, dims={dims:?})"
+            )
+        })?;
         raw_tensors.push((name, dims, ggml_type, relative_offset, byte_len));
     }
 
     let header_end = r
         .stream_position()
         .map_err(|e| format!("获取 GGUF header 结束偏移失败: {e}"))?;
-    let data_offset = align_up(header_end, alignment);
+    let data_offset = align_up_checked(header_end, alignment)
+        .ok_or_else(|| "GGUF data_offset 对齐溢出".to_string())?;
 
-    let tensors = raw_tensors
-        .into_iter()
-        .map(|(name, dims, ggml_type, relative_offset, byte_len)| GgufTensorInfo {
+    let mut tensors = Vec::with_capacity(raw_tensors.len());
+    for (name, dims, ggml_type, relative_offset, byte_len) in raw_tensors {
+        let file_byte_offset = data_offset
+            .checked_add(relative_offset)
+            .ok_or_else(|| format!("GGUF 张量 `{name}` 文件偏移溢出"))?;
+        tensors.push(GgufTensorInfo {
             name,
             dims,
             ggml_type,
             relative_offset,
-            file_byte_offset: data_offset.saturating_add(relative_offset),
+            file_byte_offset,
             byte_len,
             shard_idx,
             shard_path: path.to_path_buf(),
-        })
-        .collect();
+        });
+    }
 
     let shard_info = GgufShardInfo {
         path: path.to_path_buf(),
@@ -1079,7 +1131,7 @@ impl MultiShardGguf {
                     }
                     tokens = Some(out);
                 } else {
-                    skip_gguf_scalar_array(&mut r, elem_type, len)?;
+                    skip_gguf_scalar_array(&mut r, elem_type, len, 0)?;
                 }
             } else if key == "tokenizer.ggml.token_type" && vtype == 9 {
                 let elem_type = read_u32(&mut r).map_err(|e| e.to_string())?;
@@ -1091,12 +1143,12 @@ impl MultiShardGguf {
                     }
                     token_types = Some(out);
                 } else {
-                    skip_gguf_scalar_array(&mut r, elem_type, len)?;
+                    skip_gguf_scalar_array(&mut r, elem_type, len, 0)?;
                 }
             } else if vtype == 9 {
                 let elem_type = read_u32(&mut r).map_err(|e| e.to_string())?;
                 let len = read_u64(&mut r).map_err(|e| e.to_string())?;
-                skip_gguf_scalar_array(&mut r, elem_type, len)?;
+                skip_gguf_scalar_array(&mut r, elem_type, len, 0)?;
             } else {
                 let _ = read_gguf_value(&mut r, vtype, false)?;
             }
@@ -1269,9 +1321,42 @@ mod tests {
             buf.extend_from_slice(&tid.to_le_bytes());
             buf.extend_from_slice(&rel_off.to_le_bytes());
         }
-        let aligned = align_up(buf.len() as u64, alignment) as usize;
+        let aligned = if alignment.is_power_of_two() {
+            ((buf.len() as u64 + alignment - 1) & !(alignment - 1)) as usize
+        } else {
+            buf.len()
+        };
         buf.resize(aligned + append_dummy_payload_bytes, 0xAB);
         buf
+    }
+
+    #[test]
+    fn test_gguf_rejects_non_power_of_two_alignment_and_deep_arrays() {
+        let dir = std::env::temp_dir().join(format!("triforge_gguf_sec_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // Non-power-of-two alignment (e.g. 0 or 33) must be rejected cleanly
+        let bad_align_file = dir.join("bad_align.gguf");
+        let raw_bad_align = build_synthetic_gguf(&[], &[], 33, 64);
+        std::fs::write(&bad_align_file, &raw_bad_align).unwrap();
+        assert!(MultiShardGguf::open_mmap(&[bad_align_file], false).is_err());
+
+        // Deeply nested GGUF metadata array (> MAX_GGUF_ARRAY_DEPTH) must be rejected without stack overflow
+        let mut nested_raw = Vec::new();
+        for _ in 0..10 {
+            nested_raw.extend_from_slice(&9u32.to_le_bytes()); // ARRAY
+            nested_raw.extend_from_slice(&1u64.to_le_bytes()); // len = 1
+        }
+        nested_raw.extend_from_slice(&4u32.to_le_bytes()); // leaf U32
+        nested_raw.extend_from_slice(&1u64.to_le_bytes());
+        nested_raw.extend_from_slice(&42u32.to_le_bytes());
+        let bad_depth_file = dir.join("bad_depth.gguf");
+        let raw_bad_depth = build_synthetic_gguf(&[("bad.nested", 9, nested_raw)], &[], 32, 64);
+        std::fs::write(&bad_depth_file, &raw_bad_depth).unwrap();
+        assert!(MultiShardGguf::open_mmap(&[bad_depth_file], false).is_err());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

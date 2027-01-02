@@ -253,17 +253,33 @@ impl CompactQ8Matrix {
         let mut quants_eo64 = vec![128u8; rows * cols];
 
         let raw_addr = raw_bytes.as_ptr() as usize;
-        let raw_len = raw_bytes.len();
         let sc_addr = scales64.as_mut_ptr() as usize;
-        let sc_len = scales64.len();
         let q_addr = quants_eo64.as_mut_ptr() as usize;
-        let q_len = quants_eo64.len();
 
         pool.parallel_for(rows, move |r_start, r_end| {
-            let raw = unsafe { std::slice::from_raw_parts(raw_addr as *const u8, raw_len) };
-            let sc = unsafe { std::slice::from_raw_parts_mut(sc_addr as *mut f32, sc_len) };
-            let q = unsafe { std::slice::from_raw_parts_mut(q_addr as *mut u8, q_len) };
-            quantize_q8_row_range(raw, rows, cols, r_start, r_end, sc, q);
+            let sub_rows = r_end.saturating_sub(r_start);
+            if sub_rows == 0 {
+                return;
+            }
+            let raw_sub = unsafe {
+                std::slice::from_raw_parts(
+                    (raw_addr as *const u8).add(r_start * cols * 2),
+                    sub_rows * cols * 2,
+                )
+            };
+            let sc_sub = unsafe {
+                std::slice::from_raw_parts_mut(
+                    (sc_addr as *mut f32).add(r_start * nblk),
+                    sub_rows * nblk,
+                )
+            };
+            let q_sub = unsafe {
+                std::slice::from_raw_parts_mut(
+                    (q_addr as *mut u8).add(r_start * cols),
+                    sub_rows * cols,
+                )
+            };
+            quantize_q8_row_range(raw_sub, sub_rows, cols, 0, sub_rows, sc_sub, q_sub);
         });
 
         Self {
@@ -417,7 +433,7 @@ pub fn pack_f32_row_into_q4_panel(
     cols: usize,
     row_f32: &[f32],
 ) {
-    debug_assert_eq!(cols % 64, 0);
+    assert_eq!(cols % 64, 0, "pack_f32_row_into_q4_panel cols must be divisible by 64");
     debug_assert!(row_f32.len() >= cols);
     let nblk = cols / 64;
     for b in 0..nblk {
@@ -671,10 +687,7 @@ pub fn q4_0_batched_gemm_view(
     debug_assert!(y_batch.len() >= batch_size * mat.rows);
 
     #[cfg(target_arch = "x86_64")]
-    let use_vbmi_vnni = std::is_x86_feature_detected!("avx512vbmi")
-        && std::is_x86_feature_detected!("avx512vnni")
-        && std::is_x86_feature_detected!("avx512bw")
-        && std::is_x86_feature_detected!("avx512vl");
+    let use_vbmi_vnni = crate::has_avx512_vbmi_vnni_dq();
     #[cfg(not(target_arch = "x86_64"))]
     let use_vbmi_vnni = false;
 
@@ -755,10 +768,7 @@ fn q4_or_nf4_panel_batched_gemm_view_st<const NF4_LUT: bool>(
     debug_assert!(y_batch.len() >= batch_size * mat.rows);
 
     #[cfg(target_arch = "x86_64")]
-    let use_vbmi_vnni = std::is_x86_feature_detected!("avx512vbmi")
-        && std::is_x86_feature_detected!("avx512vnni")
-        && std::is_x86_feature_detected!("avx512bw")
-        && std::is_x86_feature_detected!("avx512vl");
+    let use_vbmi_vnni = crate::has_avx512_vbmi_vnni_dq();
     #[cfg(not(target_arch = "x86_64"))]
     let use_vbmi_vnni = false;
 
@@ -962,7 +972,7 @@ unsafe fn q4_panel_dot_kx<const K: usize, const NF4_LUT: bool>(
                     1,
                 );
                 let w_u8 = _mm512_permutexvar_epi8(idx64, lut);
-                let ws = bf16_to_f32(*sb.add($r_in));
+                let ws = bf16_to_f32(std::ptr::read_unaligned(sb.add($r_in)));
                 for kt in 0..K {
                     let dp = _mm512_dpbusd_epi32(zero_i32, w_u8, x_i8[kt]);
                     let cs = _mm512_set1_ps(ws * x_sc[kt]);
@@ -1258,10 +1268,7 @@ pub fn q4_0_lm_head_topk_par_per_slot(
     debug_assert!(out_counts.len() >= batch_size);
 
     #[cfg(target_arch = "x86_64")]
-    let use_vbmi_vnni = std::is_x86_feature_detected!("avx512vbmi")
-        && std::is_x86_feature_detected!("avx512vnni")
-        && std::is_x86_feature_detected!("avx512bw")
-        && std::is_x86_feature_detected!("avx512vl");
+    let use_vbmi_vnni = crate::has_avx512_vbmi_vnni_dq();
     #[cfg(not(target_arch = "x86_64"))]
     let use_vbmi_vnni = false;
 
@@ -1438,7 +1445,12 @@ unsafe fn q4_topk_range_vbmi_vnni(
                             let tr = &mut trackers[step_idx];
                             for r_in in 0..rem {
                                 let gid = row_offset + row + r_in;
-                                let v = vals[r_in]
+                                let raw = vals[r_in];
+                                // Penalties are non-negative; skip bitset lookup when raw score already cannot enter Top-K
+                                if tr.len == tr.k && raw < tr.min_val {
+                                    continue;
+                                }
+                                let v = raw
                                     - eval_per_slot_penalty(per_slot_penalties, gid, step_idx);
                                 tr.push(gid, v);
                             }
@@ -1506,8 +1518,13 @@ fn q4_topk_range_scalar(
             }
         }
         for t in 0..batch_size {
-            let v = vals[t] - eval_per_slot_penalty(per_slot_penalties, gid, t);
-            trackers[t].push(gid, v);
+            let tr = &mut trackers[t];
+            let raw = vals[t];
+            if tr.len == tr.k && raw < tr.min_val {
+                continue;
+            }
+            let v = raw - eval_per_slot_penalty(per_slot_penalties, gid, t);
+            tr.push(gid, v);
         }
     }
 }
@@ -1595,7 +1612,7 @@ unsafe fn q4_rows_gemm_2x_vbmi_vnni<const NF4_LUT: bool>(
                         1,
                     );
                     let w_u8 = _mm512_permutexvar_epi8(idx64, lut);
-                    let ws = bf16_to_f32(*sb.add($r_in));
+                    let ws = bf16_to_f32(std::ptr::read_unaligned(sb.add($r_in)));
 
                     let dp0 = _mm512_dpbusd_epi32(zero_i32, w_u8, x0);
                     let cs0 = _mm512_set1_ps(ws * x0_sc);
@@ -1755,7 +1772,7 @@ unsafe fn q4_rows_gemv_4x_vbmi_vnni<const NF4_LUT: bool>(
                         _mm512_inserti64x4(_mm512_castsi256_si512(hi_even32), lo_odd32, 1);
                     let w_u8 = _mm512_permutexvar_epi8(idx64, lut);
                     let dp = _mm512_dpbusd_epi32(zero_i32, w_u8, x_i8);
-                    let ws = bf16_to_f32(*sb.add($r_in));
+                    let ws = bf16_to_f32(std::ptr::read_unaligned(sb.add($r_in)));
                     let cs = _mm512_set1_ps(ws * act_sc);
                     $acc = _mm512_fmadd_ps(_mm512_cvtepi32_ps(dp), cs, $acc);
                     $bias = ws.mul_add(act_bias, $bias);
@@ -1806,8 +1823,7 @@ pub fn q8_0_batched_gemm(
     }
 
     #[cfg(target_arch = "x86_64")]
-    let use_vnni = std::is_x86_feature_detected!("avx512vnni")
-        && std::is_x86_feature_detected!("avx512f");
+    let use_vnni = crate::has_avx512_vnni_dq();
     #[cfg(not(target_arch = "x86_64"))]
     let use_vnni = false;
 
@@ -1848,8 +1864,7 @@ pub fn q8_0_batched_gemm_st(
     debug_assert!(y_batch.len() >= batch_size * mat.rows);
 
     #[cfg(target_arch = "x86_64")]
-    let use_vnni = std::is_x86_feature_detected!("avx512vnni")
-        && std::is_x86_feature_detected!("avx512f");
+    let use_vnni = crate::has_avx512_vnni_dq();
     #[cfg(not(target_arch = "x86_64"))]
     let use_vnni = false;
 

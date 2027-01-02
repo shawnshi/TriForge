@@ -8,10 +8,10 @@
 
 use qwen4_json::{json, ToJson, Value};
 use std::collections::VecDeque;
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::{BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{mpsc, Arc, Mutex};
+use std::sync::{mpsc, Arc, Mutex, RwLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -27,14 +27,91 @@ use std::path::{Path, PathBuf};
 
 use crate::foundry_cli::{
     append_daemon_log, check_catalog_admission, clear_daemon_state, compute_loaded_memory,
-    daemon_log_path, effective_cached_set, load_config, now_unix_secs, open_browser_url,
-    read_last_log_lines, resolve_catalog_model, resolve_effective_primary_model_dir,
-    resolve_local_npu_model_dir, save_config, spawn_detached_daemon, write_daemon_state,
-    DaemonStateRecord, BUILTIN_CATALOG, PRIMARY_BNB4_MODEL_ID, PRIMARY_GGUF_MODEL_ID,
+    daemon_log_path, effective_cached_set, generate_admin_token, load_config, now_unix_secs,
+    open_browser_url, read_last_log_lines, resolve_catalog_model,
+    resolve_effective_primary_model_dir, resolve_local_npu_model_dir, save_config,
+    spawn_detached_daemon, write_daemon_state, DaemonStateRecord, BUILTIN_CATALOG,
+    PRIMARY_BNB4_MODEL_ID, PRIMARY_GGUF_MODEL_ID,
 };
 
 const EMBEDDED_CONSOLE_HTML: &str = include_str!("../ui/console.html");
 const EMBEDDED_LOGO_JPEG: &[u8] = include_bytes!("../ui/triforge-logo.jpg");
+const MAX_CONCURRENT_HTTP_CONNS: usize = 64;
+const MAX_HTTP_HEADER_LINE_BYTES: usize = 8 * 1024;
+const MAX_HTTP_HEADERS_COUNT: usize = 64;
+const MAX_HTTP_HEADERS_TOTAL_BYTES: usize = 32 * 1024;
+const MAX_ADMIN_BODY_BYTES: usize = 256 * 1024;
+const MAX_API_BODY_BYTES: usize = 16 * 1024 * 1024;
+
+#[derive(Clone)]
+struct EngineTelemetrySnapshot {
+    bound_mounted: bool,
+    safetensors_loaded: bool,
+    gguf_loaded: bool,
+    vision_mounted: bool,
+    weight_backend: &'static str,
+    gguf_arch: String,
+    gguf_shards: usize,
+    gguf_tensors: usize,
+    engram_format: &'static str,
+    rocm_active: bool,
+    rocm_dispatches: u64,
+    silicon_route: &'static str,
+    avx512_bf16: bool,
+    moe_warm: usize,
+    moe_total: usize,
+    moe_done: bool,
+    precision_profile: &'static str,
+    qsa_kv_precision: &'static str,
+    gdn_state_precision: &'static str,
+    sensitive_bf16: bool,
+    mtp_draft_depth: usize,
+    estimated_resident_gib: f64,
+    cached_bpe: Option<Arc<qwen4_core::SimpleTiktokenBpe>>,
+}
+
+impl EngineTelemetrySnapshot {
+    fn from_engine(g: &Qwen4BareMetalEngine) -> Self {
+        let (moe_warm, moe_total, moe_done) = g.bg_moe_prefetch_stats();
+        let (gguf_arch, gguf_shards, gguf_tensors) = g
+            .gguf_summary()
+            .map(|(a, s, n)| (a.to_string(), s, n))
+            .unwrap_or_default();
+        let cached_bpe = g.cached_bpe.clone().or_else(|| {
+            g.safetensors
+                .as_ref()
+                .and_then(|st| st.shard_paths().first())
+                .and_then(|p| p.parent())
+                .and_then(|d| qwen4_core::SimpleTiktokenBpe::load_from_model_dir(d).ok())
+                .map(Arc::new)
+        });
+        Self {
+            bound_mounted: g.bound.is_some(),
+            safetensors_loaded: g.safetensors.is_some(),
+            gguf_loaded: g.gguf.is_some(),
+            vision_mounted: g.is_vision_mounted(),
+            weight_backend: g.weight_backend_label(),
+            gguf_arch,
+            gguf_shards,
+            gguf_tensors,
+            engram_format: g.engram_format_label(),
+            rocm_active: g.rocm_prefill_active,
+            rocm_dispatches: g.rocm_kernel_dispatches,
+            silicon_route: g.active_silicon_route_label(),
+            avx512_bf16: g.isa.avx512bf16,
+            moe_warm,
+            moe_total,
+            moe_done,
+            precision_profile: g.precision.profile_label(),
+            qsa_kv_precision: g.precision.qsa_kv_precision.as_str(),
+            gdn_state_precision: g.precision.gdn_state_precision.as_str(),
+            sensitive_bf16: g.precision.sensitive_bf16,
+            mtp_draft_depth: g.mtp_draft_depth,
+            estimated_resident_gib: g.estimated_resident_gib(),
+            cached_bpe,
+        }
+    }
+}
 
 #[derive(Clone)]
 struct DaemonControlShared {
@@ -42,14 +119,56 @@ struct DaemonControlShared {
     bound_port: u16,
     pid: u32,
     started_unix_sec: u64,
+    admin_token: String,
+    allow_lan: bool,
+    active_connections: Arc<AtomicUsize>,
     idle_timeout_minutes: Arc<AtomicU64>,
     last_activity_unix_sec: Arc<AtomicU64>,
     npu_idle_timeout_minutes: Arc<AtomicU64>,
     last_npu_activity_unix_sec: Arc<AtomicU64>,
     npu_auto_reclaimed: Arc<AtomicBool>,
     shutdown_requested: Arc<AtomicBool>,
+    telemetry_snapshot: Arc<RwLock<EngineTelemetrySnapshot>>,
     batch_dispatcher: ContinuousBatchDispatcher,
 }
+
+impl DaemonControlShared {
+    fn publish_telemetry(&self, g: &Qwen4BareMetalEngine) {
+        let snap = EngineTelemetrySnapshot::from_engine(g);
+        if let Ok(mut w) = self.telemetry_snapshot.write() {
+            *w = snap;
+        }
+    }
+
+    fn refresh_or_read_telemetry(
+        &self,
+        engine: &Arc<Mutex<Qwen4BareMetalEngine>>,
+    ) -> EngineTelemetrySnapshot {
+        if let Ok(g) = engine.try_lock() {
+            let snap = EngineTelemetrySnapshot::from_engine(&g);
+            if let Ok(mut w) = self.telemetry_snapshot.write() {
+                *w = snap.clone();
+            }
+            return snap;
+        }
+        self.telemetry_snapshot
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+}
+
+struct ActiveConnectionGuard(Arc<AtomicUsize>);
+impl Drop for ActiveConnectionGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+use crate::http_util::{
+    constant_time_eq_str, format_sse_data_frame, is_loopback_host_str,
+    is_unc_or_forbidden_admin_path, read_bounded_line,
+};
 
 enum BatchTokenEvent {
     PrefillDone {
@@ -76,20 +195,37 @@ struct BatchHttpJob {
     think_limit: usize,
     close_trigger_token_id: u32,
     close_tokens: Vec<u32>,
+    cancelled: Arc<AtomicBool>,
     event_tx: mpsc::Sender<BatchTokenEvent>,
+}
+
+struct CancelOnDropGuard(Arc<AtomicBool>);
+impl Drop for CancelOnDropGuard {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Release);
+    }
 }
 
 #[derive(Clone)]
 struct ContinuousBatchDispatcher {
-    tx: mpsc::Sender<BatchHttpJob>,
+    tx: mpsc::SyncSender<BatchHttpJob>,
     inflight: Arc<AtomicUsize>,
     coalesce_ms: u64,
     enabled: bool,
     force_always: bool,
 }
 
+struct PrefillingBatchEntry {
+    slot: SequenceSlotState,
+    prompt_ids: Vec<u32>,
+    cursor: usize,
+    cancelled: Arc<AtomicBool>,
+    event_tx: mpsc::Sender<BatchTokenEvent>,
+}
+
 struct ActiveBatchEntry {
     slot: SequenceSlotState,
+    cancelled: Arc<AtomicBool>,
     event_tx: mpsc::Sender<BatchTokenEvent>,
     decode_start: Instant,
 }
@@ -101,10 +237,48 @@ impl Drop for InflightGuard {
     }
 }
 
+fn inject_thinking_close_and_sync_slot(
+    eg: &mut Qwen4BareMetalEngine,
+    slot: &mut SequenceSlotState,
+    event_tx: &mpsc::Sender<BatchTokenEvent>,
+) -> Result<bool, String> {
+    if !slot.in_thinking
+        || slot.generated.len() < slot.think_limit
+        || slot.close_tokens.is_empty()
+    {
+        return Ok(true);
+    }
+    slot.in_thinking = false;
+    let avail = slot.max_new_tokens.saturating_sub(slot.generated.len());
+    let n_inj = slot.close_tokens.len().min(avail);
+    if n_inj == 0 {
+        return Ok(true);
+    }
+    let mut pushed = 0usize;
+    let mut client_alive = true;
+    for i in 0..n_inj {
+        let ct = slot.close_tokens[i];
+        slot.generated.push(ct);
+        slot.history.push(ct);
+        slot.record_seen(ct);
+        pushed += 1;
+        if event_tx.send(BatchTokenEvent::Token(ct)).is_err() {
+            slot.finished = true;
+            client_alive = false;
+            break;
+        }
+    }
+    if client_alive && pushed > 0 && slot.generated.len() < slot.max_new_tokens {
+        eg.advance_slot_forced_tokens(slot, pushed)?;
+    }
+    Ok(client_alive)
+}
+
 impl ContinuousBatchDispatcher {
     fn spawn(
         engine: Arc<Mutex<Qwen4BareMetalEngine>>,
         shutdown: Arc<AtomicBool>,
+        telemetry: Arc<RwLock<EngineTelemetrySnapshot>>,
     ) -> Self {
         let enabled = match std::env::var("TRIFORGE_CONTINUOUS_BATCH") {
             Ok(v) => {
@@ -122,6 +296,16 @@ impl ContinuousBatchDispatcher {
             .and_then(|v| v.trim().parse::<usize>().ok())
             .unwrap_or(16)
             .clamp(2, 32);
+        let max_queue = std::env::var("TRIFORGE_MAX_BATCH_QUEUE")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .unwrap_or(64)
+            .clamp(4, 256);
+        let prefill_chunk_tokens = std::env::var("TRIFORGE_CB_PREFILL_CHUNK")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .unwrap_or(256)
+            .clamp(64, 1024);
         let coalesce_ms = if enabled {
             std::env::var("TRIFORGE_BATCH_COALESCE_MS")
                 .ok()
@@ -130,7 +314,7 @@ impl ContinuousBatchDispatcher {
         } else {
             0
         };
-        let (tx, rx) = mpsc::channel::<BatchHttpJob>();
+        let (tx, rx) = mpsc::sync_channel::<BatchHttpJob>(max_queue);
         let inflight = Arc::new(AtomicUsize::new(0));
 
         if enabled {
@@ -139,15 +323,19 @@ impl ContinuousBatchDispatcher {
                 .stack_size(16 * 1024 * 1024)
                 .spawn(move || {
                     let mut pending: VecDeque<BatchHttpJob> = VecDeque::new();
-                    let mut active: Vec<ActiveBatchEntry> = Vec::new();
+                    let mut prefilling: VecDeque<PrefillingBatchEntry> = VecDeque::new();
+                    let mut active: VecDeque<ActiveBatchEntry> = VecDeque::new();
                     let mut rng_counter: u64 = 0x9E37_79B9_7F4A_7C15;
 
                     loop {
-                        if shutdown.load(Ordering::Acquire) && active.is_empty() && pending.is_empty()
+                        if shutdown.load(Ordering::Acquire)
+                            && active.is_empty()
+                            && prefilling.is_empty()
+                            && pending.is_empty()
                         {
                             break;
                         }
-                        if active.is_empty() && pending.is_empty() {
+                        if active.is_empty() && prefilling.is_empty() && pending.is_empty() {
                             match rx.recv_timeout(Duration::from_millis(150)) {
                                 Ok(job) => pending.push_back(job),
                                 Err(mpsc::RecvTimeoutError::Timeout) => continue,
@@ -157,19 +345,24 @@ impl ContinuousBatchDispatcher {
                         while let Ok(job) = rx.try_recv() {
                             pending.push_back(job);
                         }
-                        if active.is_empty() && pending.is_empty() {
+
+                        // Drop disconnected client jobs before acquiring engine lock
+                        pending.retain(|j| !j.cancelled.load(Ordering::Acquire));
+                        prefilling.retain(|p| !p.cancelled.load(Ordering::Acquire));
+                        active.retain(|a| !a.cancelled.load(Ordering::Acquire));
+                        if active.is_empty() && prefilling.is_empty() && pending.is_empty() {
                             continue;
                         }
 
-                        // Hold engine lock strictly for the duration of this admission + batch step
+                        // Hold engine lock strictly for ONE chunked-prefill slice + ONE batched decode step
                         let mut eg = match engine.lock() {
                             Ok(g) => g,
                             Err(_) => break,
                         };
 
-                        // Admission loop with 32 GiB UMA memory guard
-                        while active.len() < max_slots && !pending.is_empty() {
-                            let allow_mem = if active.is_empty() {
+                        // 1. Admission loop with 32 GiB UMA memory guard -> initializes chunked prefill state
+                        while active.len() + prefilling.len() < max_slots && !pending.is_empty() {
+                            let allow_mem = if active.is_empty() && prefilling.is_empty() {
                                 true
                             } else {
                                 query_memory_telemetry()
@@ -184,65 +377,136 @@ impl ContinuousBatchDispatcher {
                                 break;
                             }
                             let job = pending.pop_front().unwrap();
+                            if job.cancelled.load(Ordering::Acquire) {
+                                continue;
+                            }
+                            let nanos = std::time::SystemTime::now()
+                                .duration_since(std::time::UNIX_EPOCH)
+                                .map(|d| d.as_nanos() as u64)
+                                .unwrap_or(0);
                             rng_counter = rng_counter.wrapping_add(0x517C_C1B7_2722_0A95);
+                            let seed = if job.sampling.temperature <= 1e-5 {
+                                rng_counter
+                            } else {
+                                (rng_counter ^ nanos.rotate_left(13)).max(1)
+                            };
                             let mut slot = eg.create_sequence_slot(
                                 job.sampling,
                                 job.max_new_tokens,
-                                rng_counter,
+                                seed,
                             );
                             slot.in_thinking = job.in_thinking;
                             slot.think_limit = job.think_limit;
                             slot.close_trigger_token_id = job.close_trigger_token_id;
                             slot.close_tokens = job.close_tokens;
 
-                            match eg.prefill_into_slot(&mut slot, &job.prompt_ids) {
-                                Ok(first_tok) => {
-                                    let _ = job.event_tx.send(BatchTokenEvent::PrefillDone {
-                                        prompt_tokens: slot.prompt_tokens,
-                                        prefill_ms: slot.prefill_ms,
-                                        prefix_saved: slot.prefix_saved,
+                            match eg.begin_chunked_prefill_slot(&mut slot, &job.prompt_ids) {
+                                Ok(cursor) => {
+                                    prefilling.push_back(PrefillingBatchEntry {
+                                        slot,
+                                        prompt_ids: job.prompt_ids,
+                                        cursor,
+                                        cancelled: job.cancelled,
+                                        event_tx: job.event_tx,
                                     });
-                                    let mut alive = true;
-                                    if !is_qwen4_stop_token(first_tok) && slot.max_new_tokens > 0 {
-                                        alive = job
-                                            .event_tx
-                                            .send(BatchTokenEvent::Token(first_tok))
-                                            .is_ok();
-                                    }
-                                    if !alive || slot.finished {
-                                        let _ = job.event_tx.send(BatchTokenEvent::Done {
-                                            decode_ms: 0.0,
-                                            generated_tokens: slot.generated.len(),
-                                            prompt_tokens: slot.prompt_tokens,
-                                            prefill_ms: slot.prefill_ms,
-                                            prefix_saved: slot.prefix_saved,
-                                        });
-                                    } else {
-                                        active.push(ActiveBatchEntry {
-                                            slot,
-                                            event_tx: job.event_tx,
-                                            decode_start: Instant::now(),
-                                        });
-                                    }
                                 }
                                 Err(e) => {
                                     let _ = job.event_tx.send(BatchTokenEvent::Error(e));
                                 }
                             }
-                            // Drain any freshly queued jobs between prefills so they join this step
-                            while let Ok(more) = rx.try_recv() {
-                                pending.push_back(more);
+                        }
+
+                        // 2. Chunked Prefill: when active decode slots exist, process at most ONE `prefill_chunk_tokens`
+                        // slice so active streams never stall behind multi-thousand-token prompts.
+                        if let Some(mut pf) = prefilling.pop_front() {
+                            if !pf.cancelled.load(Ordering::Acquire) {
+                                let step_cap = if active.is_empty() {
+                                    1024
+                                } else {
+                                    prefill_chunk_tokens
+                                };
+                                match eg.step_chunked_prefill_slot(
+                                    &mut pf.slot,
+                                    &pf.prompt_ids,
+                                    pf.cursor,
+                                    step_cap,
+                                ) {
+                                    Ok((next_cursor, None)) => {
+                                        pf.cursor = next_cursor;
+                                        prefilling.push_front(pf);
+                                    }
+                                    Ok((_, Some(first_tok))) => {
+                                        let _ = pf.event_tx.send(BatchTokenEvent::PrefillDone {
+                                            prompt_tokens: pf.slot.prompt_tokens,
+                                            prefill_ms: pf.slot.prefill_ms,
+                                            prefix_saved: pf.slot.prefix_saved,
+                                        });
+                                        let mut alive = true;
+                                        if !is_qwen4_stop_token(first_tok)
+                                            && pf.slot.max_new_tokens > 0
+                                        {
+                                            alive = pf
+                                                .event_tx
+                                                .send(BatchTokenEvent::Token(first_tok))
+                                                .is_ok();
+                                            if alive && !pf.slot.finished {
+                                                if let Err(e) = inject_thinking_close_and_sync_slot(
+                                                    &mut eg,
+                                                    &mut pf.slot,
+                                                    &pf.event_tx,
+                                                ) {
+                                                    let _ =
+                                                        pf.event_tx.send(BatchTokenEvent::Error(e));
+                                                    pf.slot.finished = true;
+                                                }
+                                                if pf.slot.generated.len() >= pf.slot.max_new_tokens
+                                                {
+                                                    pf.slot.finished = true;
+                                                }
+                                            }
+                                        }
+                                        if !alive || pf.slot.finished {
+                                            let _ = pf.event_tx.send(BatchTokenEvent::Done {
+                                                decode_ms: 0.0,
+                                                generated_tokens: pf.slot.generated.len(),
+                                                prompt_tokens: pf.slot.prompt_tokens,
+                                                prefill_ms: pf.slot.prefill_ms,
+                                                prefix_saved: pf.slot.prefix_saved,
+                                            });
+                                        } else {
+                                            active.push_back(ActiveBatchEntry {
+                                                slot: pf.slot,
+                                                cancelled: pf.cancelled,
+                                                event_tx: pf.event_tx,
+                                                decode_start: Instant::now(),
+                                            });
+                                        }
+                                    }
+                                    Err(e) => {
+                                        let _ = pf.event_tx.send(BatchTokenEvent::Error(e));
+                                    }
+                                }
                             }
                         }
 
+                        // 3. Batched multi-slot decode step
+                        active.retain(|a| !a.cancelled.load(Ordering::Acquire));
                         if !active.is_empty() {
-                            let mut slot_refs: Vec<&mut SequenceSlotState> =
-                                active.iter_mut().map(|e| &mut e.slot).collect();
-                            match eg.step_multi_slot_decode(&mut slot_refs) {
+                            let step_res = {
+                                let mut slot_refs: Vec<&mut SequenceSlotState> =
+                                    active.iter_mut().map(|e| &mut e.slot).collect();
+                                eg.step_multi_slot_decode(&mut slot_refs)
+                            };
+                            match step_res {
                                 Ok(next_toks) => {
                                     for (entry, &tok) in active.iter_mut().zip(next_toks.iter()) {
+                                        if entry.cancelled.load(Ordering::Acquire) {
+                                            entry.slot.finished = true;
+                                            continue;
+                                        }
                                         if is_qwen4_stop_token(tok)
-                                            || entry.slot.generated.len() >= entry.slot.max_new_tokens
+                                            || entry.slot.generated.len()
+                                                >= entry.slot.max_new_tokens
                                         {
                                             entry.slot.finished = true;
                                             let _ = entry.event_tx.send(BatchTokenEvent::Done {
@@ -271,30 +535,14 @@ impl ContinuousBatchDispatcher {
                                             entry.slot.finished = true;
                                             continue;
                                         }
-                                        if entry.slot.in_thinking
-                                            && entry.slot.generated.len() >= entry.slot.think_limit
-                                            && !entry.slot.close_tokens.is_empty()
-                                        {
-                                            entry.slot.in_thinking = false;
-                                            let avail = entry
-                                                .slot
-                                                .max_new_tokens
-                                                .saturating_sub(entry.slot.generated.len());
-                                            let n_inj = entry.slot.close_tokens.len().min(avail);
-                                            for i in 0..n_inj {
-                                                let ct = entry.slot.close_tokens[i];
-                                                entry.slot.generated.push(ct);
-                                                entry.slot.history.push(ct);
-                                                entry.slot.record_seen(ct);
-                                                if entry
-                                                    .event_tx
-                                                    .send(BatchTokenEvent::Token(ct))
-                                                    .is_err()
-                                                {
-                                                    entry.slot.finished = true;
-                                                    break;
-                                                }
-                                            }
+                                        if let Err(e) = inject_thinking_close_and_sync_slot(
+                                            &mut eg,
+                                            &mut entry.slot,
+                                            &entry.event_tx,
+                                        ) {
+                                            let _ = entry.event_tx.send(BatchTokenEvent::Error(e));
+                                            entry.slot.finished = true;
+                                            continue;
                                         }
                                         if entry.slot.generated.len() >= entry.slot.max_new_tokens {
                                             entry.slot.finished = true;
@@ -321,6 +569,9 @@ impl ContinuousBatchDispatcher {
                                     }
                                 }
                             }
+                        }
+                        if let Ok(mut w) = telemetry.write() {
+                            *w = EngineTelemetrySnapshot::from_engine(&eg);
                         }
                         drop(eg);
                     }
@@ -491,6 +742,12 @@ pub fn serve_openai_http(
 
     let pid = std::process::id();
     let started = now_unix_secs();
+    let admin_token = generate_admin_token();
+    let allow_lan = !is_loopback_host_str(host)
+        || std::env::var("TRIFORGE_ALLOW_LAN")
+            .ok()
+            .map(|v| matches!(v.trim(), "1" | "true" | "TRUE" | "yes"))
+            .unwrap_or(false);
     let rec = DaemonStateRecord {
         running: true,
         pid,
@@ -499,6 +756,7 @@ pub fn serve_openai_http(
         started_unix_sec: started,
         idle_timeout_minutes,
         log_file: daemon_log_path().to_string_lossy().into_owned(),
+        admin_token: admin_token.clone(),
     };
     let _ = write_daemon_state(&rec);
     append_daemon_log(
@@ -509,53 +767,91 @@ pub fn serve_openai_http(
         ),
     );
 
+    let ui_display_host = if host == "0.0.0.0" { "127.0.0.1" } else { host };
     println!(
-        "[TriForge 三硅裸金属服务就绪 v2.2.0]\n  OpenAI API : http://{host}:{bound_port}/v1\n  Web 控制台 : http://{host}:{bound_port}/ui"
+        "[TriForge 三硅裸金属服务就绪 v2.2.1]\n  OpenAI API : http://{ui_display_host}:{bound_port}/v1\n  Web 控制台 : http://{ui_display_host}:{bound_port}/ui"
     );
     if open_ui_on_ready {
-        open_browser_url(&format!("http://{host}:{bound_port}/ui"));
+        open_browser_url(&format!("http://{ui_display_host}:{bound_port}/ui"));
     }
 
     let runtime_cfg = load_config();
+    let initial_telemetry = {
+        let eg = engine.lock().unwrap();
+        Arc::new(RwLock::new(EngineTelemetrySnapshot::from_engine(&eg)))
+    };
     let shutdown_requested = Arc::new(AtomicBool::new(false));
-    let batch_dispatcher =
-        ContinuousBatchDispatcher::spawn(Arc::clone(&engine), Arc::clone(&shutdown_requested));
+    let batch_dispatcher = ContinuousBatchDispatcher::spawn(
+        Arc::clone(&engine),
+        Arc::clone(&shutdown_requested),
+        Arc::clone(&initial_telemetry),
+    );
     let ctrl = DaemonControlShared {
         host: host.to_string(),
         bound_port,
         pid,
         started_unix_sec: started,
+        admin_token,
+        allow_lan,
+        active_connections: Arc::new(AtomicUsize::new(0)),
         idle_timeout_minutes: Arc::new(AtomicU64::new(idle_timeout_minutes)),
         last_activity_unix_sec: Arc::new(AtomicU64::new(started)),
         npu_idle_timeout_minutes: Arc::new(AtomicU64::new(runtime_cfg.npu_idle_timeout_minutes)),
         last_npu_activity_unix_sec: Arc::new(AtomicU64::new(started)),
         npu_auto_reclaimed: Arc::new(AtomicBool::new(false)),
         shutdown_requested,
+        telemetry_snapshot: initial_telemetry,
         batch_dispatcher,
     };
     let mut last_npu_check_sec = started;
     if let Ok(mut eg) = engine.lock() {
         eg.start_background_moe_prefetch();
+        ctrl.publish_telemetry(&eg);
     }
 
     while !ctrl.shutdown_requested.load(Ordering::Relaxed) {
         match listener.accept() {
-            Ok((stream, _peer)) => {
+            Ok((mut stream, _peer)) => {
                 let _ = stream.set_nonblocking(false);
                 let _ = stream.set_nodelay(true);
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(15)));
+                let _ = stream.set_write_timeout(Some(Duration::from_secs(30)));
+                let prev = ctrl.active_connections.fetch_add(1, Ordering::AcqRel);
+                if prev >= MAX_CONCURRENT_HTTP_CONNS {
+                    ctrl.active_connections.fetch_sub(1, Ordering::AcqRel);
+                    let _ = write_json(
+                        &mut stream,
+                        503,
+                        r#"{"error":"server at maximum concurrent connection capacity"}"#,
+                    );
+                    continue;
+                }
+                let conn_guard = ActiveConnectionGuard(Arc::clone(&ctrl.active_connections));
                 ctrl.last_activity_unix_sec
                     .store(now_unix_secs(), Ordering::Relaxed);
                 let eng = Arc::clone(&engine);
                 let sched = Arc::clone(&scheduler);
                 let c_shared = ctrl.clone();
-                thread::spawn(move || {
-                    let _ = handle_connection(stream, eng, sched, c_shared, default_effort);
-                });
+                if thread::Builder::new()
+                    .name("triforge-http".into())
+                    .stack_size(4 * 1024 * 1024)
+                    .spawn(move || {
+                        let _cg = conn_guard;
+                        let last_act = Arc::clone(&c_shared.last_activity_unix_sec);
+                        let _ = handle_connection(stream, eng, sched, c_shared, default_effort);
+                        last_act.store(now_unix_secs(), Ordering::Relaxed);
+                    })
+                    .is_err()
+                {
+                    // conn_guard drops automatically if thread spawn fails
+                }
             }
             Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                 let now_sec = now_unix_secs();
                 let idle_limit_min = ctrl.idle_timeout_minutes.load(Ordering::Relaxed);
-                if idle_limit_min > 0 {
+                if idle_limit_min > 0
+                    && ctrl.active_connections.load(Ordering::Acquire) == 0
+                {
                     let elapsed =
                         now_sec.saturating_sub(ctrl.last_activity_unix_sec.load(Ordering::Relaxed));
                     if elapsed >= idle_limit_min * 60 {
@@ -573,7 +869,10 @@ pub fn serve_openai_http(
                 if now_sec.saturating_sub(last_npu_check_sec) >= 5 {
                     last_npu_check_sec = now_sec;
                     let npu_limit_min = ctrl.npu_idle_timeout_minutes.load(Ordering::Relaxed);
-                    if npu_limit_min > 0 && !ctrl.npu_auto_reclaimed.load(Ordering::Relaxed) {
+                    if npu_limit_min > 0
+                        && !ctrl.npu_auto_reclaimed.load(Ordering::Relaxed)
+                        && ctrl.active_connections.load(Ordering::Acquire) == 0
+                    {
                         let npu_elapsed = now_sec
                             .saturating_sub(ctrl.last_npu_activity_unix_sec.load(Ordering::Relaxed));
                         if npu_elapsed >= npu_limit_min * 60 {
@@ -601,7 +900,7 @@ pub fn serve_openai_http(
                         }
                     }
                 }
-                thread::sleep(Duration::from_millis(40));
+                thread::sleep(Duration::from_millis(10));
             }
             Err(e) => {
                 append_daemon_log("WARN", "hyperengine::server", &format!("accept 错误: {e}"));
@@ -626,10 +925,13 @@ fn handle_connection(
     default_effort: ReasoningEffort,
 ) -> std::io::Result<()> {
     let mut reader = BufReader::new(stream.try_clone()?);
-    let mut request_line = String::new();
-    if reader.read_line(&mut request_line)? == 0 {
-        return Ok(());
-    }
+    let request_line = match read_bounded_line(&mut reader, MAX_HTTP_HEADER_LINE_BYTES) {
+        Ok(Some(line)) => line,
+        Ok(None) => return Ok(()),
+        Err(_) => {
+            return write_json(&mut stream, 414, r#"{"error":"request line too long or invalid"}"#);
+        }
+    };
     let parts: Vec<&str> = request_line.split_whitespace().collect();
     if parts.len() < 2 {
         return write_json(&mut stream, 400, r#"{"error":"malformed request line"}"#);
@@ -637,37 +939,210 @@ fn handle_connection(
     let method = parts[0];
     let raw_path = parts[1];
     let path = raw_path.split('?').next().unwrap_or(raw_path);
+    let is_admin_route = path.starts_with("/foundry/admin/");
 
-    let mut content_len = 0usize;
+    let mut content_len: Option<usize> = None;
+    let mut is_chunked = false;
     let mut header_silicon_target: Option<String> = None;
+    let mut header_host: Option<String> = None;
+    let mut header_origin: Option<String> = None;
+    let mut header_sec_fetch_site: Option<String> = None;
+    let mut header_content_type: Option<String> = None;
+    let mut header_admin_token: Option<String> = None;
+    let mut header_count = 0usize;
+    let mut total_hdr_bytes = request_line.len();
+
     loop {
-        let mut hdr = String::new();
-        reader.read_line(&mut hdr)?;
+        header_count += 1;
+        if header_count > MAX_HTTP_HEADERS_COUNT {
+            return write_json(&mut stream, 431, r#"{"error":"too many HTTP headers"}"#);
+        }
+        let hdr = match read_bounded_line(&mut reader, MAX_HTTP_HEADER_LINE_BYTES) {
+            Ok(Some(h)) => h,
+            Ok(None) => break,
+            Err(_) => {
+                return write_json(&mut stream, 431, r#"{"error":"HTTP header line too large"}"#);
+            }
+        };
+        total_hdr_bytes += hdr.len();
+        if total_hdr_bytes > MAX_HTTP_HEADERS_TOTAL_BYTES {
+            return write_json(&mut stream, 431, r#"{"error":"HTTP headers exceed 32 KiB"}"#);
+        }
         if hdr == "\r\n" || hdr == "\n" || hdr.is_empty() {
             break;
         }
         if let Some((k, v)) = hdr.split_once(':') {
             let kt = k.trim();
+            let vt = v.trim();
             if kt.eq_ignore_ascii_case("content-length") {
-                content_len = v.trim().parse().unwrap_or(0);
+                let parsed: usize = match vt.parse() {
+                    Ok(n) => n,
+                    Err(_) => {
+                        return write_json(&mut stream, 400, r#"{"error":"invalid Content-Length"}"#);
+                    }
+                };
+                if let Some(prev) = content_len {
+                    if prev != parsed {
+                        return write_json(&mut stream, 400, r#"{"error":"conflicting Content-Length"}"#);
+                    }
+                }
+                content_len = Some(parsed);
+            } else if kt.eq_ignore_ascii_case("transfer-encoding") {
+                if vt.to_ascii_lowercase().contains("chunked") {
+                    is_chunked = true;
+                }
             } else if kt.eq_ignore_ascii_case("x-silicon-target") {
-                header_silicon_target = Some(v.trim().to_string());
+                header_silicon_target = Some(vt.to_string());
+            } else if kt.eq_ignore_ascii_case("host") {
+                header_host = Some(vt.to_string());
+            } else if kt.eq_ignore_ascii_case("origin") {
+                header_origin = Some(vt.to_string());
+            } else if kt.eq_ignore_ascii_case("sec-fetch-site") {
+                header_sec_fetch_site = Some(vt.to_string());
+            } else if kt.eq_ignore_ascii_case("content-type") {
+                header_content_type = Some(vt.to_string());
+            } else if kt.eq_ignore_ascii_case("x-triforge-token") {
+                header_admin_token = Some(vt.to_string());
+            } else if kt.eq_ignore_ascii_case("authorization") && header_admin_token.is_none() {
+                if let Some(tok) = vt.strip_prefix("Bearer ").or_else(|| vt.strip_prefix("bearer ")) {
+                    header_admin_token = Some(tok.trim().to_string());
+                }
             }
         }
     }
 
-    let mut body_bytes = vec![0u8; content_len];
-    if content_len > 0 {
-        reader.read_exact(&mut body_bytes)?;
+    // DNS Rebinding protection when bound to loopback
+    if is_loopback_host_str(&ctrl.host) {
+        if let Some(ref h) = header_host {
+            let host_only = if h.starts_with('[') {
+                h.split(']').next().map(|s| format!("{s}]")).unwrap_or_default()
+            } else {
+                h.split(':').next().unwrap_or(h).to_string()
+            };
+            if !is_loopback_host_str(&host_only) {
+                return write_admin_json(&mut stream, 403, r#"{"error":"forbidden Host header (DNS rebinding guard)"}"#);
+            }
+        }
     }
 
     if method == "OPTIONS" {
+        if is_admin_route {
+            return write_admin_json(&mut stream, 403, r#"{"error":"CORS preflight denied on admin control plane"}"#);
+        }
         return write_cors_preflight(&mut stream);
     }
 
+    // Strict CSRF / Origin / Token lockdown on `/foundry/admin/*`
+    if is_admin_route {
+        if let Some(ref sfs) = header_sec_fetch_site {
+            if sfs.eq_ignore_ascii_case("cross-site") {
+                return write_admin_json(&mut stream, 403, r#"{"ok":false,"error":"cross-site request blocked"}"#);
+            }
+        }
+        if let Some(ref orig) = header_origin {
+            let allowed_1 = format!("http://127.0.0.1:{}", ctrl.bound_port);
+            let allowed_2 = format!("http://localhost:{}", ctrl.bound_port);
+            let allowed_3 = format!("http://{}:{}", ctrl.host, ctrl.bound_port);
+            if !orig.eq_ignore_ascii_case(&allowed_1)
+                && !orig.eq_ignore_ascii_case(&allowed_2)
+                && !orig.eq_ignore_ascii_case(&allowed_3)
+            {
+                return write_admin_json(&mut stream, 403, r#"{"ok":false,"error":"cross-origin admin request blocked"}"#);
+            }
+        }
+        if method == "POST" {
+            let ct_ok = header_content_type
+                .as_deref()
+                .map(|ct| ct.to_ascii_lowercase().starts_with("application/json"))
+                .unwrap_or(false);
+            if !ct_ok {
+                return write_admin_json(&mut stream, 415, r#"{"ok":false,"error":"Content-Type must be application/json"}"#);
+            }
+        }
+        let tok_ok = header_admin_token
+            .as_deref()
+            .map(|t| constant_time_eq_str(t, &ctrl.admin_token))
+            .unwrap_or(false);
+        if !tok_ok {
+            return write_admin_json(&mut stream, 401, r#"{"ok":false,"error":"unauthorized admin request (missing or invalid X-TriForge-Token)"}"#);
+        }
+    }
+
+    let max_body = if is_admin_route {
+        MAX_ADMIN_BODY_BYTES
+    } else {
+        MAX_API_BODY_BYTES
+    };
+    if is_chunked && content_len.is_some() {
+        return write_json(
+            &mut stream,
+            400,
+            r#"{"error":"conflicting Transfer-Encoding and Content-Length headers"}"#,
+        );
+    }
+    let mut body_bytes: Vec<u8> = Vec::new();
+    if is_chunked {
+        loop {
+            let Some(size_ln) = read_bounded_line(&mut reader, 256)? else {
+                return write_json(&mut stream, 400, r#"{"error":"unexpected EOF in chunked body"}"#);
+            };
+            let hex_part = size_ln.trim().split(';').next().unwrap_or("");
+            let Ok(chunk_len) = usize::from_str_radix(hex_part, 16) else {
+                return write_json(&mut stream, 400, r#"{"error":"invalid chunk size"}"#);
+            };
+            if chunk_len == 0 {
+                let mut trail = [0u8; 2];
+                let _ = reader.read_exact(&mut trail);
+                break;
+            }
+            let Some(next_len) = body_bytes.len().checked_add(chunk_len) else {
+                return write_json(&mut stream, 413, r#"{"error":"payload size overflow"}"#);
+            };
+            if next_len > max_body {
+                return write_json(&mut stream, 413, r#"{"error":"payload too large"}"#);
+            }
+            let cur = body_bytes.len();
+            body_bytes.resize(next_len, 0);
+            reader.read_exact(&mut body_bytes[cur..next_len])?;
+            let mut crlf = [0u8; 2];
+            reader.read_exact(&mut crlf)?;
+        }
+    } else if let Some(clen) = content_len {
+        if clen > max_body {
+            return write_json(&mut stream, 413, r#"{"error":"Content-Length exceeds limit"}"#);
+        }
+        if clen > 0 {
+            body_bytes.reserve(clen.min(65_536));
+            reader.by_ref().take(clen as u64).read_to_end(&mut body_bytes)?;
+            if body_bytes.len() != clen {
+                return write_json(&mut stream, 400, r#"{"error":"incomplete HTTP request body"}"#);
+            }
+        }
+    }
+
+    // Relax read timeout after headers+body are fully received so long inference does not time out
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(300)));
+
     match (method, path) {
         ("GET", "/") | ("GET", "/ui") | ("GET", "/index.html") => {
-            write_html(&mut stream, 200, EMBEDDED_CONSOLE_HTML)
+            let allow_lan_admin = std::env::var("TRIFORGE_ALLOW_LAN_ADMIN")
+                .ok()
+                .as_deref()
+                == Some("1");
+            let peer_is_loopback = stream
+                .peer_addr()
+                .map(|a| a.ip().to_canonical().is_loopback())
+                .unwrap_or(false);
+            let html = if peer_is_loopback || allow_lan_admin {
+                let token_script = format!(
+                    "<script>window.__TRIFORGE_ADMIN_TOKEN__=\"{}\";</script></head>",
+                    ctrl.admin_token
+                );
+                EMBEDDED_CONSOLE_HTML.replacen("</head>", &token_script, 1)
+            } else {
+                EMBEDDED_CONSOLE_HTML.to_string()
+            };
+            write_html(&mut stream, 200, &html)
         }
         ("GET", "/assets/triforge-logo.jpg") | ("GET", "/favicon.ico") => {
             write_binary(&mut stream, 200, "image/jpeg", EMBEDDED_LOGO_JPEG)
@@ -686,74 +1161,7 @@ fn handle_connection(
             handle_admin_post_cli(&mut stream, &body_bytes, &engine, &scheduler, &ctrl)
         }
         ("GET", "/health") | ("GET", "/v1/hardware") => {
-            let (
-                weight_backend,
-                st_loaded,
-                gguf_loaded,
-                gguf_arch,
-                gguf_shards,
-                gguf_tensors,
-                engram_format,
-                rocm_active,
-                rocm_dispatches,
-                silicon_route,
-                avx512_bf16,
-                moe_warm,
-                moe_total,
-                moe_done,
-                precision_profile,
-                qsa_kv_precision,
-                gdn_state_precision,
-                sensitive_bf16,
-            ) = match engine.try_lock() {
-                Ok(g) => {
-                    let (w, t, d) = g.bg_moe_prefetch_stats();
-                    let (g_arch, g_shards, g_tensors) = g
-                        .gguf_summary()
-                        .map(|(a, s, n)| (a.to_string(), s, n))
-                        .unwrap_or_default();
-                    (
-                        g.weight_backend_label(),
-                        g.safetensors.is_some(),
-                        g.gguf.is_some(),
-                        g_arch,
-                        g_shards,
-                        g_tensors,
-                        g.engram_format_label(),
-                        g.rocm_prefill_active,
-                        g.rocm_kernel_dispatches,
-                        g.active_silicon_route_label(),
-                        g.isa.avx512bf16,
-                        w,
-                        t,
-                        d,
-                        g.precision.profile_label(),
-                        g.precision.qsa_kv_precision.as_str(),
-                        g.precision.gdn_state_precision.as_str(),
-                        g.precision.sensitive_bf16,
-                    )
-                }
-                Err(_) => (
-                    "unloaded",
-                    false,
-                    false,
-                    String::new(),
-                    0,
-                    0,
-                    "none",
-                    false,
-                    0,
-                    "zen5-avx512",
-                    false,
-                    0,
-                    0,
-                    false,
-                    "dense-q4",
-                    "bf16",
-                    "bf16",
-                    false,
-                ),
-            };
+            let snap = ctrl.refresh_or_read_telemetry(&engine);
             let (policy_str, flm_client_opt) = match scheduler.try_lock() {
                 Ok(s_guard) => (
                     s_guard.cfg.policy.as_str(),
@@ -769,61 +1177,72 @@ fn handle_connection(
             let ram_gib = query_memory_telemetry()
                 .map(|m| m.total_usable_gib())
                 .unwrap_or(27.8);
-            let primary_model = if gguf_loaded {
+            let primary_model = if snap.gguf_loaded {
                 PRIMARY_GGUF_MODEL_ID
             } else {
                 PRIMARY_BNB4_MODEL_ID
             };
             let payload = qwen4_json::to_string(&HealthResponse {
                 status: "ok",
-                runtime: "triforge-rust-hyperengine-v2.2.0-zero-deps",
+                runtime: "triforge-rust-hyperengine-v2.2.1-zero-deps",
                 bound_port: ctrl.bound_port,
                 primary_model,
-                weight_backend,
-                safetensors_loaded: st_loaded,
-                gguf_loaded,
-                gguf_architecture: &gguf_arch,
-                gguf_shards,
-                gguf_tensors,
-                engram_format,
-                rocm_gfx1150_active: rocm_active,
-                rocm_kernel_dispatches: rocm_dispatches,
-                silicon_route,
-                avx512_bf16,
+                weight_backend: snap.weight_backend,
+                safetensors_loaded: snap.safetensors_loaded,
+                gguf_loaded: snap.gguf_loaded,
+                gguf_architecture: &snap.gguf_arch,
+                gguf_shards: snap.gguf_shards,
+                gguf_tensors: snap.gguf_tensors,
+                engram_format: snap.engram_format,
+                rocm_gfx1150_active: snap.rocm_active,
+                rocm_kernel_dispatches: snap.rocm_dispatches,
+                silicon_route: snap.silicon_route,
+                avx512_bf16: snap.avx512_bf16,
                 xdna2_npu_policy: policy_str,
                 xdna2_flm_sidecar_live: npu_live,
                 on_battery: pwr.on_battery,
                 usable_ram_gib: (ram_gib * 100.0).round() / 100.0,
-                moe_warm_experts: moe_warm,
-                moe_total_experts: moe_total,
-                moe_prefetch_completed: moe_done,
-                precision_profile,
-                qsa_kv_precision,
-                gdn_state_precision,
-                sensitive_bf16,
+                moe_warm_experts: snap.moe_warm,
+                moe_total_experts: snap.moe_total,
+                moe_prefetch_completed: snap.moe_done,
+                precision_profile: snap.precision_profile,
+                qsa_kv_precision: snap.qsa_kv_precision,
+                gdn_state_precision: snap.gdn_state_precision,
+                sensitive_bf16: snap.sensitive_bf16,
             });
             write_json(&mut stream, 200, &payload)
         }
         ("GET", "/v1/models") => {
             let cfg = load_config();
-            let main_owner = engine
-                .try_lock()
-                .map(|g| g.active_silicon_route_label())
-                .unwrap_or("zen5-avx512");
+            let snap = ctrl.refresh_or_read_telemetry(&engine);
+            let main_owner = snap.silicon_route;
             let mut models: Vec<Value> = cfg
                 .loaded_models
                 .iter()
                 .map(|id| {
-                    let owner = if resolve_catalog_model(id)
+                    let is_npu = resolve_catalog_model(id)
                         .map(|m| m.device == "npu")
-                        .unwrap_or(false)
-                    {
+                        .unwrap_or(false);
+                    let owner = if is_npu {
                         "amd-xdna2-fastflowlm-q4nx"
                     } else {
                         main_owner
                     };
+                    let display_id = if !is_npu
+                        && snap.gguf_loaded
+                        && id.eq_ignore_ascii_case(PRIMARY_BNB4_MODEL_ID)
+                    {
+                        PRIMARY_GGUF_MODEL_ID
+                    } else if !is_npu
+                        && snap.safetensors_loaded
+                        && id.eq_ignore_ascii_case(PRIMARY_GGUF_MODEL_ID)
+                    {
+                        PRIMARY_BNB4_MODEL_ID
+                    } else {
+                        id.as_str()
+                    };
                     json!({
-                        "id": id,
+                        "id": display_id,
                         "object": "model",
                         "owned_by": owner,
                     })
@@ -918,49 +1337,17 @@ fn handle_admin_get_state(
     let mem = query_memory_telemetry().ok();
     let usable_gib = mem.map(|m| m.total_usable_gib()).unwrap_or(27.80);
     let avail_gib = mem.map(|m| m.available_gib()).unwrap_or(18.00);
-    let (
-        mtp_depth,
-        safetensors_mounted,
-        vision_mounted,
-        weight_backend,
-        gguf_loaded,
-        gguf_arch,
-        gguf_shards,
-        gguf_tensors,
-        engram_format,
-        precision_profile,
-    ) = engine
-        .lock()
-        .map(|g| {
-            let (g_arch, g_shards, g_tensors) = g
-                .gguf_summary()
-                .map(|(a, s, n)| (a.to_string(), s, n))
-                .unwrap_or_default();
-            (
-                g.mtp_draft_depth,
-                g.bound.is_some(),
-                g.is_vision_mounted(),
-                g.weight_backend_label(),
-                g.gguf.is_some(),
-                g_arch,
-                g_shards,
-                g_tensors,
-                g.engram_format_label(),
-                g.precision.profile_label(),
-            )
-        })
-        .unwrap_or((
-            cfg.mtp_draft_depth,
-            false,
-            false,
-            "unloaded",
-            false,
-            String::new(),
-            0,
-            0,
-            "none",
-            "dense-q4",
-        ));
+    let snap = ctrl.refresh_or_read_telemetry(engine);
+    let mtp_depth = snap.mtp_draft_depth;
+    let safetensors_mounted = snap.bound_mounted;
+    let vision_mounted = snap.vision_mounted;
+    let weight_backend = snap.weight_backend;
+    let gguf_loaded = snap.gguf_loaded;
+    let gguf_arch = snap.gguf_arch;
+    let gguf_shards = snap.gguf_shards;
+    let gguf_tensors = snap.gguf_tensors;
+    let engram_format = snap.engram_format;
+    let precision_profile = snap.precision_profile;
     let (policy_str, flm_port, flm_client_opt, flm_bin_ok, flm_child_running, active_npu_model) = {
         let mut sg = scheduler.lock().unwrap();
         let fp = sg
@@ -1083,7 +1470,7 @@ fn handle_admin_get_state(
     state_map.insert("cached_models".into(), cached.to_json());
     state_map.insert("recent_logs".into(), logs.to_json());
     let state_json = Value::Object(state_map);
-    write_json(stream, 200, &state_json.to_string())
+    write_admin_json(stream, 200, &state_json.to_string())
 }
 
 fn execute_model_load(
@@ -1099,6 +1486,14 @@ fn execute_model_load(
         .unwrap_or(27.80);
 
     let explicit_clean = explicit_model_dir.map(str::trim).filter(|s| !s.is_empty());
+    if let Some(dir_str) = explicit_clean {
+        if is_unc_or_forbidden_admin_path(dir_str) {
+            return Err((400, "禁止挂载远程 UNC/网络共享模型路径".to_string()));
+        }
+    }
+    if is_unc_or_forbidden_admin_path(model_q.trim()) {
+        return Err((400, "禁止挂载远程 UNC/网络共享模型路径".to_string()));
+    }
     let mut resolved_local_q4nx: Option<(PathBuf, qwen4_hal_npu::LocalQ4nxPackage)> = None;
     if let Some(dir_str) = explicit_clean {
         let p = PathBuf::from(dir_str);
@@ -1138,9 +1533,50 @@ fn execute_model_load(
             return Err((400, reason));
         }
 
+        if let Some(dir_str) = explicit_clean {
+            if is_unc_or_forbidden_admin_path(dir_str) {
+                return Err((400, "禁止挂载远程 UNC/网络共享模型路径".to_string()));
+            }
+        }
+
         if spec.id.eq_ignore_ascii_case(PRIMARY_BNB4_MODEL_ID)
             || spec.id.eq_ignore_ascii_case(PRIMARY_GGUF_MODEL_ID)
         {
+            if let Some(dir) = explicit_clean
+                .map(PathBuf::from)
+                .or_else(|| resolve_effective_primary_model_dir(&cfg))
+            {
+                let skip_v = cfg.skip_vision;
+                let ple_opt = cfg
+                    .ple_sidecar_path
+                    .as_deref()
+                    .filter(|s| !s.is_empty())
+                    .map(Path::new);
+                let mut g = engine
+                    .lock()
+                    .map_err(|_| (500, "主引擎互斥锁异常".to_string()))?;
+                match g.reload_model_dir_with_ple(&dir, ple_opt, skip_v) {
+                    Ok(n_tensors) => {
+                        g.start_background_moe_prefetch();
+                        ctrl.publish_telemetry(&g);
+                        cfg.primary_model_dir = Some(dir.to_string_lossy().into_owned());
+                        reason = format!(
+                            "已热挂载 {} [backend={}, {} 个张量, engram={}]",
+                            dir.display(),
+                            g.weight_backend_label(),
+                            n_tensors,
+                            g.engram_format_label()
+                        );
+                    }
+                    Err(e) => {
+                        let msg = format!("挂载主权重目录 {} 失败: {e}", dir.display());
+                        append_daemon_log("ERROR", "hyperengine::model", &msg);
+                        return Err((400, msg));
+                    }
+                }
+            } else {
+                reason = "主引擎准入通过 (当前尚未绑定本地权重目录，可在『服务与集成』中填入 --model-dir 热挂载)".to_string();
+            }
             if !cfg
                 .cached_models
                 .iter()
@@ -1154,37 +1590,6 @@ fn execute_model_load(
                 .any(|x| x.eq_ignore_ascii_case(spec.id))
             {
                 cfg.loaded_models.push(spec.id.to_string());
-            }
-            if let Some(dir) = explicit_clean
-                .map(PathBuf::from)
-                .or_else(|| resolve_effective_primary_model_dir(&cfg))
-            {
-                cfg.primary_model_dir = Some(dir.to_string_lossy().into_owned());
-                let skip_v = cfg.skip_vision;
-                let ple_opt = cfg
-                    .ple_sidecar_path
-                    .as_deref()
-                    .filter(|s| !s.is_empty())
-                    .map(Path::new);
-                if let Ok(mut g) = engine.lock() {
-                    match g.reload_model_dir_with_ple(&dir, ple_opt, skip_v) {
-                        Ok(n_tensors) => {
-                            g.start_background_moe_prefetch();
-                            reason = format!(
-                                "已热挂载 {} [backend={}, {} 个张量, engram={}]",
-                                dir.display(),
-                                g.weight_backend_label(),
-                                n_tensors,
-                                g.engram_format_label()
-                            );
-                        }
-                        Err(e) => {
-                            reason = format!("主引擎状态已标记加载，但挂载权重目录失败: {e}");
-                        }
-                    }
-                }
-            } else {
-                reason = "主引擎准入通过 (当前尚未绑定本地权重目录，可在『服务与集成』中填入 --model-dir 热挂载)".to_string();
             }
             let _ = save_config(&cfg);
             append_daemon_log(
@@ -1206,9 +1611,6 @@ fn execute_model_load(
             .as_ref()
             .map(|(p, _)| p.clone())
             .or_else(|| resolve_local_npu_model_dir(&cfg, spec.id));
-        if let Some(ref d) = local_dir {
-            cfg.primary_model_dir = Some(d.to_string_lossy().into_owned());
-        }
         cfg.npu_model = spec.id.to_string();
 
         let desired_pmode = match cfg.npu_pmode.as_str() {
@@ -1216,20 +1618,9 @@ fn execute_model_load(
             other => NpuPowerMode::parse(other)
                 .unwrap_or_else(|_| NpuPowerMode::auto_from_power_supply()),
         };
-        let main_res = engine
-            .lock()
-            .map(|g| {
-                if g.bound.is_some() {
-                    if g.gguf.is_some() {
-                        13.50
-                    } else {
-                        10.05
-                    }
-                } else {
-                    0.0
-                }
-            })
-            .unwrap_or(0.0);
+        let main_res = ctrl
+            .refresh_or_read_telemetry(engine)
+            .estimated_resident_gib;
 
         let mut pending_npu: Option<(qwen4_hal_npu::FlmNpuClient, String, String)> = None;
         if let Ok(mut sg) = scheduler.lock() {
@@ -1328,11 +1719,9 @@ fn execute_model_load(
             other => NpuPowerMode::parse(other)
                 .unwrap_or_else(|_| NpuPowerMode::auto_from_power_supply()),
         };
-        let main_res = engine
-            .lock()
-            .map(|g| if g.bound.is_some() { 10.05 } else { 0.0 })
-            .unwrap_or(0.0);
-        cfg.primary_model_dir = Some(dir.to_string_lossy().into_owned());
+        let main_res = ctrl
+            .refresh_or_read_telemetry(engine)
+            .estimated_resident_gib;
         cfg.npu_model = pkg.served_model_id.clone();
 
         let (client, v_reason, served_id) = {
@@ -1401,6 +1790,7 @@ fn execute_model_unload(
     model_q: &str,
     engine: &Arc<Mutex<Qwen4BareMetalEngine>>,
     scheduler: &Arc<Mutex<TriSiliconScheduler>>,
+    ctrl: &DaemonControlShared,
 ) -> Value {
     let mut cfg = load_config();
     match action {
@@ -1409,6 +1799,7 @@ fn execute_model_unload(
             let _ = save_config(&cfg);
             if let Ok(mut g) = engine.lock() {
                 g.unload_weights();
+                ctrl.publish_telemetry(&g);
             }
             if let Ok(mut sg) = scheduler.lock() {
                 if let Some(sup) = sg.sidecar.as_mut() {
@@ -1449,9 +1840,12 @@ fn execute_model_unload(
                 !x.eq_ignore_ascii_case(&target_id) && !x.eq_ignore_ascii_case(model_q)
             });
             let _ = save_config(&cfg);
-            if target_id.eq_ignore_ascii_case("unsloth/Qwen4-35B-A3B-unsloth-bnb-4bit") {
+            if target_id.eq_ignore_ascii_case(PRIMARY_BNB4_MODEL_ID)
+                || target_id.eq_ignore_ascii_case(PRIMARY_GGUF_MODEL_ID)
+            {
                 if let Ok(mut g) = engine.lock() {
                     g.unload_weights();
+                    ctrl.publish_telemetry(&g);
                 }
             } else if resolve_catalog_model(&target_id)
                 .map(|m| m.device == "npu")
@@ -1510,15 +1904,15 @@ fn handle_admin_post_models(
 
     match action {
         "load" => match execute_model_load(model_q, model_dir_q, engine, scheduler, ctrl) {
-            Ok(out) => write_json(stream, 200, &out.to_string()),
+            Ok(out) => write_admin_json(stream, 200, &out.to_string()),
             Err((code, err)) => {
                 let msg = json!({"ok": false, "error": err}).to_string();
-                write_json(stream, code, &msg)
+                write_admin_json(stream, code, &msg)
             }
         },
         "unload" | "unload_all" | "unload_npu" => {
-            let out = execute_model_unload(action, model_q, engine, scheduler);
-            write_json(stream, 200, &out.to_string())
+            let out = execute_model_unload(action, model_q, engine, scheduler, ctrl);
+            write_admin_json(stream, 200, &out.to_string())
         }
         "download" => {
             if let Some(spec) = resolve_catalog_model(model_q) {
@@ -1536,7 +1930,7 @@ fn handle_admin_post_models(
                     &format!("已注册缓存 {} ({:.2} GB)", spec.id, spec.disk_gib),
                 );
             }
-            write_json(stream, 200, r#"{"ok":true}"#)
+            write_admin_json(stream, 200, r#"{"ok":true}"#)
         }
         "remove_cache" => {
             let target_id = resolve_catalog_model(model_q)
@@ -1552,9 +1946,9 @@ fn handle_admin_post_models(
                 "hyperengine::cache",
                 &format!("已清理模型缓存记录: {target_id}"),
             );
-            write_json(stream, 200, r#"{"ok":true}"#)
+            write_admin_json(stream, 200, r#"{"ok":true}"#)
         }
-        _ => write_json(stream, 400, r#"{"ok":false,"error":"unknown model action"}"#),
+        _ => write_admin_json(stream, 400, r#"{"ok":false,"error":"unknown model action"}"#),
     }
 }
 
@@ -1576,18 +1970,32 @@ fn handle_admin_post_service(
         "stop" => {
             append_daemon_log("WARN", "hyperengine::server", "收到管理面停止服务指令");
             ctrl.shutdown_requested.store(true, Ordering::Relaxed);
-            write_json(stream, 200, r#"{"ok":true,"status":"stopping"}"#)
+            write_admin_json(stream, 200, r#"{"ok":true,"status":"stopping"}"#)
         }
         "configure" => {
             let mut cfg = load_config();
             if let Some(h) = payload.get("host").and_then(|s| s.as_str()) {
-                cfg.host = h.to_string();
+                let ht = h.trim();
+                if !is_loopback_host_str(ht) && !ctrl.allow_lan {
+                    return write_admin_json(
+                        stream,
+                        403,
+                        r#"{"ok":false,"error":"在线切换非回环监听地址已被拒绝；请在命令行显式设置 TRIFORGE_ALLOW_LAN=1 或使用 CLI --host 启动"}"#,
+                    );
+                }
+                cfg.host = ht.to_string();
             }
-            if let Some(p) = payload.get("port").and_then(|n| n.as_u64()) {
-                cfg.port = p as u16;
+            if let Some(p_val) = payload.get("port") {
+                let Some(p) = p_val.as_u64().and_then(|n| u16::try_from(n).ok()) else {
+                    return write_admin_json(stream, 400, r#"{"ok":false,"error":"invalid port (0..=65535)"}"#);
+                };
+                cfg.port = p;
             }
-            if let Some(fp) = payload.get("flm_port").and_then(|n| n.as_u64()) {
-                cfg.flm_port = fp as u16;
+            if let Some(fp_val) = payload.get("flm_port") {
+                let Some(fp) = fp_val.as_u64().and_then(|n| u16::try_from(n).ok()).filter(|&n| n >= 1024 && n != ctrl.bound_port) else {
+                    return write_admin_json(stream, 400, r#"{"ok":false,"error":"invalid flm_port (must be 1024..=65535 and != bound_port)"}"#);
+                };
+                cfg.flm_port = fp;
             }
             if let Some(idle) = payload
                 .get("idle_timeout_minutes")
@@ -1633,6 +2041,7 @@ fn handle_admin_post_service(
                 cfg.mtp_draft_depth = clamped;
                 if let Ok(mut eg) = engine.lock() {
                     eg.mtp_draft_depth = clamped;
+                    ctrl.publish_telemetry(&eg);
                 }
             }
             if let Some(fnm_raw) = payload.get("fast_npu_model").and_then(|s| s.as_str()) {
@@ -1650,6 +2059,9 @@ fn handle_admin_post_service(
 
             if let Some(ple_raw) = payload.get("ple_sidecar_path").and_then(|s| s.as_str()) {
                 let ple_trim = ple_raw.trim();
+                if is_unc_or_forbidden_admin_path(ple_trim) {
+                    return write_admin_json(stream, 400, r#"{"ok":false,"error":"UNC path not allowed"}"#);
+                }
                 cfg.ple_sidecar_path = if ple_trim.is_empty() {
                     None
                 } else {
@@ -1658,6 +2070,9 @@ fn handle_admin_post_service(
             }
             if let Some(mm_raw) = payload.get("mmproj_path").and_then(|s| s.as_str()) {
                 let mm_trim = mm_raw.trim();
+                if is_unc_or_forbidden_admin_path(mm_trim) {
+                    return write_admin_json(stream, 400, r#"{"ok":false,"error":"UNC path not allowed"}"#);
+                }
                 cfg.mmproj_path = if mm_trim.is_empty() {
                     None
                 } else {
@@ -1670,10 +2085,13 @@ fn handle_admin_post_service(
             let mut mount_msg: Option<String> = None;
             if let Some(md_raw) = payload.get("primary_model_dir").and_then(|s| s.as_str()) {
                 let md = md_raw.trim();
+                if is_unc_or_forbidden_admin_path(md) {
+                    return write_admin_json(stream, 400, r#"{"ok":false,"error":"UNC model directory path not allowed"}"#);
+                }
                 if md.is_empty() {
                     cfg.primary_model_dir = None;
                 } else {
-                    cfg.primary_model_dir = Some(md.to_string());
+                    let prev_primary_model_dir = cfg.primary_model_dir.clone();
                     let path = PathBuf::from(md);
                     if let Some(q4nx_pkg) = qwen4_hal_npu::inspect_local_q4nx_dir(&path) {
                         let target_tag = if q4nx_pkg.family == "qwen3.5" {
@@ -1697,20 +2115,9 @@ fn handle_admin_post_service(
                         {
                             cfg.loaded_models.push(target_tag.clone());
                         }
-                        let main_res = engine
-                            .lock()
-                            .map(|g| {
-                                if g.bound.is_some() {
-                                    if g.gguf.is_some() {
-                                        13.50
-                                    } else {
-                                        10.05
-                                    }
-                                } else {
-                                    0.0
-                                }
-                            })
-                            .unwrap_or(0.0);
+                        let main_res = ctrl
+                            .refresh_or_read_telemetry(engine)
+                            .estimated_resident_gib;
                         let mut pending_npu_wait: Option<(qwen4_hal_npu::FlmNpuClient, String)> = None;
                         if let Ok(mut sg) = scheduler.lock() {
                             sg.cfg.default_npu_model = target_tag.clone();
@@ -1765,7 +2172,9 @@ fn handle_admin_post_service(
                         if let Ok(mut eg) = engine.lock() {
                             match eg.reload_model_dir_with_ple(&path, ple_opt, skip_v) {
                                 Ok(n) => {
+                                    cfg.primary_model_dir = Some(md.to_string());
                                     eg.start_background_moe_prefetch();
+                                    ctrl.publish_telemetry(&eg);
                                     let model_id = if eg.gguf.is_some() {
                                         PRIMARY_GGUF_MODEL_ID
                                     } else {
@@ -1790,32 +2199,34 @@ fn handle_admin_post_service(
                                     );
                                 }
                                 Err(e) => {
-                                    mount_msg = Some(format!("权重目录热挂载失败: {e}"));
-                                    append_daemon_log(
-                                        "ERROR",
-                                        "hyperengine::weights",
-                                        mount_msg.as_deref().unwrap_or(""),
-                                    );
+                                    cfg.primary_model_dir = prev_primary_model_dir;
+                                    let err_msg = format!("权重目录热挂载失败: {e}");
+                                    append_daemon_log("ERROR", "hyperengine::weights", &err_msg);
+                                    let err_json = json!({"ok": false, "error": err_msg}).to_string();
+                                    return write_admin_json(stream, 400, &err_json);
                                 }
                             }
                         }
                     }
                 }
             }
-            let _ = save_config(&cfg);
-
-            // 若用户请求切换到新的端口（含 0 动态分配），后台无缝拉起新监听进程并优雅退役旧监听器
+            // 若用户请求切换到新的端口（含 0 动态分配），先拉起新监听进程确认成功后才落盘配置
             if cfg.port != ctrl.bound_port || cfg.host != ctrl.host {
                 match spawn_detached_daemon(&cfg.host, cfg.port, cfg.idle_timeout_minutes) {
                     Ok(new_rec) => {
-                        let new_url =
-                            format!("http://{}:{}/ui", new_rec.host, new_rec.bound_port);
+                        let _ = save_config(&cfg);
+                        let ui_host = if new_rec.host == "0.0.0.0" {
+                            "127.0.0.1"
+                        } else {
+                            new_rec.host.as_str()
+                        };
+                        let new_url = format!("http://{ui_host}:{}/ui", new_rec.bound_port);
                         append_daemon_log(
                             "INFO",
                             "hyperengine::server",
                             &format!(
-                                "API 端口热切换完成 -> http://{}:{}/v1 (PID={})",
-                                new_rec.host, new_rec.bound_port, new_rec.pid
+                                "API 端口热切换完成 -> http://{ui_host}:{}/v1 (PID={})",
+                                new_rec.bound_port, new_rec.pid
                             ),
                         );
                         let resp = json!({
@@ -1825,16 +2236,17 @@ fn handle_admin_post_service(
                             "new_url": new_url,
                             "mount_note": mount_msg,
                         });
-                        let res = write_json(stream, 200, &resp.to_string());
+                        let res = write_admin_json(stream, 200, &resp.to_string());
                         ctrl.shutdown_requested.store(true, Ordering::Relaxed);
                         return res;
                     }
                     Err(e) => {
                         let err = json!({"ok": false, "error": e}).to_string();
-                        return write_json(stream, 500, &err);
+                        return write_admin_json(stream, 500, &err);
                     }
                 }
             }
+            let _ = save_config(&cfg);
 
             append_daemon_log(
                 "INFO",
@@ -1850,9 +2262,9 @@ fn handle_admin_post_service(
                 "bound_port": ctrl.bound_port,
                 "mount_note": mount_msg,
             });
-            write_json(stream, 200, &resp.to_string())
+            write_admin_json(stream, 200, &resp.to_string())
         }
-        _ => write_json(stream, 400, r#"{"ok":false,"error":"unknown service action"}"#),
+        _ => write_admin_json(stream, 400, r#"{"ok":false,"error":"unknown service action"}"#),
     }
 }
 
@@ -1868,26 +2280,33 @@ fn handle_admin_post_cache(stream: &mut TcpStream, body_bytes: &[u8]) -> std::io
     match action {
         "cd" => {
             if let Some(p) = payload.get("path").and_then(|s| s.as_str()) {
-                let _ = std::fs::create_dir_all(p);
-                cfg.cache_location = p.to_string();
+                let pt = p.trim();
+                if pt.is_empty() || is_unc_or_forbidden_admin_path(pt) {
+                    return write_admin_json(stream, 400, r#"{"ok":false,"error":"invalid or UNC cache path"}"#);
+                }
+                if let Err(e) = std::fs::create_dir_all(pt) {
+                    let msg = json!({"ok": false, "error": format!("创建缓存目录失败: {e}")}).to_string();
+                    return write_admin_json(stream, 400, &msg);
+                }
+                cfg.cache_location = pt.to_string();
                 let _ = save_config(&cfg);
                 append_daemon_log(
                     "INFO",
                     "hyperengine::cache",
-                    &format!("缓存目录已更新为: {p}"),
+                    &format!("缓存目录已更新为: {pt}"),
                 );
-                return write_json(stream, 200, r#"{"ok":true}"#);
+                return write_admin_json(stream, 200, r#"{"ok":true}"#);
             }
-            write_json(stream, 400, r#"{"ok":false,"error":"missing path"}"#)
+            write_admin_json(stream, 400, r#"{"ok":false,"error":"missing path"}"#)
         }
         "clear" => {
             cfg.loaded_models.clear();
             cfg.cached_models.clear();
             let _ = save_config(&cfg);
             append_daemon_log("WARN", "hyperengine::cache", "已清空缓存目录注册表");
-            write_json(stream, 200, r#"{"ok":true}"#)
+            write_admin_json(stream, 200, r#"{"ok":true}"#)
         }
-        _ => write_json(stream, 400, r#"{"ok":false,"error":"unknown cache action"}"#),
+        _ => write_admin_json(stream, 400, r#"{"ok":false,"error":"unknown cache action"}"#),
     }
 }
 
@@ -1928,7 +2347,7 @@ fn handle_admin_post_cli(
             let mut eg = engine.lock().unwrap();
             let rep = eg.run_10x_comparison_benchmark(16);
             format!(
-                "[TriForge HyperEngine v2.2.0 实机硅片压测 — PID {}]
+                "[TriForge HyperEngine v2.2.1 实机硅片压测 — PID {}]
 {}",
                 ctrl.pid,
                 qwen4_json::to_string_pretty(&rep)
@@ -1949,7 +2368,7 @@ fn handle_admin_post_cli(
                     .unwrap_or(cfg.flm_port);
                 (live, fp, sg.cfg.policy.as_str().to_string())
             };
-            let st_mounted = engine.lock().map(|g| g.bound.is_some()).unwrap_or(false);
+            let st_mounted = ctrl.refresh_or_read_telemetry(engine).bound_mounted;
             format!(
                 "State        : RUNNING (Native Win32 Daemon)
 PID          : {}
@@ -2069,9 +2488,9 @@ Idle Timeout : {} minutes",
                 .copied()
                 .find(|t| !t.starts_with('-'));
             let v = if unload_all || positional.is_none() {
-                execute_model_unload("unload_all", "", engine, scheduler)
+                execute_model_unload("unload_all", "", engine, scheduler, ctrl)
             } else {
-                execute_model_unload("unload", positional.unwrap_or(""), engine, scheduler)
+                execute_model_unload("unload", positional.unwrap_or(""), engine, scheduler, ctrl)
             };
             format!("[OK] {}", v.get_string("note", "已卸载"))
         }
@@ -2117,7 +2536,7 @@ Idle Timeout : {} minutes",
             }
         }
         ("npu", "stop") | ("npu", "unload") => {
-            let v = execute_model_unload("unload_npu", "", engine, scheduler);
+            let v = execute_model_unload("unload_npu", "", engine, scheduler, ctrl);
             format!("[OK] {}", v.get_string("note", "已停止 XDNA 2 NPU 旁路"))
         }
         ("npu", "status") | ("npu", "") => {
@@ -2185,7 +2604,7 @@ Idle Timeout : {} minutes",
             };
             let (main_g, npu_g) = compute_loaded_memory(&cfg.loaded_models);
             format!(
-                "[TriForge v2.2.0 Live Silicon Telemetry · PID {}]
+                "[TriForge v2.2.1 Live Silicon Telemetry · PID {}]
 Win32 Memory : {:.2} GiB Usable | {:.2} GiB Available | Battery={} ({}%)
 Active Budget: Main={:.2} GiB (Safetensors Mounted={}) + NPU={:.2} GiB / {:.2} GiB Cap
 Zen 5 CPUID  : {}
@@ -2213,7 +2632,7 @@ Cache Dir    : {}",
     };
 
     let resp = json!({"ok": true, "output": out_txt});
-    write_json(stream, 200, &resp.to_string())
+    write_admin_json(stream, 200, &resp.to_string())
 }
 
 fn handle_eval_logprobs(
@@ -2535,7 +2954,8 @@ fn handle_chat_completion(
     let preserve_thinking = req.chat_template_kwargs.preserve_thinking.unwrap_or(true);
 
     let explicit_target = header_silicon_target.or(req.silicon_target.as_deref());
-    let primary_mounted = if has_images {
+    let mut pre_snap = ctrl.refresh_or_read_telemetry(&engine);
+    let primary_mounted = if has_images && pre_snap.bound_mounted && !pre_snap.vision_mounted {
         engine
             .lock()
             .map(|mut g| {
@@ -2556,14 +2976,13 @@ fn handle_chat_completion(
                         }
                     }
                 }
+                ctrl.publish_telemetry(&g);
+                pre_snap = EngineTelemetrySnapshot::from_engine(&g);
                 mounted
             })
             .unwrap_or(false)
     } else {
-        engine
-            .lock()
-            .map(|g| g.bound.is_some())
-            .unwrap_or(false)
+        pre_snap.bound_mounted
     };
     let (mut decision, flm_client_opt, served_npu_model_id) = {
         let s_guard = scheduler.lock().unwrap();
@@ -2623,7 +3042,11 @@ fn handle_chat_completion(
             }
         };
         if !flm_alive && flm_bin_ok && ctrl.npu_auto_reclaimed.swap(false, Ordering::Relaxed) {
-            let main_res = if primary_mounted { 10.05 } else { 0.0 };
+            let main_res = if primary_mounted {
+                pre_snap.estimated_resident_gib
+            } else {
+                0.0
+            };
             if let Ok(mut sg) = scheduler.lock() {
                 if let Some(sup) = sg.sidecar.as_mut() {
                     if sup.ensure_running(main_res).is_ok() {
@@ -2708,25 +3131,37 @@ fn handle_chat_completion(
                         _ => {}
                     }
                 } else {
-                    write!(
-                        stream,
-                        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream; charset=utf-8\r\nAccess-Control-Allow-Origin: *\r\nCache-Control: no-cache\r\nX-Silicon-Route: xdna2-npu-q4nx\r\nConnection: close\r\n\r\n"
-                    )?;
+                    let mut sse_hdr_sent = false;
                     let proxy_res = flm_cli.proxy_chat_completions(
                         npu_req_val,
                         Some(&effective_model_for_flm),
                         true,
                         |sse_data| {
+                            if !sse_hdr_sent {
+                                stream
+                                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream; charset=utf-8\r\nAccess-Control-Allow-Origin: *\r\nCache-Control: no-cache\r\nX-Silicon-Route: xdna2-npu-q4nx\r\nConnection: close\r\n\r\n")
+                                    .map_err(|e| e.to_string())?;
+                                sse_hdr_sent = true;
+                            }
                             let out_data = if disable_npu_thinking {
                                 normalize_flm_non_thinking_sse_line(sse_data)
                             } else {
                                 sse_data.to_string()
                             };
-                            write!(stream, "data: {out_data}\n\n").map_err(|e| e.to_string())?;
+                            let mut frame = String::with_capacity(out_data.len() + 10);
+                            frame.push_str("data: ");
+                            frame.push_str(&out_data);
+                            frame.push_str("\n\n");
+                            stream.write_all(frame.as_bytes()).map_err(|e| e.to_string())?;
                             stream.flush().map_err(|e| e.to_string())
                         },
                     );
                     if proxy_res.is_ok() {
+                        return Ok(());
+                    }
+                    if sse_hdr_sent {
+                        let _ = stream.write_all(b"data: [DONE]\n\n");
+                        let _ = stream.flush();
                         return Ok(());
                     }
                 }
@@ -2798,24 +3233,13 @@ fn handle_chat_completion(
 
     let (raw_output, prompt_tok_actual, comp_tok_actual, est_tps, tel_opt, active_silicon_route) =
         if use_continuous_batch {
-            let (has_bound, bpe_opt, active_route, rocm_active) = {
-                let guard = engine.lock().unwrap();
-                let bpe = guard.cached_bpe.clone().or_else(|| {
-                    guard
-                        .safetensors
-                        .as_ref()
-                        .and_then(|st| st.shard_paths().first())
-                        .and_then(|p| p.parent())
-                        .and_then(|d| qwen4_core::SimpleTiktokenBpe::load_from_model_dir(d).ok())
-                        .map(Arc::new)
-                });
-                (
-                    guard.bound.is_some(),
-                    bpe,
-                    guard.active_silicon_route_label(),
-                    guard.rocm_prefill_active,
-                )
-            };
+            let cb_snap = ctrl.refresh_or_read_telemetry(&engine);
+            let (has_bound, bpe_opt, active_route, rocm_active) = (
+                cb_snap.bound_mounted,
+                cb_snap.cached_bpe,
+                cb_snap.silicon_route,
+                cb_snap.rocm_active,
+            );
             if has_bound {
                 let prompt_ids: Vec<u32> = if let Some(bpe) = &bpe_opt {
                     bpe.encode_segments(&prompt_segments)
@@ -2852,6 +3276,8 @@ fn handle_chat_completion(
                         }
                     }
                 }
+                let cancelled = Arc::new(AtomicBool::new(false));
+                let _cancel_guard = CancelOnDropGuard(Arc::clone(&cancelled));
                 let (event_tx, event_rx) = mpsc::channel::<BatchTokenEvent>();
                 let job = BatchHttpJob {
                     prompt_ids: prompt_ids.clone(),
@@ -2861,9 +3287,26 @@ fn handle_chat_completion(
                     think_limit,
                     close_trigger_token_id,
                     close_tokens,
+                    cancelled,
                     event_tx,
                 };
-                let _ = ctrl.batch_dispatcher.tx.send(job);
+                match ctrl.batch_dispatcher.tx.try_send(job) {
+                    Ok(()) => {}
+                    Err(mpsc::TrySendError::Full(_)) => {
+                        return write_json(
+                            stream,
+                            429,
+                            r#"{"error":"continuous batch queue is full; please retry shortly"}"#,
+                        );
+                    }
+                    Err(mpsc::TrySendError::Disconnected(_)) => {
+                        return write_json(
+                            stream,
+                            503,
+                            r#"{"error":"continuous batch scheduler is unavailable"}"#,
+                        );
+                    }
+                }
 
                 if req.stream {
                     let created_ts = now_unix_secs();
@@ -2903,10 +3346,8 @@ fn handle_chat_completion(
                             "model": model_name,
                             "choices": [{"index": 0, "delta": Value::Object(delta_map), "finish_reason": null}]
                         });
-                        if write!(st, "data: {chunk}\n\n").is_err() || st.flush().is_err() {
-                            return false;
-                        }
-                        true
+                        let frame = format_sse_data_frame(&chunk.to_string());
+                        st.write_all(frame.as_bytes()).is_ok() && st.flush().is_ok()
                     };
 
                     for ev in event_rx {
@@ -3146,12 +3587,33 @@ fn handle_chat_completion(
                 stream.write_all(sse_hdr.as_bytes())?;
                 stream.flush()?;
 
+                // Decouple TCP socket writes from `engine.lock()` via a bounded writer thread so a
+                // stalled slow client never freezes the global inference mutex.
+                let mut writer_stream = stream.try_clone()?;
+                let _ = writer_stream.set_write_timeout(Some(Duration::from_secs(15)));
+                let (frame_tx, frame_rx) = mpsc::sync_channel::<String>(64);
+                let writer_alive = Arc::new(AtomicBool::new(true));
+                let writer_alive_bg = Arc::clone(&writer_alive);
+                let writer_handle = thread::spawn(move || {
+                    for frame in frame_rx {
+                        if writer_stream.write_all(frame.as_bytes()).is_err()
+                            || writer_stream.flush().is_err()
+                        {
+                            writer_alive_bg.store(false, Ordering::Release);
+                            break;
+                        }
+                    }
+                });
+
                 let mut parser = Qwen4ThinkingParser::new(effort);
                 let mut pending_utf8: Vec<u8> = Vec::with_capacity(64);
                 let mut stream_broken = false;
-                let emit_delta = |st: &mut TcpStream, r_part: &str, c_part: &str| -> bool {
+                let enqueue_delta = |r_part: &str, c_part: &str| -> bool {
                     if r_part.is_empty() && c_part.is_empty() {
                         return true;
+                    }
+                    if !writer_alive.load(Ordering::Acquire) {
+                        return false;
                     }
                     let mut delta_map = qwen4_json::Map::new();
                     if !r_part.is_empty() {
@@ -3167,10 +3629,11 @@ fn handle_chat_completion(
                         "model": model_name,
                         "choices": [{"index": 0, "delta": Value::Object(delta_map), "finish_reason": null}]
                     });
-                    if write!(st, "data: {chunk}\n\n").is_err() || st.flush().is_err() {
-                        return false;
-                    }
-                    true
+                    let mut frame = String::with_capacity(192);
+                    frame.push_str("data: ");
+                    frame.push_str(&chunk.to_string());
+                    frame.push_str("\n\n");
+                    frame_tx.try_send(frame).is_ok()
                 };
 
                 let (gen_ids, tel) = guard
@@ -3190,7 +3653,7 @@ fn handle_chat_completion(
                             let piece = qwen4_core::drain_valid_utf8_prefix(&mut pending_utf8);
                             if !piece.is_empty() {
                                 let (rp, cp) = parser.feed(&piece);
-                                if !emit_delta(stream, &rp, &cp) {
+                                if !enqueue_delta(&rp, &cp) {
                                     stream_broken = true;
                                     return false;
                                 }
@@ -3235,19 +3698,24 @@ fn handle_chat_completion(
                             },
                         )
                     });
+                drop(guard);
 
                 if !stream_broken {
                     if !pending_utf8.is_empty() {
                         let tail_str = String::from_utf8_lossy(&pending_utf8);
                         let (rp, cp) = parser.feed(&tail_str);
-                        if !emit_delta(stream, &rp, &cp) {
-                            return Ok(());
+                        if !enqueue_delta(&rp, &cp) {
+                            stream_broken = true;
                         }
                     }
-                    let (r_tail, c_tail) = parser.flush();
-                    if !emit_delta(stream, &r_tail, &c_tail) {
-                        return Ok(());
+                    if !stream_broken {
+                        let (r_tail, c_tail) = parser.flush();
+                        if !enqueue_delta(&r_tail, &c_tail) {
+                            stream_broken = true;
+                        }
                     }
+                }
+                if !stream_broken && writer_alive.load(Ordering::Acquire) {
                     let p_tok = tel.prompt_tokens;
                     let c_tok = gen_ids.len();
                     let finish_reason = if c_tok >= max_gen_tokens {
@@ -3272,9 +3740,14 @@ fn handle_chat_completion(
                             "estimated_tok_per_sec": tps_r2
                         }
                     });
-                    let _ = write!(stream, "data: {chunk_end}\n\ndata: [DONE]\n\n");
-                    let _ = stream.flush();
+                    let mut end_frame = String::with_capacity(256);
+                    end_frame.push_str("data: ");
+                    end_frame.push_str(&chunk_end.to_string());
+                    end_frame.push_str("\n\ndata: [DONE]\n\n");
+                    let _ = frame_tx.send(end_frame);
                 }
+                drop(frame_tx);
+                let _ = writer_handle.join();
                 return Ok(());
             }
             let (gen_ids, tel) = guard
@@ -3489,11 +3962,11 @@ fn handle_chat_completion(
 
 fn write_html(stream: &mut TcpStream, status: u16, html: &str) -> std::io::Result<()> {
     let bytes = html.as_bytes();
-    write!(
-        stream,
-        "HTTP/1.1 {status} OK\r\nContent-Type: text/html; charset=utf-8\r\nCache-Control: no-store\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+    let hdr = format!(
+        "HTTP/1.1 {status} OK\r\nContent-Type: text/html; charset=utf-8\r\nCache-Control: no-store\r\nX-Frame-Options: DENY\r\nContent-Security-Policy: frame-ancestors 'none'\r\nX-Content-Type-Options: nosniff\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
         bytes.len()
-    )?;
+    );
+    stream.write_all(hdr.as_bytes())?;
     stream.write_all(bytes)?;
     stream.flush()
 }
@@ -3504,20 +3977,53 @@ fn write_binary(
     content_type: &str,
     bytes: &[u8],
 ) -> std::io::Result<()> {
-    write!(
-        stream,
-        "HTTP/1.1 {status} OK\r\nContent-Type: {content_type}\r\nCache-Control: public, max-age=86400\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+    let hdr = format!(
+        "HTTP/1.1 {status} OK\r\nContent-Type: {content_type}\r\nCache-Control: public, max-age=86400\r\nX-Content-Type-Options: nosniff\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
         bytes.len()
-    )?;
+    );
+    stream.write_all(hdr.as_bytes())?;
     stream.write_all(bytes)?;
     stream.flush()
 }
 
 fn write_cors_preflight(stream: &mut TcpStream) -> std::io::Result<()> {
-    write!(
-        stream,
-        "HTTP/1.1 204 No Content\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS\r\nAccess-Control-Allow-Headers: Content-Type, Authorization, X-Silicon-Target\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+    stream.write_all(
+        b"HTTP/1.1 204 No Content\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS\r\nAccess-Control-Allow-Headers: Content-Type, Authorization, X-Silicon-Target\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
     )?;
+    stream.flush()
+}
+
+fn http_status_reason(status: u16) -> &'static str {
+    match status {
+        200 => "OK",
+        400 => "Bad Request",
+        401 => "Unauthorized",
+        403 => "Forbidden",
+        404 => "Not Found",
+        413 => "Payload Too Large",
+        414 => "URI Too Long",
+        415 => "Unsupported Media Type",
+        429 => "Too Many Requests",
+        431 => "Request Header Fields Too Large",
+        500 => "Internal Server Error",
+        502 => "Bad Gateway",
+        503 => "Service Unavailable",
+        _ => "Internal Server Error",
+    }
+}
+
+/// Admin control-plane JSON response: strictly NO `Access-Control-Allow-Origin: *`.
+fn write_admin_json(stream: &mut TcpStream, status: u16, body: &str) -> std::io::Result<()> {
+    let reason = http_status_reason(status);
+    let bytes = body.as_bytes();
+    let mut pkt = Vec::with_capacity(bytes.len() + 192);
+    let _ = write!(
+        pkt,
+        "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json; charset=utf-8\r\nCache-Control: no-store\r\nX-Frame-Options: DENY\r\nX-Content-Type-Options: nosniff\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        bytes.len()
+    );
+    pkt.extend_from_slice(bytes);
+    stream.write_all(&pkt)?;
     stream.flush()
 }
 
@@ -3532,22 +4038,16 @@ fn write_json_with_route(
     silicon_route: &str,
     _rationale: &str,
 ) -> std::io::Result<()> {
-    let reason = match status {
-        200 => "OK",
-        400 => "Bad Request",
-        404 => "Not Found",
-        500 => "Internal Server Error",
-        502 => "Bad Gateway",
-        503 => "Service Unavailable",
-        _ => "Internal Server Error",
-    };
+    let reason = http_status_reason(status);
     let bytes = body.as_bytes();
-    write!(
-        stream,
+    let mut pkt = Vec::with_capacity(bytes.len() + 224);
+    let _ = write!(
+        pkt,
         "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json; charset=utf-8\r\nAccess-Control-Allow-Origin: *\r\nX-Silicon-Route: {silicon_route}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
         bytes.len()
-    )?;
-    stream.write_all(bytes)?;
+    );
+    pkt.extend_from_slice(bytes);
+    stream.write_all(&pkt)?;
     stream.flush()
 }
 

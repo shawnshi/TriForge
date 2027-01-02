@@ -68,7 +68,7 @@ pub fn quantize_activations_even_odd_w4a8(x: &[f32], out_blocks: &mut [QuantActB
     let nblk = x.len() / 64;
     debug_assert!(out_blocks.len() >= nblk);
     #[cfg(target_arch = "x86_64")]
-    if nblk > 0 && std::is_x86_feature_detected!("avx512f") {
+    if nblk > 0 && crate::has_avx512_dq() {
         unsafe {
             quantize_activations_even_odd_avx512(x, out_blocks, nblk);
             return;
@@ -188,6 +188,7 @@ impl<'a> Nf4QuantStateView<'a> {
     #[inline(always)]
     pub fn decode_block_absmax(&self, block_idx: usize) -> f32 {
         if let Some(q_u8) = self.q_absmax_u8 {
+            assert!(self.nested_blocksize > 0, "Nf4QuantStateView nested_blocksize must be > 0");
             let code_idx = unsafe { *q_u8.get_unchecked(block_idx) } as usize;
             let n_scale =
                 unsafe { *self.nested_absmax.get_unchecked(block_idx / self.nested_blocksize) };
@@ -212,16 +213,13 @@ pub fn nf4_w4a8_batched_gemm(
     if batch_size == 0 || view.out_rows == 0 {
         return;
     }
+    assert_eq!(view.in_cols % 64, 0, "Nf4QuantStateView in_cols must be divisible by 64");
     let nblk = view.in_cols / 64;
     debug_assert!(qx_batch.len() >= batch_size * nblk);
     debug_assert!(y_batch.len() >= batch_size * view.out_rows);
 
     #[cfg(target_arch = "x86_64")]
-    let use_vbmi_vnni = std::is_x86_feature_detected!("avx512vbmi")
-        && std::is_x86_feature_detected!("avx512vnni")
-        && std::is_x86_feature_detected!("avx512bw")
-        && std::is_x86_feature_detected!("avx512vl")
-        && view.blocksize == 64;
+    let use_vbmi_vnni = crate::has_avx512_vbmi_vnni_dq() && view.blocksize == 64;
     #[cfg(not(target_arch = "x86_64"))]
     let use_vbmi_vnni = false;
 
@@ -256,16 +254,13 @@ pub fn nf4_w4a8_batched_gemm_st(
     if batch_size == 0 || view.out_rows == 0 {
         return;
     }
+    assert_eq!(view.in_cols % 64, 0, "Nf4QuantStateView in_cols must be divisible by 64");
     let nblk = view.in_cols / 64;
     debug_assert!(qx_batch.len() >= batch_size * nblk);
     debug_assert!(y_batch.len() >= batch_size * view.out_rows);
 
     #[cfg(target_arch = "x86_64")]
-    let use_vbmi_vnni = std::is_x86_feature_detected!("avx512vbmi")
-        && std::is_x86_feature_detected!("avx512vnni")
-        && std::is_x86_feature_detected!("avx512bw")
-        && std::is_x86_feature_detected!("avx512vl")
-        && view.blocksize == 64;
+    let use_vbmi_vnni = crate::has_avx512_vbmi_vnni_dq() && view.blocksize == 64;
     #[cfg(not(target_arch = "x86_64"))]
     let use_vbmi_vnni = false;
 
@@ -296,16 +291,13 @@ pub fn nf4_w4a8_batched_gemm_rows_st(
     if batch_size == 0 || r_start >= r_end || r_end > view.out_rows {
         return;
     }
+    assert_eq!(view.in_cols % 64, 0, "Nf4QuantStateView in_cols must be divisible by 64");
     let nblk = view.in_cols / 64;
     debug_assert!(qx_batch.len() >= batch_size * nblk);
     debug_assert!(y_batch.len() >= batch_size * view.out_rows);
 
     #[cfg(target_arch = "x86_64")]
-    let use_vbmi_vnni = std::is_x86_feature_detected!("avx512vbmi")
-        && std::is_x86_feature_detected!("avx512vnni")
-        && std::is_x86_feature_detected!("avx512bw")
-        && std::is_x86_feature_detected!("avx512vl")
-        && view.blocksize == 64;
+    let use_vbmi_vnni = crate::has_avx512_vbmi_vnni_dq() && view.blocksize == 64;
     #[cfg(not(target_arch = "x86_64"))]
     let use_vbmi_vnni = false;
 
@@ -331,17 +323,14 @@ pub fn nf4_w4a8_gemv_rows_st(
     if r_start >= r_end || r_end > view.out_rows {
         return;
     }
+    assert_eq!(view.in_cols % 64, 0, "Nf4QuantStateView in_cols must be divisible by 64");
     let nblk = view.in_cols / 64;
     let tile_len = r_end - r_start;
     debug_assert!(qx.len() >= nblk);
     debug_assert!(y_tile.len() >= tile_len);
 
     #[cfg(target_arch = "x86_64")]
-    let use_vbmi_vnni = std::is_x86_feature_detected!("avx512vbmi")
-        && std::is_x86_feature_detected!("avx512vnni")
-        && std::is_x86_feature_detected!("avx512bw")
-        && std::is_x86_feature_detected!("avx512vl")
-        && view.blocksize == 64;
+    let use_vbmi_vnni = crate::has_avx512_vbmi_vnni_dq() && view.blocksize == 64;
     #[cfg(not(target_arch = "x86_64"))]
     let use_vbmi_vnni = false;
 
@@ -363,6 +352,7 @@ fn nf4_rows_gemv_tile_scalar(
     r_end: usize,
     y_tile_ptr: *mut f32,
 ) {
+    assert_eq!(view.in_cols % 64, 0, "Nf4QuantStateView in_cols must be divisible by 64");
     let nblk = view.in_cols / 64;
     let packed_cols = view.in_cols >> 1;
     let lut = &K_NF4_I8_LUT64.0;
@@ -397,6 +387,7 @@ pub fn nf4_double_dequant_gemv(
     pool: &Zen5SpinPool,
 ) {
     // 栈上固定上限快速缓冲 (2048 cols -> 32 blocks，零堆分配)
+    assert_eq!(view.in_cols % 64, 0, "Nf4QuantStateView in_cols must be divisible by 64");
     let nblk = view.in_cols / 64;
     if nblk <= 64 && view.blocksize == 64 {
         let mut stack_qx = [QuantActBlock64::default(); 64];
@@ -417,6 +408,7 @@ fn nf4_rows_batched_scalar(
     r_end: usize,
     y_ptr: *mut f32,
 ) {
+    assert_eq!(view.in_cols % 64, 0, "Nf4QuantStateView in_cols must be divisible by 64");
     let nblk = view.in_cols / 64;
     let packed_cols = view.in_cols >> 1;
     let out_rows = view.out_rows;
@@ -472,6 +464,7 @@ unsafe fn nf4_2rows_k_tile<const K: usize>(
     let zero_i32 = _mm512_setzero_si512();
     let inv_127 = 1.0f32 / 127.0f32;
 
+    assert_eq!(view.in_cols % 64, 0, "Nf4QuantStateView in_cols must be divisible by 64");
     let nblk = view.in_cols / 64;
     let packed_cols = view.in_cols >> 1;
     let out_rows = view.out_rows;
@@ -656,6 +649,7 @@ unsafe fn nf4_rows_batched_vbmi_vnni(
     let zero_i32 = _mm512_setzero_si512();
     let inv_127 = 1.0f32 / 127.0f32;
 
+    assert_eq!(view.in_cols % 64, 0, "Nf4QuantStateView in_cols must be divisible by 64");
     let nblk = view.in_cols / 64;
     let packed_cols = view.in_cols >> 1;
     let out_rows = view.out_rows;
@@ -777,6 +771,7 @@ unsafe fn nf4_rows_gemv_4x_vbmi_vnni(
     let zero_i32 = _mm512_setzero_si512();
     let inv_127 = 1.0f32 / 127.0f32;
 
+    assert_eq!(view.in_cols % 64, 0, "Nf4QuantStateView in_cols must be divisible by 64");
     let nblk = view.in_cols / 64;
     let packed_cols = view.in_cols >> 1;
     let q_abs_ptr = view.q_absmax_u8.map(|s| s.as_ptr());

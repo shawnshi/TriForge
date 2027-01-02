@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <meta name="color-scheme" content="light dark" />
   <meta name="text-scale" content="scale" />
-  <title>TriForge（三硅锻炉）Control Plane v2.2.0 — Foundry Local &amp; Tri-Silicon Studio</title>
+  <title>TriForge（三硅锻炉）Control Plane v2.2.1 — Foundry Local &amp; Tri-Silicon Studio</title>
   <link rel="icon" type="image/jpeg" href="/assets/triforge-logo.jpg" />
   <style>
     @layer reset, tokens, base, components, utilities;
@@ -1346,7 +1346,7 @@
           <div style="min-width: 0;">
             <div class="brand-title-row">
               <h1 class="brand-title">TriForge（三硅锻炉）Control Plane</h1>
-              <span class="chip mono">v2.2.0 · Zero-CDN</span>
+              <span class="chip mono">v2.2.1 · Zero-CDN</span>
               <span id="daemonBadge" class="chip chip-success mono">
                 <span class="status-dot" aria-hidden="true"></span>
                 <span id="daemonBadgeText">RUNNING · 127.0.0.1:8000</span>
@@ -2540,14 +2540,14 @@
         if (m.prefixCacheHit) statsParts.push(`PrefixCache=${m.prefixCacheHit}`);
 
         return `
-          <div class="msg-row msg-assistant">
+          <div class="msg-row msg-assistant" data-msg-idx="${idx}">
             <div class="msg-card-assistant">
               <div class="msg-header">
                 <span class="chip ${routeChipClass} mono">${escapeHtml(m.route || 'tri-silicon')}</span>
-                <span class="mono" style="color: var(--ink-muted);">${m.streaming ? '流式生成中…' : (statsParts.join(' · ') || '就绪')}</span>
+                <span class="mono js-msg-stats" style="color: var(--ink-muted);">${m.streaming ? '流式生成中…' : (statsParts.join(' · ') || '就绪')}</span>
               </div>
-              ${thinkingSection}
-              ${bodyHtml}
+              <div class="js-thinking-wrap">${thinkingSection}</div>
+              <div class="js-msg-body-wrap">${bodyHtml}</div>
               <div class="msg-footer">
                 <span class="mono">${escapeHtml(m.rationale || 'TriSiliconScheduler 实机路由')}</span>
                 <div class="row-gap-sm">
@@ -2560,6 +2560,46 @@
         `;
       }).join('');
       box.scrollTop = box.scrollHeight;
+    }
+
+    let _streamRafId = null;
+    function scheduleStreamingCardUpdate(idx) {
+      if (_streamRafId !== null) return;
+      _streamRafId = requestAnimationFrame(function () {
+        _streamRafId = null;
+        const box = document.getElementById('chatMessagesBox');
+        const m = state.chatMessages[idx];
+        if (!box || !m) return;
+        const card = box.querySelector(`.msg-assistant[data-msg-idx="${idx}"]`);
+        if (!card) {
+          renderChatMessages();
+          return;
+        }
+        const thinkWrap = card.querySelector('.js-thinking-wrap');
+        if (thinkWrap && m.reasoning) {
+          let details = thinkWrap.querySelector('details.thinking-box');
+          if (!details) {
+            thinkWrap.innerHTML = `<details class="thinking-box" open><summary></summary><progress class="reasoning-skeleton" aria-label="推理中"></progress><div class="thinking-body"></div></details>`;
+            details = thinkWrap.querySelector('details.thinking-box');
+          }
+          const sumEl = details.querySelector('summary');
+          const bodyEl = details.querySelector('.thinking-body');
+          const progEl = details.querySelector('progress.reasoning-skeleton');
+          if (m.streaming && !m.content) {
+            if (sumEl) sumEl.textContent = `正在进行深度推理推演…（${m.reasoning.length} 字符）`;
+          } else {
+            if (sumEl) sumEl.textContent = `思考过程（${m.reasoning.length} 字符，点击展开）`;
+            if (progEl) progEl.remove();
+            if (details.hasAttribute('open')) details.removeAttribute('open');
+          }
+          if (bodyEl) bodyEl.textContent = m.reasoning;
+        }
+        const bodyWrap = card.querySelector('.js-msg-body-wrap');
+        if (bodyWrap && m.content) {
+          bodyWrap.innerHTML = `<div class="msg-markdown">${renderSafeMarkdown(m.content)}</div>`;
+        }
+        box.scrollTop = box.scrollHeight;
+      });
     }
 
     function copyChatMessage(idx) {
@@ -2609,6 +2649,10 @@
     }
 
     function abortActiveGeneration() {
+      if (_streamRafId !== null) {
+        cancelAnimationFrame(_streamRafId);
+        _streamRafId = null;
+      }
       if (state.activeAbort) {
         state.activeAbort.abort();
         state.activeAbort = null;
@@ -2787,9 +2831,13 @@
               }
             } catch (_parseErr) {}
           }
-          renderChatMessages();
+          scheduleStreamingCardUpdate(assistantIdx);
         }
 
+        if (_streamRafId !== null) {
+          cancelAnimationFrame(_streamRafId);
+          _streamRafId = null;
+        }
         const totalSec = Math.max(0.001, (performance.now() - tStart) / 1000.0);
         if (msgObj.ttftSec == null) {
           msgObj.ttftSec = firstTokenAt ? (firstTokenAt - tStart) / 1000.0 : totalSec;
@@ -2944,11 +2992,11 @@
         const loadBtn = isThisLoading
           ? '<button type="button" class="btn btn-sm" disabled>加载中…</button>'
           : (isActuallyLoaded
-              ? `<button type="button" class="btn btn-sm" onclick="handleLoadToggle('${escapeHtml(m.id)}')">卸载</button>`
-              : `<button type="button" class="btn btn-sm btn-primary" ${adm.ok ? '' : 'disabled'} onclick="handleLoadToggle('${escapeHtml(m.id)}')">加载</button>`);
+              ? `<button type="button" class="btn btn-sm" data-model-id="${escapeHtml(m.id)}" onclick="handleLoadToggle(this.dataset.modelId)">卸载</button>`
+              : `<button type="button" class="btn btn-sm btn-primary" ${adm.ok ? '' : 'disabled'} data-model-id="${escapeHtml(m.id)}" onclick="handleLoadToggle(this.dataset.modelId)">加载</button>`);
         const dlBtn = !m.cached
-          ? `<button type="button" class="btn btn-sm" onclick="handleDownloadModel('${escapeHtml(m.id)}')">下载</button>`
-          : `<button type="button" class="btn btn-sm" onclick="openRemoveCacheModal('${escapeHtml(m.id)}')">清缓存</button>`;
+          ? `<button type="button" class="btn btn-sm" data-model-id="${escapeHtml(m.id)}" onclick="handleDownloadModel(this.dataset.modelId)">下载</button>`
+          : `<button type="button" class="btn btn-sm" data-model-id="${escapeHtml(m.id)}" onclick="openRemoveCacheModal(this.dataset.modelId)">清缓存</button>`;
 
         return `
           <tr>
@@ -2971,7 +3019,7 @@
               <div class="row-gap-sm" style="justify-content: flex-end;">
                 ${loadBtn}
                 ${dlBtn}
-                <button type="button" class="btn btn-sm" onclick="openModelInfoModal('${escapeHtml(m.id)}')">详情</button>
+                <button type="button" class="btn btn-sm" data-model-id="${escapeHtml(m.id)}" onclick="openModelInfoModal(this.dataset.modelId)">详情</button>
               </div>
             </td>
           </tr>
@@ -3152,7 +3200,7 @@
         `<p>将从 <code class="inline-code">${escapeHtml(state.cacheLocation)}</code> 清理 <strong>${escapeHtml(m.id)}</strong> 的缓存注册记录（预计释放 ${m.diskGiB.toFixed(2)} GB）。</p>`,
         `
           <button type="button" class="btn btn-sm" onclick="closeAppDialog()">取消</button>
-          <button type="button" class="btn btn-danger btn-sm" onclick="executeRemoveCache('${escapeHtml(m.id)}')">确认清理</button>
+          <button type="button" class="btn btn-danger btn-sm" data-model-id="${escapeHtml(m.id)}" onclick="executeRemoveCache(this.dataset.modelId)">确认清理</button>
         `
       );
     }
@@ -3345,7 +3393,7 @@
 
     function exportRuntimeConfigJson() {
       const payload = {
-        runtime: 'triforge-rust-hyperengine-v2.2.0',
+        runtime: 'triforge-rust-hyperengine-v2.2.1',
         server: { host: state.host, port: state.port, idle_timeout_minutes: state.idleTimeoutMin },
         tri_silicon: { npu_policy: state.npuPolicy, flm_port: state.flmPort, npu_pmode: state.npuPmode, mtp_draft_depth: state.mtpDepth },
         primary_model_dir: state.primaryModelDir,
@@ -3453,9 +3501,13 @@
           scr.scrollTop = scr.scrollHeight;
         }
         try {
+          const adminTok = window.__TRIFORGE_ADMIN_TOKEN__ || '';
           const resp = await fetch('/foundry/admin/cli', {
             method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
+            headers: {
+              'Content-Type': 'application/json',
+              'X-TriForge-Token': adminTok
+            },
             body: JSON.stringify({ cmd: rawCmd })
           });
           const data = await resp.json().catch(function () { return null; });
@@ -3516,9 +3568,13 @@
 
     async function postRustAdmin(endpoint, payload) {
       try {
+        const adminTok = window.__TRIFORGE_ADMIN_TOKEN__ || '';
         const resp = await fetch(endpoint, {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
+          headers: {
+            'Content-Type': 'application/json',
+            'X-TriForge-Token': adminTok
+          },
           body: JSON.stringify(payload)
         });
         const data = await resp.json();
@@ -3663,8 +3719,12 @@
         return;
       }
       try {
+        const adminTok = window.__TRIFORGE_ADMIN_TOKEN__ || '';
         const pair = await Promise.all([
-          fetch('/foundry/admin/state', { cache: 'no-store' }),
+          fetch('/foundry/admin/state', {
+            cache: 'no-store',
+            headers: { 'X-TriForge-Token': adminTok }
+          }),
           fetch('/health', { cache: 'no-store' })
         ]);
         if (!pair[0].ok) {

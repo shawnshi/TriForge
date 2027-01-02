@@ -84,11 +84,7 @@ pub fn pack_nf4_view_into_q3_panels(view: &Nf4QuantStateView<'_>, dst: &mut [u8]
     );
 
     #[cfg(target_arch = "x86_64")]
-    if std::is_x86_feature_detected!("avx512f")
-        && std::is_x86_feature_detected!("avx512bw")
-        && std::is_x86_feature_detected!("avx512vl")
-        && std::is_x86_feature_detected!("avx512vbmi")
-    {
+    if crate::has_avx512_vbmi_dq() {
         unsafe {
             pack_nf4_view_into_q3_panels_avx512(view, dst);
         }
@@ -437,16 +433,13 @@ pub fn nf3_panel_batched_gemm_view_st(
     if batch_size == 0 || mat.rows == 0 {
         return;
     }
+    assert_eq!(mat.cols % 64, 0, "CompactQ3MatrixView cols must be divisible by 64");
     let nblk = mat.cols / 64;
     debug_assert!(qx_batch.len() >= batch_size * nblk);
     debug_assert!(y_batch.len() >= batch_size * mat.rows);
 
     #[cfg(target_arch = "x86_64")]
-    let use_vbmi_vnni = std::is_x86_feature_detected!("avx512f")
-        && std::is_x86_feature_detected!("avx512bw")
-        && std::is_x86_feature_detected!("avx512vl")
-        && std::is_x86_feature_detected!("avx512vbmi")
-        && std::is_x86_feature_detected!("avx512vnni");
+    let use_vbmi_vnni = crate::has_avx512_vbmi_vnni_dq();
     #[cfg(not(target_arch = "x86_64"))]
     let use_vbmi_vnni = false;
 
@@ -589,7 +582,7 @@ unsafe fn q3_rows_gemv_4x_vbmi_vnni(
                     let idx3 = _mm512_mask_add_epi8(idx_lo, hi_mask, idx_lo, four_v);
                     let w_u8 = _mm512_permutexvar_epi8(idx3, lut8);
                     let dp = _mm512_dpbusd_epi32(zero_i32, w_u8, x_i8);
-                    let ws = bf16_to_f32(*sb.add($r_in));
+                    let ws = bf16_to_f32(std::ptr::read_unaligned(sb.add($r_in)));
                     let cs = _mm512_set1_ps(ws * act_sc);
                     $acc = _mm512_fmadd_ps(_mm512_cvtepi32_ps(dp), cs, $acc);
                     $bias = ws.mul_add(act_bias, $bias);
@@ -695,7 +688,7 @@ unsafe fn q3_rows_gemm_2x_vbmi_vnni(
                     let hi_mask = (row_p.add(16) as *const u64).read_unaligned();
                     let idx3 = _mm512_mask_add_epi8(idx_lo, hi_mask, idx_lo, four_v);
                     let w_u8 = _mm512_permutexvar_epi8(idx3, lut8);
-                    let ws = bf16_to_f32(*sb.add($r_in));
+                    let ws = bf16_to_f32(std::ptr::read_unaligned(sb.add($r_in)));
 
                     let dp0 = _mm512_dpbusd_epi32(zero_i32, w_u8, x0);
                     let cs0 = _mm512_set1_ps(ws * x0_sc);
@@ -812,7 +805,7 @@ unsafe fn q3_4rows_k_tile<const K: usize>(
                 let hi_mask = (row_p.add(16) as *const u64).read_unaligned();
                 let idx3 = _mm512_mask_add_epi8(idx_lo, hi_mask, idx_lo, four_v);
                 let w_u8 = _mm512_permutexvar_epi8(idx3, lut8);
-                let ws = bf16_to_f32(*sb.add($r_in));
+                let ws = bf16_to_f32(std::ptr::read_unaligned(sb.add($r_in)));
                 for kt in 0..K {
                     let dp = _mm512_dpbusd_epi32(zero_i32, w_u8, x_i8[kt]);
                     let cs = _mm512_set1_ps(ws * x_sc[kt]);

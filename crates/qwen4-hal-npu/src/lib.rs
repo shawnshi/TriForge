@@ -242,10 +242,10 @@ impl Q4nxModelProfile {
     }
 }
 
-/// FastFlowLM 内核强制要求 `ctx_len >= 512` 且向上取整至 2 的幂次
+/// FastFlowLM 内核强制要求 `ctx_len >= 512` 且向上取整至 2 的幂次（先 clamp 防 `next_power_of_two` 溢出）
 #[inline]
 pub fn align_flm_context_len(requested: usize) -> usize {
-    requested.max(512).next_power_of_two().min(262_144)
+    requested.clamp(512, 262_144).next_power_of_two().min(262_144)
 }
 
 #[derive(Debug, Clone)]
@@ -271,11 +271,53 @@ impl Q4nxMemoryAdmissionGuard {
         usable_os_ram_gib: f64,
         total_physical_ram_gib: f64,
     ) -> AdmissionVerdict {
-        let profile = Q4nxModelProfile::estimate_for_tag(tag);
+        Self::evaluate_for_target(
+            tag,
+            None,
+            true,
+            requested_ctx,
+            preferred_kv_bits,
+            main_35b_resident_gib,
+            usable_os_ram_gib,
+            total_physical_ram_gib,
+        )
+    }
+
+    /// 结合本地目录 `model.q4nx`（及非 text-only 下的 `vision_weight.q4nx`）真实磁盘字节数核算双红线准入
+    #[allow(clippy::too_many_arguments)]
+    pub fn evaluate_for_target(
+        tag: &str,
+        local_dir: Option<&Path>,
+        text_only_mode: bool,
+        requested_ctx: usize,
+        preferred_kv_bits: u8,
+        main_35b_resident_gib: f64,
+        usable_os_ram_gib: f64,
+        total_physical_ram_gib: f64,
+    ) -> AdmissionVerdict {
+        let mut profile = Q4nxModelProfile::estimate_for_tag(tag);
+        if let Some(dir) = local_dir {
+            let mut real_bytes = std::fs::metadata(dir.join("model.q4nx"))
+                .map(|m| m.len())
+                .unwrap_or(0);
+            if !text_only_mode {
+                real_bytes = real_bytes.saturating_add(
+                    std::fs::metadata(dir.join("vision_weight.q4nx"))
+                        .map(|m| m.len())
+                        .unwrap_or(0),
+                );
+            }
+            if real_bytes > 0 {
+                let real_gib = (real_bytes as f64) / (1024.0 * 1024.0 * 1024.0);
+                if real_gib > profile.weights_gib {
+                    profile.weights_gib = real_gib;
+                    profile.kv_gib_per_8k_fp16 = profile.kv_gib_per_8k_fp16.max(real_gib * 0.12);
+                    profile.xclbin_overlay_gib = profile.xclbin_overlay_gib.max(0.55);
+                }
+            }
+        }
         // 若 35B 主模型正驻留内存，强制开启 8-bit KV 压缩以最大化留存余量
-        let kv_bits = if main_35b_resident_gib > 1.0 {
-            8
-        } else if preferred_kv_bits == 8 {
+        let kv_bits = if main_35b_resident_gib > 1.0 || preferred_kv_bits == 8 {
             8
         } else {
             16
@@ -875,7 +917,10 @@ impl XrtDirectContext {
         })
     }
 
-    pub fn alloc_bo_userptr(
+    /// # Safety
+    /// `ptr` must point to a valid host memory region of at least `size` bytes that remains live
+    /// for the entire lifetime of the returned `XrtBoHandle`.
+    pub unsafe fn alloc_bo_userptr(
         &self,
         ptr: *mut std::ffi::c_void,
         size: usize,
@@ -885,7 +930,7 @@ impl XrtDirectContext {
         if ptr.is_null() || size == 0 {
             return Err("xrtBOAllocUserPtr requires non-null ptr and size > 0".into());
         }
-        let h = unsafe { (self.xrt_bo_alloc_userptr)(self.device_handle, ptr, size, flags, grp) };
+        let h = (self.xrt_bo_alloc_userptr)(self.device_handle, ptr, size, flags, grp);
         if h.is_null() {
             return Err(format!("xrtBOAllocUserPtr(size={size}, grp={grp}) returned NULL"));
         }
@@ -1407,7 +1452,7 @@ fn probe_os_npu_driver() -> (bool, String, Option<String>) {
     static CACHED_DRIVER: std::sync::OnceLock<(bool, String, Option<String>)> =
         std::sync::OnceLock::new();
     CACHED_DRIVER
-        .get_or_init(|| probe_os_npu_driver_uncached())
+        .get_or_init(probe_os_npu_driver_uncached)
         .clone()
 }
 
@@ -1668,6 +1713,84 @@ pub fn prepare_text_only_model_dir(src_dir: &Path) -> Result<PathBuf, String> {
     Ok(dst_dir)
 }
 
+#[cfg(target_os = "windows")]
+#[allow(clippy::upper_case_acronyms)]
+fn assign_child_to_kill_on_close_job(child: &Child) {
+    use std::ffi::c_void;
+    use std::os::windows::io::AsRawHandle;
+    use std::sync::OnceLock;
+
+    #[repr(C)]
+    struct JOBOBJECT_BASIC_LIMIT_INFORMATION {
+        per_process_user_time_limit: i64,
+        per_job_user_time_limit: i64,
+        limit_flags: u32,
+        minimum_working_set_size: usize,
+        maximum_working_set_size: usize,
+        active_process_limit: u32,
+        affinity: usize,
+        priority_class: u32,
+        scheduling_class: u32,
+    }
+
+    #[repr(C)]
+    struct IO_COUNTERS {
+        read_operation_count: u64,
+        write_operation_count: u64,
+        other_operation_count: u64,
+        read_transfer_count: u64,
+        write_transfer_count: u64,
+        other_transfer_count: u64,
+    }
+
+    #[repr(C)]
+    struct JOBOBJECT_EXTENDED_LIMIT_INFORMATION {
+        basic_limit_information: JOBOBJECT_BASIC_LIMIT_INFORMATION,
+        io_info: IO_COUNTERS,
+        process_memory_limit: usize,
+        job_memory_limit: usize,
+        peak_process_memory_used: usize,
+        peak_job_memory_used: usize,
+    }
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn CreateJobObjectW(lp_job_attributes: *mut c_void, lp_name: *const u16) -> *mut c_void;
+        fn SetInformationJobObject(
+            h_job: *mut c_void,
+            job_object_information_class: i32,
+            lp_job_object_information: *const c_void,
+            cb_job_object_information_length: u32,
+        ) -> i32;
+        fn AssignProcessToJobObject(h_job: *mut c_void, h_process: *mut c_void) -> i32;
+    }
+
+    const JOB_OBJECT_EXTENDED_LIMIT_CLASS: i32 = 9;
+    const JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE: u32 = 0x0000_2000;
+
+    static FLM_JOB_HANDLE: OnceLock<usize> = OnceLock::new();
+    let job_addr = *FLM_JOB_HANDLE.get_or_init(|| unsafe {
+        let job = CreateJobObjectW(std::ptr::null_mut(), std::ptr::null());
+        if job.is_null() {
+            return 0;
+        }
+        let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = std::mem::zeroed();
+        info.basic_limit_information.limit_flags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        let _ = SetInformationJobObject(
+            job,
+            JOB_OBJECT_EXTENDED_LIMIT_CLASS,
+            (&info as *const JOBOBJECT_EXTENDED_LIMIT_INFORMATION) as *const c_void,
+            std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+        );
+        job as usize
+    });
+    if job_addr != 0 {
+        unsafe {
+            let _ = AssignProcessToJobObject(job_addr as *mut c_void, child.as_raw_handle() as *mut c_void);
+        }
+    }
+}
+
 pub struct FlmSidecarSupervisor {
     pub cfg: FlmSidecarConfig,
     pub client: FlmNpuClient,
@@ -1765,9 +1888,14 @@ impl FlmSidecarSupervisor {
         &mut self,
         main_35b_resident_gib: f64,
     ) -> Result<AdmissionVerdict, String> {
+        if self.cfg.local_model_dir.is_none() && self.cfg.model_tag.trim_start().starts_with('-') {
+            return Err(format!("非法 NPU 模型标签 `{}`（禁止 `-` 前缀）", self.cfg.model_tag));
+        }
         let mem = query_memory_telemetry().map_err(|e| e.to_string())?;
-        let verdict = Q4nxMemoryAdmissionGuard::evaluate(
+        let verdict = Q4nxMemoryAdmissionGuard::evaluate_for_target(
             &self.cfg.model_tag,
+            self.cfg.local_model_dir.as_deref(),
+            self.cfg.text_only_mode,
             self.cfg.ctx_len,
             self.cfg.kv_cache_bits,
             main_35b_resident_gib,
@@ -1833,6 +1961,8 @@ impl FlmSidecarSupervisor {
                 args.join(" ")
             )
         })?;
+        #[cfg(target_os = "windows")]
+        assign_child_to_kill_on_close_job(&child);
         self.child = Some(child);
         Ok(verdict)
     }
@@ -1912,13 +2042,30 @@ impl FlmSidecarSupervisor {
         self.is_child_running() && !self.client.is_server_alive()
     }
 
-    /// 非阻塞切换目标 Q4NX 模型标签（可选指定本地 Q4NX 目录），立即返回客户端句柄供无锁等待就绪
+    /// 非阻塞切换目标 Q4NX 模型标签（先执行准入核验，避免准入失败误杀正在健康服务的旧 `flm.exe`）
     pub fn switch_model_async(
         &mut self,
         new_tag: &str,
         local_dir: Option<PathBuf>,
         main_35b_resident_gib: f64,
     ) -> Result<(AdmissionVerdict, FlmNpuClient), String> {
+        if local_dir.is_none() && new_tag.trim_start().starts_with('-') {
+            return Err(format!("非法 NPU 模型标签 `{new_tag}`（禁止 `-` 前缀）"));
+        }
+        let mem = query_memory_telemetry().map_err(|e| e.to_string())?;
+        let pre_verdict = Q4nxMemoryAdmissionGuard::evaluate_for_target(
+            new_tag,
+            local_dir.as_deref(),
+            self.cfg.text_only_mode,
+            self.cfg.ctx_len,
+            self.cfg.kv_cache_bits,
+            main_35b_resident_gib,
+            mem.total_usable_gib(),
+            32.0,
+        );
+        if !pre_verdict.admitted {
+            return Err(pre_verdict.reason);
+        }
         let tag_changed = !self.cfg.model_tag.eq_ignore_ascii_case(new_tag);
         let dir_changed = self.cfg.local_model_dir != local_dir;
         if tag_changed || dir_changed {
@@ -1963,6 +2110,9 @@ impl FlmSidecarSupervisor {
     }
 
     pub fn pull_model(&self, tag: &str) -> Result<(), String> {
+        if tag.trim_start().starts_with('-') {
+            return Err(format!("非法 NPU 模型标签 `{tag}`（禁止 `-` 前缀）"));
+        }
         let bin_path = locate_executable(&self.cfg.flm_bin)
             .unwrap_or_else(|| PathBuf::from(&self.cfg.flm_bin));
         let mut args = vec!["pull".to_string(), tag.to_string()];
@@ -2111,7 +2261,7 @@ impl FlmNpuClient {
         let mut reader = BufReader::new(sock);
         let mut status_line = String::new();
         reader.read_line(&mut status_line).map_err(|e| e.to_string())?;
-        if !status_line.contains("200") {
+        if status_line.split_whitespace().nth(1) != Some("200") {
             return Err(format!("FastFlowLM NPU 返回非 200 状态: {}", status_line.trim()));
         }
 
@@ -2152,19 +2302,23 @@ impl FlmNpuClient {
             loop {
                 size_line.clear();
                 if reader.read_line(&mut size_line).map_err(|e| e.to_string())? == 0 {
-                    break;
+                    return Err("FastFlowLM chunked SSE 意外 EOF".into());
                 }
-                let hex_part = size_line.trim().split(';').next().unwrap_or("0");
-                let chunk_len = usize::from_str_radix(hex_part, 16).unwrap_or(0);
+                let hex_part = size_line.trim().split(';').next().unwrap_or("");
+                let chunk_len = usize::from_str_radix(hex_part, 16)
+                    .map_err(|_| format!("非法 HTTP chunk 长度 `{hex_part}`"))?;
                 if chunk_len == 0 {
                     break;
+                }
+                if chunk_len > 16 * 1024 * 1024 {
+                    return Err(format!("HTTP chunk 长度超限 ({chunk_len})"));
                 }
                 chunk_buf.resize(chunk_len, 0);
                 reader
                     .read_exact(&mut chunk_buf)
                     .map_err(|e| e.to_string())?;
                 let mut crlf = [0u8; 2];
-                let _ = reader.read_exact(&mut crlf);
+                reader.read_exact(&mut crlf).map_err(|e| e.to_string())?;
 
                 for &b in &chunk_buf {
                     if b == b'\n' {
@@ -2175,6 +2329,9 @@ impl FlmNpuClient {
                             return Ok(None);
                         }
                     } else if b != b'\r' {
+                        if line_buf.len() > 16 * 1024 * 1024 {
+                            return Err("SSE 单行长度超出 16 MiB 上限".into());
+                        }
                         line_buf.push(b);
                     }
                 }
@@ -2270,42 +2427,66 @@ impl FlmNpuClient {
             }
         }
 
+        const MAX_FLM_HTTP_BODY: usize = 64 * 1024 * 1024;
         let body_str = if is_chunked {
-            decode_chunked_body(&mut reader)?
+            decode_chunked_body(&mut reader, MAX_FLM_HTTP_BODY)?
         } else if let Some(clen) = content_len {
-            let mut buf = vec![0u8; clen];
-            reader.read_exact(&mut buf).map_err(|e| e.to_string())?;
+            if clen > MAX_FLM_HTTP_BODY {
+                return Err(format!("FLM Content-Length 超出安全上限 ({clen})"));
+            }
+            let mut buf = Vec::with_capacity(clen.min(65_536));
+            reader
+                .take(clen as u64)
+                .read_to_end(&mut buf)
+                .map_err(|e| e.to_string())?;
+            if buf.len() != clen {
+                return Err(format!("FLM 响应体短读 ({}/{clen})", buf.len()));
+            }
             String::from_utf8_lossy(&buf).into_owned()
         } else {
-            let mut buf = String::new();
-            reader.read_to_string(&mut buf).map_err(|e| e.to_string())?;
-            buf
+            let mut buf = Vec::new();
+            reader
+                .take((MAX_FLM_HTTP_BODY + 1) as u64)
+                .read_to_end(&mut buf)
+                .map_err(|e| e.to_string())?;
+            if buf.len() > MAX_FLM_HTTP_BODY {
+                return Err("FLM 无 Content-Length 响应体超出 64 MiB 上限".into());
+            }
+            String::from_utf8_lossy(&buf).into_owned()
         };
 
-        if !status.contains("200") {
+        if status.split_whitespace().nth(1) != Some("200") {
             return Err(format!("FLM HTTP 错误 ({}): {}", status.trim(), body_str));
         }
         Ok(body_str)
     }
 }
 
-fn decode_chunked_body<R: BufRead>(reader: &mut R) -> Result<String, String> {
+fn decode_chunked_body<R: BufRead>(reader: &mut R, max_bytes: usize) -> Result<String, String> {
     let mut out = Vec::new();
     loop {
         let mut size_line = String::new();
-        reader.read_line(&mut size_line).map_err(|e| e.to_string())?;
-        let hex_part = size_line.trim().split(';').next().unwrap_or("0");
-        let chunk_len = usize::from_str_radix(hex_part, 16).unwrap_or(0);
+        if reader.read_line(&mut size_line).map_err(|e| e.to_string())? == 0 {
+            return Err("FLM chunked 响应意外 EOF".into());
+        }
+        let hex_part = size_line.trim().split(';').next().unwrap_or("");
+        let chunk_len = usize::from_str_radix(hex_part, 16)
+            .map_err(|_| format!("FLM 非法 chunk 长度 `{hex_part}`"))?;
         if chunk_len == 0 {
             break;
         }
+        let next_len = out
+            .len()
+            .checked_add(chunk_len)
+            .filter(|&n| n <= max_bytes)
+            .ok_or_else(|| format!("FLM chunked 响应体超出 {max_bytes} 字节上限"))?;
         let cur = out.len();
-        out.resize(cur + chunk_len, 0);
+        out.resize(next_len, 0);
         reader
-            .read_exact(&mut out[cur..cur + chunk_len])
+            .read_exact(&mut out[cur..next_len])
             .map_err(|e| e.to_string())?;
         let mut crlf = [0u8; 2];
-        let _ = reader.read_exact(&mut crlf);
+        reader.read_exact(&mut crlf).map_err(|e| e.to_string())?;
     }
     Ok(String::from_utf8_lossy(&out).into_owned())
 }
@@ -2455,9 +2636,15 @@ mod tests {
         );
         assert!(v_lm.admitted, "{}", v_lm.reason);
         assert!(
-            v_lm.estimated_npu_gib < 9.5 && v_lm.estimated_npu_gib < 13.90,
+            v_lm.estimated_npu_gib < 9.5,
             "est={}",
             v_lm.estimated_npu_gib
+        );
+        assert!(
+            v_lm.estimated_npu_gib < v_lm.win11_npu_shared_cap_gib,
+            "est={} vs cap={}",
+            v_lm.estimated_npu_gib,
+            v_lm.win11_npu_shared_cap_gib
         );
 
         let v_full =

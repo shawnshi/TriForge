@@ -158,6 +158,7 @@ pub struct DaemonStateRecord {
     pub started_unix_sec: u64,
     pub idle_timeout_minutes: u64,
     pub log_file: String,
+    pub admin_token: String,
 }
 
 impl DaemonStateRecord {
@@ -174,6 +175,7 @@ impl DaemonStateRecord {
             started_unix_sec: v.get_u64("started_unix_sec", 0),
             idle_timeout_minutes: v.get_u64("idle_timeout_minutes", 0),
             log_file: v.get_string("log_file", ""),
+            admin_token: v.get_string("admin_token", ""),
         })
     }
 }
@@ -188,8 +190,31 @@ impl ToJson for DaemonStateRecord {
             "started_unix_sec": self.started_unix_sec,
             "idle_timeout_minutes": self.idle_timeout_minutes,
             "log_file": self.log_file,
+            "admin_token": self.admin_token,
         })
     }
+}
+
+pub fn generate_admin_token() -> String {
+    use std::collections::hash_map::RandomState;
+    use std::hash::{BuildHasher, Hasher};
+    let hash_one = |salt: u64| -> u64 {
+        let s = RandomState::new();
+        let mut h = s.build_hasher();
+        h.write_u64(salt ^ (std::process::id() as u64));
+        h.write_u64(
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_nanos() as u64)
+                .unwrap_or(0),
+        );
+        h.finish()
+    };
+    format!(
+        "{:016x}{:016x}",
+        hash_one(0x517C_C1B7_2722_0A95),
+        hash_one(0x9E37_79B9_7F4A_7C15)
+    )
 }
 
 /// 三硅异构内置模型目录条目（对齐 Foundry Local `foundry model list` 别名与硬件变体模型库）
@@ -370,12 +395,52 @@ pub fn now_unix_secs() -> u64 {
         .unwrap_or(0)
 }
 
+fn atomic_write_bytes(path: &Path, data: &[u8]) -> io::Result<()> {
+    static CONFIG_WRITE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _g = CONFIG_WRITE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent)?;
+        }
+    }
+    let uniq = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(0);
+    let file_name = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("state");
+    let tmp_path = path.with_file_name(format!(
+        ".{file_name}.{}.{uniq:x}.tmp",
+        std::process::id()
+    ));
+    {
+        let mut f = fs::File::create(&tmp_path)?;
+        f.write_all(data)?;
+        f.sync_all()?;
+    }
+    if fs::rename(&tmp_path, path).is_err() {
+        let _ = fs::remove_file(path);
+        if let Err(e) = fs::rename(&tmp_path, path) {
+            let copy_res = fs::copy(&tmp_path, path);
+            let _ = fs::remove_file(&tmp_path);
+            copy_res.map(|_| ()).map_err(|_| e)?;
+        }
+    }
+    Ok(())
+}
+
 pub fn load_config() -> FoundryRuntimeConfig {
     let p = config_file_path();
     if let Ok(raw) = fs::read_to_string(&p) {
         if let Ok(val) = qwen4_json::parse_str(&raw) {
             return FoundryRuntimeConfig::from_json(&val);
         }
+        // Preserve corrupt config for user inspection instead of silently wiping it.
+        let backup = p.with_extension("json.corrupt");
+        let _ = fs::copy(&p, &backup);
+        return FoundryRuntimeConfig::default();
     }
     let cfg = FoundryRuntimeConfig::default();
     let _ = save_config(&cfg);
@@ -387,7 +452,7 @@ pub fn save_config(cfg: &FoundryRuntimeConfig) -> io::Result<()> {
     fs::create_dir_all(&root)?;
     let _ = fs::create_dir_all(&cfg.cache_location);
     let json = qwen4_json::to_string_pretty(cfg);
-    fs::write(config_file_path(), json)
+    atomic_write_bytes(&config_file_path(), json.as_bytes())
 }
 
 pub fn load_daemon_state() -> Option<DaemonStateRecord> {
@@ -398,7 +463,7 @@ pub fn load_daemon_state() -> Option<DaemonStateRecord> {
 pub fn write_daemon_state(rec: &DaemonStateRecord) -> io::Result<()> {
     fs::create_dir_all(state_root_dir())?;
     let json = qwen4_json::to_string_pretty(rec);
-    fs::write(daemon_state_path(), json)
+    atomic_write_bytes(&daemon_state_path(), json.as_bytes())
 }
 
 pub fn clear_daemon_state() {
@@ -406,22 +471,58 @@ pub fn clear_daemon_state() {
 }
 
 pub fn append_daemon_log(level: &str, component: &str, msg: &str) {
+    const MAX_LOG_FILE_BYTES: u64 = 10 * 1024 * 1024;
+    static LOG_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _g = LOG_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let log_p = daemon_log_path();
     if let Some(parent) = log_p.parent() {
         let _ = fs::create_dir_all(parent);
     }
+    if let Ok(meta) = fs::metadata(&log_p) {
+        if meta.len() >= MAX_LOG_FILE_BYTES {
+            let rotated = log_p.with_extension("log.1");
+            let _ = fs::remove_file(&rotated);
+            let _ = fs::rename(&log_p, &rotated);
+        }
+    }
+    let clean_msg: String = msg
+        .chars()
+        .map(|c| match c {
+            '\r' | '\n' => ' ',
+            c if c.is_control() && c != '\t' => '?',
+            other => other,
+        })
+        .collect();
     let ts = now_unix_secs();
     if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(&log_p) {
-        let _ = writeln!(f, "[ts={ts}] {level:<5} {component}: {msg}");
+        let _ = writeln!(f, "[ts={ts}] {level:<5} {component}: {clean_msg}");
     }
 }
 
 pub fn read_last_log_lines(limit: usize) -> Vec<String> {
+    use std::io::{Seek, SeekFrom};
+    if limit == 0 {
+        return Vec::new();
+    }
     let log_p = daemon_log_path();
-    let Ok(raw) = fs::read_to_string(&log_p) else {
+    let Ok(mut f) = fs::File::open(&log_p) else {
         return Vec::new();
     };
-    let all: Vec<String> = raw.lines().map(|s| s.to_string()).collect();
+    let len = f.metadata().map(|m| m.len()).unwrap_or(0);
+    const TAIL_WINDOW: u64 = 128 * 1024;
+    let seek_off = len.saturating_sub(TAIL_WINDOW);
+    let _ = f.seek(SeekFrom::Start(seek_off));
+    let mut buf = Vec::with_capacity(len.min(TAIL_WINDOW) as usize);
+    if f.read_to_end(&mut buf).is_err() {
+        return Vec::new();
+    }
+    let raw = String::from_utf8_lossy(&buf);
+    let mut iter = raw.lines();
+    if seek_off > 0 {
+        // Discard partial first line when seeking into the middle of the file.
+        let _ = iter.next();
+    }
+    let all: Vec<String> = iter.map(|s| s.to_string()).collect();
     let start = all.len().saturating_sub(limit);
     all[start..].to_vec()
 }
@@ -549,7 +650,13 @@ pub const PRIMARY_BNB4_MODEL_ID: &str = "unsloth/Qwen4-35B-A3B-unsloth-bnb-4bit"
 pub const PRIMARY_GGUF_MODEL_ID: &str = "unsloth/Qwen4-35B-A3B-GGUF:UD-Q4_K_XL";
 
 /// 判断路径是否为**完整且未截断**的 GGUF 模型（拒收 `_headers/` 探测文件或未下载完分片）
+/// 基于各分片文件的 `(len, modified_unix_ns)` 聚合签名做内存缓存，既在分片内容/长度变化时立即失效，
+/// 又避免 `/foundry/admin/state` 轮询反复打开并解析多片 GGUF Header。
 pub fn is_complete_gguf_path(path: &Path) -> bool {
+    static GGUF_COMPLETE_CACHE: std::sync::Mutex<
+        Option<std::collections::HashMap<PathBuf, (u64, bool)>>,
+    > = std::sync::Mutex::new(None);
+
     if !MultiShardGguf::is_gguf_model_path(path) {
         return false;
     }
@@ -559,21 +666,63 @@ pub fn is_complete_gguf_path(path: &Path) -> bool {
     if shards.is_empty() {
         return false;
     }
-    let Ok(gguf) = MultiShardGguf::open_headers(&shards, false) else {
-        return false;
-    };
-    if gguf.tensors.is_empty() || gguf.shards.iter().any(|s| s.file_size_bytes == 0) {
-        return false;
+    let mut sig_hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for sp in &shards {
+        let Ok(m) = std::fs::metadata(sp) else {
+            return false;
+        };
+        let mtime_ns = m
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|d| d.as_nanos() as u64)
+            .unwrap_or(0);
+        for b in sp.to_string_lossy().as_bytes() {
+            sig_hash ^= *b as u64;
+            sig_hash = sig_hash.wrapping_mul(0x0100_0000_01b3);
+        }
+        sig_hash ^= m.len();
+        sig_hash = sig_hash.wrapping_mul(0x0100_0000_01b3);
+        sig_hash ^= mtime_ns;
+        sig_hash = sig_hash.wrapping_mul(0x0100_0000_01b3);
     }
-    gguf.tensors.iter().all(|t| {
-        let Some(shard) = gguf.shards.get(t.shard_idx) else {
+
+    if let Ok(guard) = GGUF_COMPLETE_CACHE.lock() {
+        if let Some(ref map) = *guard {
+            if let Some(&(csig, res)) = map.get(path) {
+                if csig == sig_hash {
+                    return res;
+                }
+            }
+        }
+    }
+
+    let computed = (|| -> bool {
+        let Ok(gguf) = MultiShardGguf::open_headers(&shards, false) else {
             return false;
         };
-        let Some(end) = t.file_byte_offset.checked_add(t.byte_len) else {
+        if gguf.tensors.is_empty() || gguf.shards.iter().any(|s| s.file_size_bytes == 0) {
             return false;
-        };
-        end <= shard.file_size_bytes
-    })
+        }
+        gguf.tensors.iter().all(|t| {
+            let Some(shard) = gguf.shards.get(t.shard_idx) else {
+                return false;
+            };
+            let Some(end) = t.file_byte_offset.checked_add(t.byte_len) else {
+                return false;
+            };
+            end <= shard.file_size_bytes
+        })
+    })();
+
+    if let Ok(mut guard) = GGUF_COMPLETE_CACHE.lock() {
+        let map = guard.get_or_insert_with(std::collections::HashMap::new);
+        if map.len() >= 256 {
+            map.clear();
+        }
+        map.insert(path.to_path_buf(), (sig_hash, computed));
+    }
+    computed
 }
 
 fn is_safetensors_dir(path: &Path) -> bool {
@@ -751,17 +900,19 @@ pub fn check_catalog_admission(
     )
 }
 
-/// 探测守护进程是否真正存活并响应 `/health`
+/// 探测守护进程是否真正存活并响应 TriForge `/health`（校验 runtime 身份防止端口被无关进程复用）
 pub fn probe_live_daemon() -> Option<DaemonStateRecord> {
     let rec = load_daemon_state()?;
     if !rec.running || rec.bound_port == 0 {
         return None;
     }
-    if raw_http_request(&rec.host, rec.bound_port, "GET", "/health", None, 450).is_ok() {
-        Some(rec)
-    } else {
-        None
+    let raw = raw_http_request(&rec.host, rec.bound_port, "GET", "/health", None, 450).ok()?;
+    let val = qwen4_json::parse_str(&raw).ok()?;
+    let rt = val.get("runtime").and_then(|v| v.as_str()).unwrap_or("");
+    if !rt.is_empty() && !rt.contains("triforge") && !rt.contains("qwen4") {
+        return None;
     }
+    Some(rec)
 }
 
 pub fn raw_http_request(
@@ -772,24 +923,36 @@ pub fn raw_http_request(
     json_body: Option<&str>,
     timeout_ms: u64,
 ) -> Result<String, String> {
-    let addr: SocketAddr = format!("{host}:{port}")
+    let connect_host = if host == "0.0.0.0" { "127.0.0.1" } else { host };
+    let addr: SocketAddr = format!("{connect_host}:{port}")
         .parse()
-        .map_err(|e| format!("地址解析失败 {host}:{port}: {e}"))?;
-    let connect_timeout = Duration::from_millis(timeout_ms.min(2000).max(200));
+        .map_err(|e| format!("地址解析失败 {connect_host}:{port}: {e}"))?;
+    let connect_timeout = Duration::from_millis(timeout_ms.clamp(150, 2000));
     let mut sock = TcpStream::connect_timeout(&addr, connect_timeout)
         .map_err(|e| format!("连接 {addr} 失败: {e}"))?;
     let _ = sock.set_nodelay(true);
-    let _ = sock.set_read_timeout(Some(Duration::from_millis(timeout_ms.max(2500))));
+    let _ = sock.set_read_timeout(Some(Duration::from_millis(timeout_ms.max(200))));
+    let _ = sock.set_write_timeout(Some(Duration::from_millis(timeout_ms.clamp(500, 15_000))));
+
+    let token_hdr = if path.starts_with("/foundry/admin/") {
+        load_daemon_state()
+            .map(|r| r.admin_token)
+            .filter(|t| !t.is_empty())
+            .map(|t| format!("X-TriForge-Token: {t}\r\n"))
+            .unwrap_or_default()
+    } else {
+        String::new()
+    };
 
     let body_bytes = json_body.unwrap_or("").as_bytes();
     let req = if json_body.is_some() {
         format!(
-            "{method} {path} HTTP/1.1\r\nHost: {host}:{port}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            "{method} {path} HTTP/1.1\r\nHost: {connect_host}:{port}\r\n{token_hdr}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
             body_bytes.len()
         )
     } else {
         format!(
-            "{method} {path} HTTP/1.1\r\nHost: {host}:{port}\r\nConnection: close\r\n\r\n"
+            "{method} {path} HTTP/1.1\r\nHost: {connect_host}:{port}\r\n{token_hdr}Connection: close\r\n\r\n"
         )
     };
     sock.write_all(req.as_bytes()).map_err(|e| e.to_string())?;
@@ -804,6 +967,7 @@ pub fn raw_http_request(
         .read_line(&mut status_line)
         .map_err(|e| e.to_string())?;
     let mut content_len: Option<usize> = None;
+    let mut is_chunked = false;
     loop {
         let mut hdr = String::new();
         let n = reader.read_line(&mut hdr).map_err(|e| e.to_string())?;
@@ -813,21 +977,63 @@ pub fn raw_http_request(
         if let Some((k, v)) = hdr.split_once(':') {
             if k.trim().eq_ignore_ascii_case("content-length") {
                 content_len = v.trim().parse().ok();
+            } else if k.trim().eq_ignore_ascii_case("transfer-encoding")
+                && v.to_ascii_lowercase().contains("chunked")
+            {
+                is_chunked = true;
             }
         }
     }
 
-    let resp_body = if let Some(n) = content_len {
-        let mut buf = vec![0u8; n];
-        reader.read_exact(&mut buf).map_err(|e| e.to_string())?;
+    const MAX_CLI_HTTP_BODY: usize = 64 * 1024 * 1024;
+    let resp_body = if is_chunked {
+        let mut out = Vec::new();
+        loop {
+            let mut size_ln = String::new();
+            if reader.read_line(&mut size_ln).map_err(|e| e.to_string())? == 0 {
+                return Err("chunked 响应意外 EOF".into());
+            }
+            let hex_part = size_ln.trim().split(';').next().unwrap_or("");
+            let chunk_len = usize::from_str_radix(hex_part, 16)
+                .map_err(|_| format!("非法 HTTP chunk 长度 `{hex_part}`"))?;
+            if chunk_len == 0 {
+                break;
+            }
+            let next_len = out
+                .len()
+                .checked_add(chunk_len)
+                .filter(|&n| n <= MAX_CLI_HTTP_BODY)
+                .ok_or_else(|| "chunked 响应体超出 64 MiB 上限".to_string())?;
+            let cur = out.len();
+            out.resize(next_len, 0);
+            reader.read_exact(&mut out[cur..next_len]).map_err(|e| e.to_string())?;
+            let mut crlf = [0u8; 2];
+            reader.read_exact(&mut crlf).map_err(|e| e.to_string())?;
+        }
+        String::from_utf8_lossy(&out).into_owned()
+    } else if let Some(n) = content_len {
+        if n > MAX_CLI_HTTP_BODY {
+            return Err(format!("HTTP Content-Length 超出 64 MiB 上限 ({n})"));
+        }
+        let mut buf = Vec::with_capacity(n.min(65_536));
+        reader.take(n as u64).read_to_end(&mut buf).map_err(|e| e.to_string())?;
+        if buf.len() != n {
+            return Err(format!("HTTP 响应体短读 ({}/{n})", buf.len()));
+        }
         String::from_utf8_lossy(&buf).into_owned()
     } else {
-        let mut s = String::new();
-        reader.read_to_string(&mut s).map_err(|e| e.to_string())?;
-        s
+        let mut buf = Vec::new();
+        reader
+            .take((MAX_CLI_HTTP_BODY + 1) as u64)
+            .read_to_end(&mut buf)
+            .map_err(|e| e.to_string())?;
+        if buf.len() > MAX_CLI_HTTP_BODY {
+            return Err("HTTP 响应体超出 64 MiB 上限".into());
+        }
+        String::from_utf8_lossy(&buf).into_owned()
     };
 
-    if status_line.contains("200") {
+    if status_line.split_whitespace().nth(1) == Some("200") {
         Ok(resp_body)
     } else {
         Err(format!("HTTP {}: {}", status_line.trim(), resp_body))
@@ -893,45 +1099,60 @@ where
         }
     }
 
-    if !status_line.contains("200") {
+    if status_line.split_whitespace().nth(1) != Some("200") {
         let mut err_body = String::new();
-        let _ = reader.read_to_string(&mut err_body);
+        let _ = reader.take(65_536).read_to_string(&mut err_body);
         return Err(format!("HTTP {}: {}", status_line.trim(), err_body));
     }
 
     if is_chunked {
-        let mut sse_buf = String::new();
+        let mut line_bytes: Vec<u8> = Vec::with_capacity(512);
+        let mut chunk_buf: Vec<u8> = Vec::with_capacity(1024);
         loop {
             let mut size_ln = String::new();
             let n = reader.read_line(&mut size_ln).map_err(|e| e.to_string())?;
             if n == 0 {
-                break;
+                return Err("SSE chunked 流意外 EOF".into());
             }
-            let hex_part = size_ln.trim().split(';').next().unwrap_or("0");
-            let chunk_len = usize::from_str_radix(hex_part, 16).unwrap_or(0);
+            let hex_part = size_ln.trim().split(';').next().unwrap_or("");
+            let chunk_len = usize::from_str_radix(hex_part, 16)
+                .map_err(|_| format!("非法 SSE chunk 长度 `{hex_part}`"))?;
             if chunk_len == 0 {
                 break;
             }
-            let mut chunk = vec![0u8; chunk_len];
-            reader.read_exact(&mut chunk).map_err(|e| e.to_string())?;
+            if chunk_len > 16 * 1024 * 1024 {
+                return Err(format!("SSE chunk 长度超限 ({chunk_len})"));
+            }
+            chunk_buf.resize(chunk_len, 0);
+            reader.read_exact(&mut chunk_buf).map_err(|e| e.to_string())?;
             let mut crlf = [0u8; 2];
-            let _ = reader.read_exact(&mut crlf);
-            sse_buf.push_str(&String::from_utf8_lossy(&chunk));
-            while let Some(nl) = sse_buf.find('\n') {
-                let line = sse_buf[..nl].trim().to_string();
-                sse_buf.drain(..=nl);
-                if let Some(payload) = line.strip_prefix("data:") {
-                    let trimmed = payload.trim();
-                    if trimmed == "[DONE]" {
-                        return Ok(silicon_route);
+            reader.read_exact(&mut crlf).map_err(|e| e.to_string())?;
+            for &b in &chunk_buf {
+                if b == b'\n' {
+                    let line = String::from_utf8_lossy(&line_bytes);
+                    let trimmed_line = line.trim();
+                    if let Some(payload) = trimmed_line.strip_prefix("data:") {
+                        let trimmed = payload.trim();
+                        if trimmed == "[DONE]" {
+                            return Ok(silicon_route);
+                        }
+                        on_data(trimmed)?;
                     }
-                    on_data(trimmed)?;
+                    line_bytes.clear();
+                } else if b != b'\r' {
+                    if line_bytes.len() > 16 * 1024 * 1024 {
+                        return Err("SSE 单行长度超出 16 MiB 上限".into());
+                    }
+                    line_bytes.push(b);
                 }
             }
         }
     } else if let Some(len) = content_len {
-        let mut buf = vec![0u8; len];
-        reader.read_exact(&mut buf).map_err(|e| e.to_string())?;
+        if len > 64 * 1024 * 1024 {
+            return Err(format!("SSE Content-Length 超限 ({len})"));
+        }
+        let mut buf = Vec::with_capacity(len.min(65_536));
+        reader.take(len as u64).read_to_end(&mut buf).map_err(|e| e.to_string())?;
         let text = String::from_utf8_lossy(&buf);
         for line in text.lines() {
             if let Some(payload) = line.trim().strip_prefix("data:") {
@@ -1173,7 +1394,7 @@ pub fn spawn_detached_daemon_full(
     let deadline = Instant::now() + Duration::from_secs(35);
     while Instant::now() < deadline {
         if let Some(rec) = probe_live_daemon() {
-            if rec.pid == spawned_pid || port == 0 || rec.bound_port == port {
+            if rec.pid == spawned_pid {
                 return Ok(rec);
             }
         }
@@ -1184,7 +1405,9 @@ pub fn spawn_detached_daemon_full(
         }
         thread::sleep(Duration::from_millis(120));
     }
-    Err("等待本地守护进程监听端口就绪超时 (35s)，请执行 `triforge server logs` 查看原因".into())
+    let _ = child.kill();
+    let _ = child.wait();
+    Err("等待本地守护进程监听端口就绪超时 (35s)，已清理挂起子进程；请执行 `triforge server logs` 查看原因".into())
 }
 
 // ============================================================================
@@ -1885,6 +2108,44 @@ pub struct ServerForegroundLaunch {
     pub auto_load_npu: bool,
 }
 
+#[cfg(target_os = "windows")]
+fn is_triforge_process_pid(pid: u32) -> bool {
+    use std::ffi::c_void;
+    if pid == 0 || pid == std::process::id() {
+        return false;
+    }
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn OpenProcess(desired_access: u32, inherit_handle: i32, process_id: u32) -> *mut c_void;
+        fn QueryFullProcessImageNameW(
+            h_process: *mut c_void,
+            flags: u32,
+            exe_name: *mut u16,
+            size: *mut u32,
+        ) -> i32;
+        fn CloseHandle(h_object: *mut c_void) -> i32;
+    }
+    const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
+    unsafe {
+        let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if h.is_null() {
+            return false;
+        }
+        let mut buf = [0u16; 1024];
+        let mut len = buf.len() as u32;
+        let ok = QueryFullProcessImageNameW(h, 0, buf.as_mut_ptr(), &mut len);
+        let _ = CloseHandle(h);
+        if ok == 0 || len == 0 {
+            return false;
+        }
+        let img = String::from_utf16_lossy(&buf[..len as usize]).to_ascii_lowercase();
+        img.ends_with("triforge.exe")
+            || img.ends_with("qwen4.exe")
+            || img.ends_with("qwen4-baremetal.exe")
+            || img.contains("triforge")
+    }
+}
+
 pub fn stop_running_daemon() -> Result<Option<DaemonStateRecord>, String> {
     let Some(rec) = probe_live_daemon().or_else(load_daemon_state) else {
         clear_daemon_state();
@@ -1898,7 +2159,7 @@ pub fn stop_running_daemon() -> Result<Option<DaemonStateRecord>, String> {
         Some(r#"{"action":"stop"}"#),
         800,
     );
-    let deadline = Instant::now() + Duration::from_millis(1800);
+    let deadline = Instant::now() + Duration::from_millis(2500);
     while Instant::now() < deadline {
         if probe_live_daemon().is_none() {
             clear_daemon_state();
@@ -1907,7 +2168,7 @@ pub fn stop_running_daemon() -> Result<Option<DaemonStateRecord>, String> {
         thread::sleep(Duration::from_millis(100));
     }
     #[cfg(target_os = "windows")]
-    {
+    if is_triforge_process_pid(rec.pid) {
         let _ = Command::new("taskkill")
             .args(["/PID", &rec.pid.to_string(), "/T", "/F"])
             .stdout(Stdio::null())
@@ -2290,7 +2551,7 @@ pub fn handle_status_or_report(ctx: &CliContext, force_json: bool, args: &[Strin
 
         if as_json {
             let rep = json!({
-                "version": "2.2.0",
+                "version": "2.2.1",
                 "config_path": config_file_path().to_string_lossy().into_owned(),
                 "daemon": daemon,
                 "live_loaded_models": live_loaded,
@@ -2325,7 +2586,7 @@ pub fn handle_status_or_report(ctx: &CliContext, force_json: bool, args: &[Strin
             print!("\x1b[2J\x1b[H");
         }
         ctx.print_section(
-            "TriForge HyperEngine v2.2.0 · 三硅实时控制面",
+            "TriForge HyperEngine v2.2.1 · 三硅实时控制面",
             Some(if watch { "WATCH 1.0s (Ctrl+C 退出)" } else { "Foundry Local CLI" }),
         );
         print_server_status(ctx, &cfg);

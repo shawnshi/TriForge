@@ -118,6 +118,14 @@ impl DFlash2Config {
                 cfg.conv_kernel_size
             ));
         }
+        if cfg.conv_group_size == 0
+            || cfg.num_key_value_heads == 0
+            || cfg.num_attention_heads == 0
+            || cfg.selector_top_k == 0
+            || cfg.num_attention_heads % cfg.num_key_value_heads != 0
+        {
+            return Err("DFlash2 配置包含零值头数/分组/top_k 或 attention_heads 不能被 kv_heads 整除".into());
+        }
         if cfg.hidden_size % 64 != 0 || cfg.hidden_size % cfg.conv_group_size != 0 {
             return Err("DFlash2 hidden_size 必须能被 64 与 conv_group_size 整除".into());
         }
@@ -198,15 +206,30 @@ pub struct DFlash2KvSnapshot {
     window_start_pos: usize,
 }
 
+impl DFlash2KvSnapshot {
+    pub fn resident_bytes(&self) -> usize {
+        let mut total = 0usize;
+        for v in &self.k_bf16 {
+            total = total.saturating_add(v.len() * 2);
+        }
+        for v in &self.v_bf16 {
+            total = total.saturating_add(v.len() * 2);
+        }
+        total
+    }
+}
+
 struct DFlash2RollingKv {
-    /// Per-layer BF16 KV buffers, length = `len * (num_kv_heads * head_dim)` where `len <= sliding_window`
+    /// Per-layer BF16 KV buffers with amortized O(1) sliding window compaction.
+    /// Live entries for layer `l` occupy `[head_tok[l] * kv_dim .. ]`.
     k_bf16: Vec<Vec<u16>>,
     v_bf16: Vec<Vec<u16>>,
+    head_tok: Vec<usize>,
     kv_dim: usize,
     sliding_window: usize,
     /// Total committed context tokens processed so far
     seq_len: usize,
-    /// Absolute position of entry 0 in each layer buffer
+    /// Absolute position of entry 0 in the logical window
     window_start_pos: usize,
 }
 
@@ -215,6 +238,7 @@ impl DFlash2RollingKv {
         Self {
             k_bf16: (0..num_layers).map(|_| Vec::new()).collect(),
             v_bf16: (0..num_layers).map(|_| Vec::new()).collect(),
+            head_tok: vec![0usize; num_layers],
             kv_dim,
             sliding_window,
             seq_len: 0,
@@ -229,14 +253,33 @@ impl DFlash2RollingKv {
         for b in &mut self.v_bf16 {
             b.clear();
         }
+        self.head_tok.fill(0);
         self.seq_len = 0;
         self.window_start_pos = 0;
     }
 
+    #[inline]
+    fn k_slice(&self, layer: usize) -> &[u16] {
+        let start = self.head_tok[layer] * self.kv_dim;
+        &self.k_bf16[layer][start..]
+    }
+
+    #[inline]
+    fn v_slice(&self, layer: usize) -> &[u16] {
+        let start = self.head_tok[layer] * self.kv_dim;
+        &self.v_bf16[layer][start..]
+    }
+
     fn snapshot(&self) -> DFlash2KvSnapshot {
+        let mut k_bf16 = Vec::with_capacity(self.k_bf16.len());
+        let mut v_bf16 = Vec::with_capacity(self.v_bf16.len());
+        for l in 0..self.k_bf16.len() {
+            k_bf16.push(self.k_slice(l).to_vec());
+            v_bf16.push(self.v_slice(l).to_vec());
+        }
         DFlash2KvSnapshot {
-            k_bf16: self.k_bf16.clone(),
-            v_bf16: self.v_bf16.clone(),
+            k_bf16,
+            v_bf16,
             seq_len: self.seq_len,
             window_start_pos: self.window_start_pos,
         }
@@ -245,6 +288,7 @@ impl DFlash2RollingKv {
     fn restore(&mut self, snap: &DFlash2KvSnapshot) {
         self.k_bf16 = snap.k_bf16.clone();
         self.v_bf16 = snap.v_bf16.clone();
+        self.head_tok = vec![0usize; self.k_bf16.len()];
         self.seq_len = snap.seq_len;
         self.window_start_pos = snap.window_start_pos;
     }
@@ -253,7 +297,7 @@ impl DFlash2RollingKv {
     fn cached_len(&self) -> usize {
         self.k_bf16
             .first()
-            .map(|v| v.len() / self.kv_dim)
+            .map(|v| (v.len() / self.kv_dim).saturating_sub(self.head_tok[0]))
             .unwrap_or(0)
     }
 
@@ -267,11 +311,20 @@ impl DFlash2RollingKv {
             kb.push(f32_to_bf16(k_f32[i]));
             vb.push(f32_to_bf16(v_f32[i]));
         }
-        let max_elems = self.sliding_window * kv_dim;
-        if kb.len() > max_elems {
-            let drop_elems = kb.len() - max_elems;
-            kb.drain(0..drop_elems);
-            vb.drain(0..drop_elems);
+        let total_tok = kb.len() / kv_dim;
+        let live_tok = total_tok.saturating_sub(self.head_tok[layer]);
+        if live_tok > self.sliding_window {
+            self.head_tok[layer] = total_tok - self.sliding_window;
+        }
+        // Amortized O(1) compaction: shift left only once dead prefix reaches sliding_window
+        if self.head_tok[layer] >= self.sliding_window && self.sliding_window > 0 {
+            let start = self.head_tok[layer] * kv_dim;
+            let live_elems = kb.len() - start;
+            kb.copy_within(start.., 0);
+            kb.truncate(live_elems);
+            vb.copy_within(start.., 0);
+            vb.truncate(live_elems);
+            self.head_tok[layer] = 0;
         }
     }
 
@@ -620,6 +673,14 @@ impl DFlash2Drafter {
             let ue = st
                 .get_entry(&u_name)
                 .ok_or_else(|| format!("缺少 {u_name}"))?;
+            if ge.dtype != crate::safetensors::TensorDtype::BF16
+                || ue.dtype != crate::safetensors::TensorDtype::BF16
+                || ge.shape.len() != 2
+                || ue.shape.len() != 2
+                || ge.shape[1] != ue.shape[1]
+            {
+                return Err(format!("DFlash2 {g_name}/{u_name} 须为同列宽 BF16 二维张量"));
+            }
             let g_raw = st.tensor_bytes(&g_name).ok_or("无法读取 gate_proj")?;
             let u_raw = st.tensor_bytes(&u_name).ok_or("无法读取 up_proj")?;
             let gate_up_proj = CompactQ4Matrix::from_bf16_le_bytes_concat_par(
@@ -1157,8 +1218,8 @@ impl DFlash2Drafter {
                 &self.scr_q[..bs * h],
                 &self.scr_k[..bs * kv_dim],
                 &self.scr_v[..bs * kv_dim],
-                &self.kv.k_bf16[l_idx],
-                &self.kv.v_bf16[l_idx],
+                self.kv.k_slice(l_idx),
+                self.kv.v_slice(l_idx),
                 ctx_len,
                 bs,
                 n_q,
@@ -1576,6 +1637,31 @@ mod tests {
         assert_eq!(kv.seq_len, 4608);
         assert_eq!(kv.cached_len(), 512);
         assert_eq!(kv.window_start_pos, 4096);
+    }
+
+    #[test]
+    fn test_dflash2_rolling_kv_amortized_compaction_exact() {
+        let win = 16usize;
+        let kv_dim = 4usize;
+        let mut kv = DFlash2RollingKv::new(1, kv_dim, win);
+        for step in 0..45usize {
+            let k = vec![step as f32; kv_dim];
+            let v = vec![(step * 2) as f32; kv_dim];
+            kv.append_layer(0, &k, &v, 1);
+            kv.finish_append(step + 1);
+        }
+        assert_eq!(kv.cached_len(), win);
+        assert_eq!(kv.window_start_pos, 45 - win);
+        let snap = kv.snapshot();
+        assert_eq!(snap.k_bf16[0].len(), win * kv_dim);
+        for i in 0..win {
+            let expected = (45 - win + i) as f32;
+            assert_eq!(bf16_to_f32(kv.k_slice(0)[i * kv_dim]), expected);
+            assert_eq!(bf16_to_f32(snap.k_bf16[0][i * kv_dim]), expected);
+        }
+        let mut kv2 = DFlash2RollingKv::new(1, kv_dim, win);
+        kv2.restore(&snap);
+        assert_eq!(kv2.k_slice(0), kv.k_slice(0));
     }
 
     #[test]
